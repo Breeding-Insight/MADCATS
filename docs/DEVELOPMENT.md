@@ -2263,12 +2263,12 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 247 unit and end-to-end tests across nine files:
+The suite contains 248 unit and end-to-end tests across nine files:
 
 - `test_madcats.py` (93): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (23), `test_read_continuation.py` (27), and `test_reading_ties.py` (15):
   row alignment, unresolved-end handling, read continuation, and Ref/Alt tie-breaking
-- `test_remove_primers.py` (30): `--remove-primers` trimming, merging, and collision guards
+- `test_remove_primers.py` (31): `--remove-primers` trimming, merging, and collision guards
 - `test_filter_paralogs.py` (49): genome-based paralog filtering (13 tests invoking the
   real `mappy` aligner are skipped when `mappy` is not installed)
 - `test_tiled_markers.py` (4): tiled markers across `generate` and `filter-paralogs` (1 `mappy`

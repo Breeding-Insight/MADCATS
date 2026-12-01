@@ -443,6 +443,7 @@ class TableTests(unittest.TestCase):
                 "rows_right_primer_kept_short": 0,
                 "rows_right_primer_kept_collision": 0,
                 "markers_right_primer_kept": 0,
+                "rows_right_primer_kept": [],
             },
         )
         self.assertEqual(summary["rows"], 2 * len(self.loci) + 2)
@@ -620,6 +621,7 @@ class TableTests(unittest.TestCase):
         s_alt = left + snp_body + right[:-1] + "A"
         s_other = left + snp_body + right[:-1] + "C"
         tally_col = Counter()
+        kept_col = {}
         _, tr_col, counts_col, _ = mp.trim_locus_rows(
             locus,
             [(0, "Ref", ref), (1, "Alt", alt), (3, "AltMatch", s_alt), (4, "Other", s_other)],
@@ -627,12 +629,36 @@ class TableTests(unittest.TestCase):
             site,
             GAP_BAND,
             tally_col,
+            kept=kept_col,
         )
         self.assertEqual(tally_col["rows_merged_across_allele_groups"], 0)
         self.assertEqual(tally_col["rows_right_primer_kept_collision"], 2)
+        self.assertEqual(kept_col, {s_alt[len(left):]: "collision", s_other[len(left):]: "collision"})
         col_by_seq = {seq: (cat, counts_col[seq]) for _, cat, seq in tr_col}
         self.assertEqual(col_by_seq[s_alt[len(left):]], ("AltMatch", [15]))
         self.assertEqual(col_by_seq[s_other[len(left):]], ("Other", [80]))
+
+    def test_rows_that_keep_their_right_primer_are_listed_in_the_qc_and_counted_in_the_notice(self):
+        locus = self.loci[0]
+        parts = self.parts[locus.marker]
+        kept = tag_of(parts, parts[1][: TARGET - 2])   # a short product: the cut would remove the base its category came from
+        canonical = {locus.ref_tag: (40, 0), locus.alt_tag: (0, 30)}
+        with tempfile.TemporaryDirectory() as directory:
+            summary, table = self.write({locus.marker: {**canonical, kept: (12, 9)}}, True, directory)
+            clean, _ = self.write({locus.marker: canonical}, True, directory)
+        removal = summary["primer_removal"]
+        row = next(row for row in table if row["AlleleSequence"] == kept[LEFT:])
+        self.assertEqual(
+            removal["rows_right_primer_kept"],
+            [{"marker": locus.marker, "allele_id": row["AlleleID"], "sequence": kept[LEFT:], "reason": "target"}],
+        )
+        self.assertEqual(removal["rows_right_primer_kept_target"], 1)
+        notice = mp.primer_removal_notice(removal, len(self.loci))
+        self.assertIn("rows that kept their right primer: 1 (1 to keep the target base, 0 too short to cut, 0 to stay", notice)
+        self.assertIn("primer_removal.rows_right_primer_kept", notice)
+        # A table whose rows all lost their primers says nothing about kept primers.
+        self.assertEqual(clean["primer_removal"]["rows_right_primer_kept"], [])
+        self.assertNotIn("kept", mp.primer_removal_notice(clean["primer_removal"], len(self.loci)))
 
     def test_off_is_the_default_and_adds_nothing_to_the_table_or_its_first_line(self):
         arguments = ["generate", "--fastq-dir", "fastq", "--output", "madc.csv", "--reference-tags", "tags.csv"]

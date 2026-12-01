@@ -6,10 +6,11 @@ AgriSeq reads (Ion Torrent) break the primer-started model three ways:
 - primer digestion, and primers placed outside the submitted targets, scatter read start positions
 - Ion Torrent's dominant error is the homopolymer indel
 
-`madcats normalize-reads` adapts such reads. It locates each read against the probe-design targets
-by k-mer, orients it forward, and excises a fixed-length window containing the variant. The output
-is a folder of pipeline-ready per-sample FASTQs plus a matching window reference-tags CSV. After
-that, `generate` runs unchanged.
+`madcats normalize-reads` converts these variable-start reads into the standardized format required
+by `generate`. Using a k-mer lookup table built from the probe-design targets, it locates each read,
+re-orients it to the forward strand, and excises a fixed-length window containing the target
+variant. This produces a folder of normalized per-sample FASTQs and a matching window reference-tags
+CSV, after which `generate` runs without modification.
 
 ## First Run of a Panel
 
@@ -34,16 +35,16 @@ madcats generate \
   context. Use [`window-scan`](../commands/window-scan.md) to choose a length for a new panel.
 - `--min-supporting-freq 0.10` is the recommended setting for AgriSeq. At AgriSeq depths (hundreds
   of reads per sample per marker), even sequencing errors pass the absolute read thresholds. On
-  honeybee, default evidence admitted 1,752 novel rows, about 92% of them error haplotypes; the
-  frequency floor brought that down to 147 while improving caller concordance.
+  honeybee, default evidence admitted 1,752 novel rows, about 92% of them error haplotypes, and
+  the frequency floor brought that down to 147 while improving caller concordance.
 
 ### Window placement
 
-With `--window-placement auto` (the default), each marker's window is placed from observed read
-coverage, keeping the variant out of the assignment anchor and steering off tandem repeats
-(`--str-penalty`). Repeats matter: when a variant allele lengthens an adjacent repeat, reads
-carrying that allele are lost more often in a window that spans the repeat, and the marker can
-look monomorphic.
+With `--window-placement auto` (the default), MADCATS places each marker's window from observed
+read coverage, keeping the variant out of the assignment anchor and steering off tandem repeats
+(`--str-penalty`). Repeats matter. When a variant allele lengthens an adjacent repeat, a window
+that spans the repeat loses reads carrying that allele more often, and the marker can look
+monomorphic.
 
 ## Every Later Run: Freeze the Windows
 
@@ -56,15 +57,15 @@ madcats normalize-reads \
   --jobs 8
 ```
 
-Windows are placed from each run's own reads. Re-learning placement per run moved 42 of 85
+MADCATS places windows from each run's own reads. Re-learning placement per run moved 42 of 85
 windows between two honeybee chips, which made 58% of the second chip's haplotypes falsely appear
 new. Freezing with `--reuse-tags` raised cross-chip haplotype sharing from 42% to
 88%.
 
 With `--reuse-tags`, `normalize-reads` still scores the frozen windows against the new run's reads
-and reports `freeze_health` in the QC: the read-weighted coverage of the frozen panel against what
-fresh placement would choose today, and the markers losing the most. One line on stderr summarizes
-what freezing costs this run.
+and reports `freeze_health` in the QC. It records the read-weighted coverage of the frozen panel
+against what fresh placement would choose today, and the markers losing the most. One line on
+stderr summarizes what freezing costs this run.
 
 ## Recommended Production Workflow
 
@@ -85,5 +86,5 @@ at the minimum and 209 grown to 13–32 bp.
 ## Other Platforms
 
 The same route handles any amplicon or capture platform whose reads contain a panel window but do
-not start at a fixed primer. For paired-end data, decide the geometry first; see
+not start at a fixed primer. For paired-end data, decide the geometry first. See
 [Paired-End Reads and Tiling](paired-end.md).

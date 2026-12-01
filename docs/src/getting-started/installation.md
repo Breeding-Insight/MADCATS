@@ -1,7 +1,9 @@
 # Installation
 
-MADCATS is a pure-Python tool with no third-party dependencies. Install it from PyPI (recommended),
-download a standalone binary, or run it straight from a clone of the repository.
+MADCATS is a pure-Python tool with no required third-party dependencies. You can install it from
+PyPI (recommended), download a standalone binary, or run it directly from a repository clone. Only
+the optional, experimental genome paralog filter (`filter-paralogs`) requires an extra dependency
+([below](#optional-genome-aligner)).
 
 ## From PyPI (Recommended)
 
@@ -26,6 +28,29 @@ pipx install madcats
 ```
 
 Upgrade later with `pip install --upgrade madcats` (or `pipx upgrade madcats`).
+
+### Optional: Genome Aligner
+
+[`madcats filter-paralogs`](../commands/filter-paralogs.md) (experimental) aligns haplotypes to a
+reference genome using `mappy`, minimap2's Python binding. Install it with the `genome` extra:
+
+```bash
+pip install 'madcats[genome]'
+```
+
+If no pre-built wheel is available for your platform, `mappy` compiles minimap2 from source, which
+requires a C compiler and zlib headers. All other commands run without `mappy`, and only
+`filter-paralogs` imports it. The standalone binaries do not include `mappy`.
+
+On macOS, both the system Python and the python.org installers ship as universal binaries targeting
+Apple Silicon and Intel simultaneously, which `mappy` cannot compile for in one pass. If
+installation fails during compilation, build `mappy` specifically for your machine's architecture:
+
+```bash
+ARCHFLAGS="-arch $(uname -m)" pip install 'madcats[genome]'
+```
+
+Single-architecture Python distributions, such as conda, do not require this workaround.
 
 ## Pre-built Binaries
 
@@ -74,19 +99,19 @@ tar -xzf madcats-macos-x86_64.tar.gz
 ./madcats --help
 ```
 
-> **Note for macOS users**: the binaries are not notarized. If macOS reports that the developer
+> **For macOS users.** The binaries are not notarized. If macOS reports that the developer
 > cannot be verified, remove the quarantine flag:
 >
 > ```bash
 > xattr -d com.apple.quarantine madcats
 > ```
 
-The binary takes a couple of seconds to start (it unpacks its bundled interpreter on each run);
-processing speed is the same as the pip-installed command.
+The binary takes a couple of seconds to start (it unpacks its bundled interpreter on each run),
+but processing speed is the same as the pip-installed command.
 
 ### Windows
 
-No Windows binary is published yet. Install with `pip install madcats` under Python 3.9+.
+There is no Windows binary yet. Install with `pip install madcats` under Python 3.9+.
 
 ## From Source
 
@@ -111,7 +136,7 @@ madcats --version
 ```
 
 ```
-madcats 0.13.0
+madcats 0.14.0
 ```
 
 To run the test suite from a source checkout:
@@ -122,6 +147,6 @@ python3 -m unittest discover -s tests -v
 
 ## Next Steps
 
-- [Quick Start](quickstart.md): generate your first MADC
-- [Try the Example](example.md): run a small simulated project in seconds
-- [Choosing a Workflow](workflows.md): which commands your data needs
+- [Quick Start](quickstart.md) to generate your first MADC
+- [Try the Example](example.md) to run a small simulated project in seconds
+- [Choosing a Workflow](workflows.md) to find which commands your data needs

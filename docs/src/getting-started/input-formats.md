@@ -1,23 +1,23 @@
 # Input Formats
 
-MADCATS reads plain CSV/TSV design tables and FASTQ files. Column names are matched by header, so
-extra columns are ignored.
+MADCATS reads CSV/TSV design tables and FASTQ files. It finds columns by their header names, so it
+ignores extra columns.
 
 ## FASTQs
 
 One FASTQ per sample, optionally gzipped, in a single folder (`--fastq-dir`). Restrict which files
-are read with `--fastq-glob` (default `*`).
+MADCATS reads with `--fastq-glob` (default `*`).
 
-- `generate` expects **primer-started single-end reads**: every read begins at the assignment
-  anchor. Raw DArT deliveries with a barcode and common sequence in front are handled with
-  `--leading-anchor`.
+- `generate` expects primer-started single-end reads, so every read must begin at the
+  assignment anchor. `--leading-anchor` handles raw DArT deliveries with a barcode and common
+  sequence in front.
 - `normalize-reads` accepts any read that contains a panel window, in either orientation.
 - `merge-pairs` expects mate files named by a shared stem plus `--r1-suffix` / `--r2-suffix`
   (defaults `_R1.fastq.gz` / `_R2.fastq.gz`), with mates in the same order.
 
-Sample columns are named by the unique FASTQ filename stem unless a `--sample-lookup` table renames
-them. Target manifests (`targets_*.csv`) in the FASTQ folder are picked up automatically for sample
-metadata; they are optional.
+MADCATS names sample columns by the unique FASTQ filename stem unless a `--sample-lookup` table
+renames them. It picks up target manifests (`targets_*.csv`) in the FASTQ folder automatically for
+sample metadata. They are optional.
 
 ## Primer CSV (DArT)
 
@@ -26,13 +26,13 @@ Used by `design` and by `generate --primers`.
 | Column | Description |
 |--------|-------------|
 | `MarkerName` | Marker identifier, matching the probe design |
-| `LeftPrimerSequence` | The primer every read starts with; may contain IUPAC codes for degenerate oligos |
+| `LeftPrimerSequence` | The primer every read starts with, which may contain IUPAC codes for degenerate oligos |
 | `RightPrimerSequence` | Reverse primer |
-| `VariantRef`, `VariantAlt` | Alleles. Indels use dash notation: `-` on the empty side |
+| `VariantRef`, `VariantAlt` | Alleles. Indels use dash notation, with `-` on the empty side |
 | `VariantPositionInTagSequence` | Position of the variant (or the start of the indel span) in the tag |
 
-Tags are reconstructed as the primer sequence verbatim plus the genomic continuation, matching the
-vendor's representation of degenerate primers.
+MADCATS reconstructs each tag as the primer sequence verbatim plus the genomic continuation,
+matching the vendor's representation of degenerate primers.
 
 ## Probe Design (TSV/CSV)
 
@@ -42,11 +42,12 @@ Used by `design`, `infer-design`, `normalize-reads` and `window-scan`.
 |--------|-------------|
 | `MarkerName` | Marker identifier |
 | `TargetSequence` | Target region with exactly one bracketed variant |
-| `LocusGroup` | *Optional.* Declares markers as tiles of one physical locus |
+| `LocusGroup` | *Optional.* Declares markers as tiles of one physical locus. See [Tiled Markers](#tiled-markers) |
 
-The bracketed variant is a SNP such as `[C/T]` or an anchored-base indel such as `[A/ACTTG]` or
-`[TTTTTTG/T]`. The first allele is the reference. Any DArT marker table with `MarkerName` and a
-bracket-notation `TargetSequence` serves, extra markers and columns included.
+The bracketed variant can be a SNP such as `[C/T]` or an anchored-base indel such as `[A/ACTTG]` or
+`[TTTTTTG/T]`, with the reference allele listed first. Any DArT marker table containing `MarkerName`
+and bracket-notation `TargetSequence` columns is supported, and extra markers or columns are
+ignored.
 
 ```
 MarkerName	TargetSequence
@@ -59,33 +60,79 @@ Panel construction rejects:
 - SNP designs whose constructed Alt tag is not among the bracket expansions (a primer-table /
   probe-design disagreement)
 
-Members of a `LocusGroup` must present the same target region (identical Ref expansions differing
-only in which variant is bracketed). Violations are load-time errors.
+For `normalize-reads` and `window-scan`, members of a `LocusGroup` must present the same target
+region (identical Ref expansions differing only in which variant is bracketed), or the panel does
+not load. `design` and `generate --primers --probe-design` copy `LocusGroup` onto the panel
+without that requirement.
 
 ## Reference Tags (CSV)
 
-The platform-neutral panel definition consumed by `generate --reference-tags`. Written by `design`,
-`infer-design` and `normalize-reads`, or curated by hand from any source.
+This is the platform-neutral panel definition that `generate --reference-tags` consumes. `design`,
+`infer-design` and `normalize-reads` write it, or you can curate it by hand from any source.
 
 | Column | Required | Description |
 |--------|----------|-------------|
 | `MarkerName` | yes | Marker identifier |
-| `LeftPrimerSequence` | yes | Assignment anchor: the prefix reads are assigned by |
+| `LeftPrimerSequence` | yes | Assignment anchor, the prefix MADCATS assigns reads by |
 | `RefSequence` | yes | Full-length Ref tag |
 | `AltSequence` | yes | Full-length Alt tag |
 | `VariantPositionInTagSequence` | when Ref and Alt differ at more than one base | Validated to point at a real Ref/Alt difference |
 | `VariantRef`, `VariantAlt` | no | Validated for IUPAC compatibility with the tag bases |
 | `RightPrimerSequence` | no | |
-| `LocusGroup` | no | Tile grouping; written only when some locus uses it |
+| `LocusGroup` | no | Tile grouping, written only when some locus uses it. See [Tiled Markers](#tiled-markers) |
 
-Identical Ref/Alt sequences are rejected. Curated tags may contain IUPAC codes; see the
-[evidence model](../reference/evidence-model.md#iupac-codes-and-n-bases) for what that means for
-counts.
+MADCATS rejects identical Ref/Alt sequences. Curated tags may contain IUPAC codes, and the
+[evidence model](../reference/evidence-model.md#iupac-codes-and-n-bases) explains what that means
+for counts.
+
+## Tiled Markers
+
+DArTag panels often tile multiple target SNPs within the same amplicon. These tiled markers share a
+left primer, or one primer extends the other by one or two bases, so reads from the amplicon start
+with both primers. Each tile's tag encodes its neighboring markers' SNPs as IUPAC ambiguity codes:
+
+```
+MarkerName,LeftPrimerSequence,RefSequence,...,VariantPositionInTagSequence,LocusGroup
+Chr1_121673941,GGAAGACATGCTGAGGGYAC,GGAAGACATGCTGAGGGYACGTGTCATCRATTTCGG...,23,amp_Chr1_121673
+Chr1_121673947,GGAAGACATGCTGAGGGYAC,GGAAGACATGCTGAGGGYACGTKTCATCGATTTCGG...,29,amp_Chr1_121673
+```
+
+Because reads from this amplicon match both tiles equally well, standard tie-breaking would discard
+them as ambiguous and leave both markers with zero reads. With tile handling enabled, `generate`
+instead credits each read to every tile in the family that it matches, matching DArT's pipeline (see
+the [evidence model](../reference/evidence-model.md#tiled-markers)).
+
+Two markers qualify as tiles of the same amplicon when they cover the same tag window:
+
+- Their tags have the same length.
+- One marker's left primer matches the start of the other marker's tag.
+- Their Ref tags agree (allowing IUPAC codes) at every position except their respective target
+  variants.
+
+Markers linked by this rule form a tile family. `generate --tile-groups` controls which tile links
+are active:
+
+| `--tile-groups` | Linked markers |
+|-----------------|----------------|
+| `auto` (default) | Markers sharing a `LocusGroup`, plus undeclared markers that pass the same-window test. Markers declared in different groups are never linked, directly or through an undeclared marker |
+| `declared` | Only markers sharing a `LocusGroup` that also pass the same-window test |
+| `off` | None (`generate` drops all ties as ambiguous) |
+
+You can declare `LocusGroup` in the reference-tag CSV or in the probe-design file when running
+`design` or `generate --primers --probe-design` (`design` copies the column into the generated
+reference tags). Tile detection uses only the primers and tag sequences, because reference-tag CSVs
+do not carry genomic coordinates and any two markers covering the same tag window tie during read
+assignment regardless of annotation. `generate` reports every active tile family on stderr and in
+the QC JSON (`tile_families`). Under `declared` or `off`, it warns about markers that pass the
+same-window test but remain unlinked.
+
+In `normalize-reads`, tiles within a `LocusGroup` are excised as distinct sequence windows rather
+than sharing one tag window, so `generate` assigns each normalized read to a single marker as usual.
 
 ## Sample Lookup (CSV/TSV)
 
-`generate --sample-lookup` takes a two-column table: FASTQ-derived sample id, then the desired
-sample name. A header line is detected and skipped.
+`generate --sample-lookup` accepts a two-column table mapping each FASTQ-derived sample ID to its
+desired output sample name. An optional header line is detected and skipped automatically.
 
 ```
 fastq_id,sample_name
@@ -93,11 +140,10 @@ fastq_id,sample_name
 4404076,Covington_rep1
 ```
 
-The table is checked strictly, because a missing or wrong entry would put the wrong name on a count
-column: every run sample must be mapped, ids that match no sample are errors, and duplicate names
-are errors.
+MADCATS validates this table strictly to prevent mislabeled sample columns. Every sample in the run
+must have an entry, and any unmatched ID or duplicate output name stops the run with an error.
 
 ## Expected MADC
 
-`validate --expected` reads any MADC, with or without the vendor's starred preamble rows: the header
-is found by its `AlleleID` cell.
+`validate --expected` reads any MADC, with or without the vendor's starred preamble rows, because it
+finds the header by its `AlleleID` cell.

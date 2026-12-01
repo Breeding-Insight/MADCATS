@@ -1,12 +1,12 @@
 # Paired-End Reads and Tiling
 
-MADCATS does not detect paired-end data automatically. Check how the reads of your assay are laid
-out and pick the matching route.
+MADCATS does not detect paired-end layouts automatically. Check how reads are arranged for your
+assay and select the corresponding intake workflow.
 
 ## Overlapping Pairs: Merge
 
-When the insert is shorter than R1 + R2 (for example GT-seq PE100 over 130–200-bp amplicons, or
-rhAmpSeq), merge first:
+When the target fragment is shorter than R1 + R2 (for example, GT-seq PE100 across 130–200 bp
+amplicons, or rhAmpSeq), merge the read pairs first:
 
 ```bash
 madcats merge-pairs \
@@ -15,35 +15,42 @@ madcats merge-pairs \
   --jobs 8
 ```
 
-The merger reverse-complements R2 and scans overlaps longest first. The merged read is always R1's
-head, plus the overlap, plus R2's tail. In read-through geometry, R1's adapter tail past the
-fragment end falls outside the overlap and never reaches the merged read, so no adapter trimming
-is needed. Disagreeing overlap bases take the higher-quality call.
+`merge-pairs` reverse-complements R2 and evaluates candidate overlaps from longest to shortest. The
+merged fragment consists of R1's leading bases, the overlap consensus, and R2's trailing bases. When
+reads extend past the amplicon into adapter sequence (read-through), the adapter tail falls outside
+the overlap and is automatically removed, so no separate adapter trimming is needed. Any base
+disagreements within the overlap are resolved by selecting the base with the higher Phred quality
+score.
 
-`--unmerged` decides what happens to pairs that do not merge:
+`--unmerged` controls how pairs without a valid overlap are handled:
 
-| Value | Behaviour |
-|-------|-----------|
-| `r1` (default) | Keep the R1 |
-| `pool` | Keep both mates as independent reads |
+| Value | Behavior |
+|-------|----------|
+| `r1` (default) | Keep the R1 read |
+| `pool` | Keep both mates as separate single-end reads |
 | `drop` | Discard the pair |
 
-Mates are paired by read ID. Mismatched names or unequal read counts stop the run with an error.
+`merge-pairs` verifies that paired reads share matching read IDs and stops with an error if mate
+names or read counts disagree.
 
 On a synthetic paired-end truth set with modeled adapter read-through, 100% of 513,715 pairs merged
 with 98.6% molecular count recovery.
 
 ## Non-Overlapping Pairs: Pool
 
-Dual-anchored capture designs (Flex-Seq: R1 anchors the left probe, R2 the right) have mates
-covering opposite halves of a fragment neither read spans. The mates cannot be merged, and pooling
-them cannot count a window twice, because no window is covered by both mates. Concatenate both
-mates into one FASTQ per sample and feed that to `normalize-reads`.
+Dual-anchored capture designs (such as Flex-Seq, where R1 anchors the left probe and R2 anchors the
+right probe) generate mates covering opposite ends of a larger fragment. Because the mates do not
+overlap, they cannot merge, and pooling them as separate single-end reads cannot double-count a
+window. Concatenate both mates into one FASTQ per sample (as used in the cranberry Flex-Seq
+benchmark) and process the combined file with `normalize-reads`. If a library contains a mix of
+overlapping and non-overlapping pairs, `merge-pairs --unmerged pool` merges overlapping pairs while
+retaining unmerged mates as separate single-end reads.
 
 ## Multi-Window Tiling
 
-When a fragment is longer than one window, several markers can tile one physical locus. Add a
-`LocusGroup` column to the probe design to declare them as tiles:
+When a target fragment spans more than one window length, multiple markers can tile the same
+physical locus. Add a `LocusGroup` column to the probe-design file to declare these markers as a
+tile group:
 
 ```
 MarkerName	TargetSequence	LocusGroup
@@ -51,24 +58,28 @@ amp17_snp1	ACGT...[C/T]...ACGTACGT...	amp17
 amp17_snp2	ACGT...C...ACG[A/G]TACGT...	amp17
 ```
 
-Tiles must share an identical Ref expansion frame (validated at load), reads locate to the group,
-and then they are routed to member windows with `--group-routing`:
+All tiles in a `LocusGroup` must share the same Ref expansion sequence (validated when the panel is
+loaded). `normalize-reads` locates each read to the locus group and uses `--group-routing` to assign
+it to member windows:
 
-| Mode | Behaviour | Use when |
-|------|-----------|----------|
-| `nearest` (default) | Each read feeds exactly one tile: the fully covered window whose center is nearest the read's center | Reads are short relative to tile spacing |
-| `covered` | The read is excised at every member window it fully covers | Reads span several tiles, e.g. **merged fragments** |
+| Mode | Behavior | Use when |
+|------|----------|----------|
+| `nearest` (default) | Assigns each read to the single fully covered tile whose window center is closest to the read's center | Reads are short relative to tile spacing |
+| `covered` | Excises a window for every member tile that the read fully covers | Reads span multiple tiles (e.g., merged fragments) |
 
-Use `covered` with merged full-span fragments. They all share the amplicon's center, so with
-`nearest` one tile gets almost every read: on the GT-seq benchmark one tile took effectively all
-depth at 163 of 164 tiled loci. Each window still sees each fragment at most once in both modes.
+Use `--group-routing covered` with merged full-span fragments. Because full-span fragments all share
+the same amplicon center, `nearest` sends nearly every read to a single tile (on the GT-seq
+benchmark, one tile captured almost all depth at 163 of 164 tiled loci). In both modes, each window
+counts a given fragment at most once.
 
-Fresh placement forces tiles to excise distinct sequences, since twin windows would make every
-read an exact tie. Nudged members are listed in the QC as `locus_groups.window_dedup_nudged`.
+During fresh window placement, `normalize-reads` ensures tiles in a group excise distinct window
+sequences so reads do not tie ambiguously during assignment. The QC JSON lists adjusted tiles under
+`locus_groups.window_dedup_nudged`.
 
 ## Putting It Together
 
-The recipe validated on GT-seq: merge, normalize against a frozen panel with tile rows, generate.
+The recipe validated on GT-seq is to merge, normalize against a frozen panel with tile rows, and
+generate.
 
 ```bash
 madcats merge-pairs --fastq-dir raw/ --out-dir merged/ --jobs 8

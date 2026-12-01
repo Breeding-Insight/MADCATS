@@ -7,13 +7,13 @@
 [![Tests](https://github.com/Breeding-Insight/MADCATS/actions/workflows/tests.yml/badge.svg)](https://github.com/Breeding-Insight/MADCATS/actions/workflows/tests.yml)
 
 **MADCATS** (Marker-Anchored Discovery and Counting of Alleles from Targeted Sequencing) is a
-platform-independent command-line tool that turns targeted-sequencing FASTQs into MADC
-microhaplotype count tables. It recovers the alleles a panel was designed to detect, discovers the
-additional microhaplotypes present in the reads, and writes a raw MADC table. That table goes
-through HapApp (or HapApp_utils) before dosage calling and VCF conversion with BIGr and related
-tools.
+platform-independent command-line tool that converts targeted-sequencing FASTQ files into MADC
+microhaplotype count tables. It counts the alleles a panel was designed to target, discovers
+additional microhaplotypes present in the reads, and writes a raw MADC table. Downstream workflows
+typically pass this table through HapApp (or HapApp_utils) to assign fixed allele IDs before dosage
+calling and VCF conversion with BIGr and related tools.
 
-The name also reflects the tool's origins as a FASTQ-to-MADC workflow, where MADC is the
+The name also reflects the tool's origins as a FASTQ-to-MADC workflow, where MADC stands for the
 *Missing Allele Discovery Counts* format.
 
 ## What can MADCATS do?
@@ -21,32 +21,40 @@ The name also reflects the tool's origins as a FASTQ-to-MADC workflow, where MAD
 | Command | Description |
 |---------|-------------|
 | [`madcats design`](commands/design.md) | Reconstruct Ref/Alt tags from vendor primer + probe-design files |
-| [`madcats infer-design`](commands/infer-design.md) | Infer the panel from the probe design plus reads when the primer file is withheld |
+| [`madcats infer-design`](commands/infer-design.md) | Infer the panel from the probe design plus reads when no primer file is available |
 | [`madcats merge-pairs`](commands/merge-pairs.md) | Merge overlapping paired-end reads into single fragments |
-| [`madcats normalize-reads`](commands/normalize-reads.md) | Orient and window non-primer-started reads (e.g. AgriSeq) |
-| [`madcats window-scan`](commands/window-scan.md) | Choose the tag/window length from the project's own reads |
+| [`madcats normalize-reads`](commands/normalize-reads.md) | Orient and window non-primer-started reads (e.g., AgriSeq) |
+| [`madcats window-scan`](commands/window-scan.md) | Evaluate candidate tag lengths using the project's reads |
 | [`madcats generate`](commands/generate.md) | Generate the MADC count table |
 | [`madcats validate`](commands/validate.md) | Compare a generated MADC against a reference MADC |
+| [`madcats filter-paralogs`](commands/filter-paralogs.md) | Drop or flag MADC rows that a reference genome places at another locus (experimental, requires `mappy`) |
 
 ## Key Features
 
-- **Open and deterministic**: every threshold is on the command line, and a QC/provenance JSON is
-  written beside every result
-- **Platform-independent**: validated on DArTag, AgriSeq (Ion Torrent), GT-seq, rhAmpSeq and
-  Flex-Seq capture data with the same code
-- **Evidence-based discovery**: a new microhaplotype is reported only when the reads support it
-  (see the [evidence model](reference/evidence-model.md)), and denoising never changes a sample's
-  Ref/Alt dosage
-- **Indel-aware**: designed indel markers are fully supported, and undesigned indels are recovered
-  with a gapped alignment that caps the number of substitutions and gaps
-- **No dependencies**: pure Python 3 standard library, with parallel workers and a reusable
-  per-sample cache
+- **Open and deterministic.** Every threshold is configurable on the command line, and MADCATS
+  writes a QC/provenance JSON file beside every output.
+- **Platform-independent.** The same codebase supports and has been validated on DArTag, AgriSeq
+  (Ion Torrent), GT-seq, rhAmpSeq, and Flex-Seq capture data.
+- **Evidence-based discovery.** MADCATS reports a novel microhaplotype only when the reads meet
+  within-project evidence thresholds (see the [evidence model](reference/evidence-model.md)),
+  protects canonical and evidence-passing alleles during per-sample denoising, and restricts pooled
+  merges to the same target allele so cross-sample merging cannot alter Ref/Alt dosage.
+- **Indel-aware.** MADCATS supports designed indel markers and recovers undesigned indels using a
+  banded gapped alignment that caps substitutions and gap length.
+- **Zero required dependencies.** Core commands use only the Python 3 standard library, with
+  parallel sample processing and a reusable per-sample cache. Only the optional genome paralog
+  filter requires `mappy`.
+- **Optional paralog filter (experimental).** For panels where co-amplified paralogs inflate
+  heterozygosity, [`filter-paralogs`](commands/filter-paralogs.md) drops or flags haplotypes that
+  align better to another locus in a reference genome. Because this command is new and experimental
+  in 0.14.0, its options, defaults, and outputs may change in future releases.
 
-## A prior MADC is not an input
+## A prior MADC is not required
 
-Generation uses only the FASTQs plus the assay design: the DArTag primer and probe files, the probe
-design alone, or a platform-neutral Ref/Alt tag manifest. A vendor MADC, when you have one, is used
-only *after* generation, as an external check with [`madcats validate`](commands/validate.md).
+MADC generation uses only the FASTQ files and the assay design, provided as DArTag primer and probe
+files, a probe design alone, or a platform-neutral Ref/Alt reference-tag CSV. When a vendor MADC is
+available, use it only *after* generation as an external benchmark with
+[`madcats validate`](commands/validate.md).
 
 ## Quick Example
 
@@ -67,18 +75,20 @@ madcats generate \
 
 ## Getting Started
 
-New to MADCATS? Start here:
+New to MADCATS? Begin with these pages:
 
-1. [Installation](getting-started/installation.md): install with pip or download a binary
-2. [Quick Start](getting-started/quickstart.md): your first MADC in two commands
-3. [Try the Example](getting-started/example.md): run a small simulated project and check it against the truth
-4. [Choosing a Workflow](getting-started/workflows.md): which commands your platform and inputs need
+1. [Installation](getting-started/installation.md) with pip or a downloaded binary
+2. [Quick Start](getting-started/quickstart.md) for your first MADC in two commands
+3. [Try the Example](getting-started/example.md) to run a small simulated project and check it
+   against the truth
+4. [Choosing a Workflow](getting-started/workflows.md) to find which commands your platform and
+   inputs need
 
 ## Scope
 
 MADCATS is an independent implementation of the MADC format and does not aim to reproduce any
-vendor's table exactly. How closely it agrees, and against which comparators, is recorded in
-[Validation & Accuracy](reference/validation.md).
+vendor's table exactly. [Validation & Accuracy](reference/validation.md) records how closely it
+agrees, and against which comparators.
 
 ## Getting Help
 

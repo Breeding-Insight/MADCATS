@@ -31,7 +31,8 @@ Notable changes by version. Measurements behind each change are in the
   target are trimmed where their primer is detected. If right-primer trimming would collapse rows
   from different allele groups (Ref/RefMatch, Alt/AltMatch, or Other) into the same sequence,
   non-canonical colliding rows retain their right primer and remain separate so no reads ever move
-  between target alleles (`rows_right_primer_kept_collision`).
+  between target alleles (`rows_right_primer_kept_collision`). `generate` prints how many rows kept
+  their right primer and lists them in the QC JSON under `primer_removal.rows_right_primer_kept`.
 - **Unresolved trailing gaps in `generate`.** When a gapped alignment explains a row with fewer
   edits than substitutions alone but leaves fewer than 12 bases after its last gap, `generate` no
   longer guesses at fixed offsets. It reads the row only up to the first position where the gap and

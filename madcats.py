@@ -4541,8 +4541,15 @@ def trim_locus_rows(
     gap_band: int,
     tally: Counter,
     continuations: Optional[Mapping[str, str]] = None,
+    kept: Optional[Dict[str, str]] = None,
 ):
     """One marker's rows without their primers: ``(locus, rows, counts, readings)`` as the table shows them.
+
+    ``kept``, when given, receives every row that keeps its right primer, as
+    ``{sequence as printed: reason}``.  The reason is ``target`` (the cut
+    would remove the base the category was read from), ``short`` (fewer than
+    TRIM_MIN_BASES would remain) or ``collision`` (the row would become the
+    sequence of a row of another allele group).
 
     ``rows`` are write_madc's ``(order, category, sequence)`` and ``counts``
     the per-sample reads of each sequence.  Categories were decided on the
@@ -4617,6 +4624,8 @@ def trim_locus_rows(
         tally["rows_right_primer_removed"] += after_left + len(trimmed) < len(sequence)
         if cuts[sequence][1]:
             tally[f"rows_right_primer_kept_{cuts[sequence][1]}"] += 1
+            if kept is not None:
+                kept.setdefault(trimmed, cuts[sequence][1])
         groups[trimmed].append((category, sequence, total))
         if trimmed not in summed_counts:
             summed_counts[trimmed] = list(reads)
@@ -4943,6 +4952,7 @@ def write_madc(
     continuations, bases_after_tag = pooled_continuations(results)
     read_continuation = {"bases_after_tag": bases_after_tag, "rows_settled": 0, "reads_settled": 0}
     primer_tally: Counter = Counter()
+    primer_kept_rows: List[Dict[str, str]] = []
     if options.remove_primers:
         geometry = amplicon_geometry(loci)
         primer_sites = {locus.marker: right_primer_site(locus, geometry) for locus in loci}
@@ -4990,10 +5000,12 @@ def write_madc(
                 sequence: [result.counts.get((locus.index, sequence), 0) for result in results] for _, _, sequence in rows
             }
             readings = designed = None
+            kept_primer: Dict[str, str] = {}
             if options.remove_primers:
                 # From here on ``locus`` is the marker as the table shows it.
                 locus, rows, counts_by_sequence, readings = trim_locus_rows(
-                    locus, rows, counts_by_sequence, primer_sites[locus.marker][0], gap_band, primer_tally, after_tag
+                    locus, rows, counts_by_sequence, primer_sites[locus.marker][0], gap_band, primer_tally, after_tag,
+                    kept_primer,
                 )
                 designed = _describe(locus.ref_tag, locus.alt_tag, gap_band, *readings[locus.alt_tag])
             type_serials = Counter()
@@ -5009,6 +5021,10 @@ def write_madc(
                 if options.number_match_ids and category in ("RefMatch", "AltMatch", "Other"):
                     suffix += f"_{type_serials[category]:04d}"
                 allele_id = f"{locus.marker}|{suffix}"
+                if sequence in kept_primer:
+                    primer_kept_rows.append({
+                        "marker": locus.marker, "allele_id": allele_id, "sequence": sequence, "reason": kept_primer[sequence],
+                    })
                 if category in ("Ref", "Alt"):
                     call_rate = format_number(canonical_call_rate)
                     avg_count_ref = format_number(avg_ref)
@@ -5078,6 +5094,9 @@ def write_madc(
             "right_primers_reverse_complemented": geometry[1] if geometry else None,
             "markers_by_right_primer": dict(Counter(reason for _, reason in primer_sites.values())),
             **{name: primer_tally[name] for name in PRIMER_REMOVAL_TALLIES},
+            # The rows as written that still end in their right primer.  The
+            # counts above are taken before rows merge, so they can exceed this list.
+            "rows_right_primer_kept": primer_kept_rows,
         }
     return {
         **primer_removal,
@@ -6277,18 +6296,35 @@ def run_generate(args: argparse.Namespace) -> int:
     }
     _write_json(qc_path, qc)
     if "primer_removal" in output_summary:
-        removal = output_summary["primer_removal"]
-        length = removal["amplicon_length"]
-        print(
-            f"Removed primers: the right primer was located at {removal['markers_by_right_primer'].get('located', 0):,} "
-            f"of {len(loci):,} markers ("
-            + (f"amplicon length {length}" if length else "the panel shows no single amplicon length")
-            + f"); {removal['rows_merged']:,} rows became identical to another and were added to it",
-            file=sys.stderr,
-        )
+        print(primer_removal_notice(output_summary["primer_removal"], len(loci)), file=sys.stderr)
     print(f"Wrote {output_summary['rows']:,} allele rows to {output}", file=sys.stderr)
     print(f"Wrote QC/provenance to {qc_path}", file=sys.stderr)
     return 0
+
+
+def primer_removal_notice(removal: Mapping[str, object], marker_count: int) -> str:
+    """The line ``generate`` prints after it wrote a table without primers.
+
+    It says how many rows still end in their right primer, and why, because
+    the table itself does not mark them.
+    """
+    length = removal["amplicon_length"]
+    notice = (
+        f"Removed primers: the right primer was located at {removal['markers_by_right_primer'].get('located', 0):,} "
+        f"of {marker_count:,} markers ("
+        + (f"amplicon length {length}" if length else "the panel shows no single amplicon length")
+        + f"); {removal['rows_merged']:,} rows became identical to another and were added to it"
+    )
+    reasons = Counter(row["reason"] for row in removal["rows_right_primer_kept"])
+    if reasons:
+        notice += (
+            f"; rows that kept their right primer: {sum(reasons.values()):,} ({reasons['target']:,} to keep the target "
+            f"base, {reasons['short']:,} too short to cut, {reasons['collision']:,} to stay apart from a row of another "
+            "allele), listed in the QC file under primer_removal.rows_right_primer_kept"
+        )
+    if removal["markers_right_primer_kept"]:
+        notice += f"; markers that kept the right primer on every row: {removal['markers_right_primer_kept']:,}"
+    return notice
 
 
 def run_validate(args: argparse.Namespace) -> int:

@@ -157,6 +157,11 @@ Important considerations before enabling `--remove-primers on`:
   colliding rows retain their right primer and remain separate so reads never move between target
   alleles. The QC JSON records these events under `rows_right_primer_kept_collision`, while
   canonical Ref and Alt rows are still trimmed.
+- **Rows that keep their right primer are reported.** The table does not mark these rows, so
+  `generate` prints how many rows kept their right primer, and for which reason, when it finishes.
+  The QC JSON lists each row under `primer_removal.rows_right_primer_kept` with its marker,
+  `AlleleID`, sequence as written, and reason (`target`, `short`, or `collision`). On the pecan,
+  alfalfa, and sweetpotato DArTag cohorts, fewer than 0.2% of rows kept their right primer.
 - **Trimmed tables are incompatible with untrimmed allele databases.** Any tool that matches full
   `AlleleSequence` strings requires the same primer setting on both sides (including `validate`
   against a vendor MADC). In particular, HapApp matches whole sequences against its allele database:

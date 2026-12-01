@@ -577,6 +577,29 @@ class TableTests(unittest.TestCase):
             self.assertEqual((alt_row["Variants"], alt_row["MarkerType"]), (expected, "indel"))
             self.assertRegex(alt_row["Variants"], r"^\d+:[ACGT]>[ACGT]{11};clip=2$")
             self.assertIsNone(mp.events_either_way(insert, alt_insert[: TAG - LEFT], GAP_BAND))
+            # call finds the designed insertion as the target, from the table alone and with the panel.
+            tags = Path(directory) / "tags.csv"
+            mp.write_reference_tags(tags, loci)
+            for options in ([], ["--reference-tags", str(tags)]):
+                prefix = Path(directory) / "calls"
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    mp.main(["call", "--madc", str(madc), "--output-prefix", str(prefix), "--jobs", "1", *options])
+                with open(str(prefix) + ".targets.vcf") as handle:
+                    records = [line.split("\t") for line in handle if line.startswith(design.marker + "\t")]
+                self.assertEqual(len(records), 1, options)
+                position, anchor, inserted = alt_row["Variants"].split(";")[0].replace(">", ":").split(":")
+                self.assertEqual(records[0][1:5], [position, design.marker, anchor, inserted])
+            # Without the Variants column the two tags' lengths alone do not say where they end:
+            # no target record, and the QC file says why.
+            plain = Path(directory) / "plain.csv"
+            mp.write_madc(plain, loci, results, mp.EvidenceRule(1, 20, 0, 0, 0, 5, 0.0),
+                          mp.OutputOptions(remove_primers=True, annotations=False), GAP_BAND)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                mp.main(["call", "--madc", str(plain), "--output-prefix", str(prefix), "--jobs", "1"])
+            with open(str(prefix) + ".targets.vcf") as handle:
+                self.assertEqual([line for line in handle if line.startswith(design.marker + "\t")], [])
+            with open(str(prefix) + ".qc.json") as handle:
+                self.assertEqual(json.load(handle)["vcfs"]["target"]["targets_skipped_tags_differ_in_length"], 1)
 
     def test_low_count_unresolved_row_cannot_poison_merged_clean_or_canonical_row(self):
         left = "ACGTACGTACGTACGTACGT"

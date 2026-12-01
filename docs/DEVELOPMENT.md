@@ -2168,6 +2168,2197 @@ marker. A marker that leads its group has an empty `LocusGroup` cell and now cou
 On the grapevine panel `auto` had linked `12_996164__t192` with `13_13607473` that way; their
 shared window is chromosome 12 sequence.
 
+## Genotype calling (`call`, 0.14.0)
+
+`madcats call` (in `madcats_call.py`) calls genotypes from a MADC and writes
+VCFs. The model takes from polyRAD 2.0.1 a beta-binomial likelihood of each
+allele's read count against the rest of the record, a uniform or
+Hardy-Weinberg prior, and (for `hwe`) iteration of the allele frequencies.
+It adapts only the parts needed for this and leaves out polyRAD's
+population-structure, linkage and mapping-population priors, its ploidy
+tests and its import and export code.
+
+Three parts of updog 2.1.7's model followed later. They are the `norm`
+genotype prior, the allelic bias, and a prior with a free weight for every
+dosage (updog's `flex`), which `call` uses only while estimating the read
+model. Four parts are MADCATS's own and have no published counterpart. They
+are the maximum-likelihood estimate of the overdispersion, the table-wide
+background-read rate estimated with it, the search that fits the bias, and
+the `structure` prior. `madcats_call.py` names the polyRAD or updog function
+each of its functions follows and says where it differs ("Audit against both
+packages' sources" below). The paragraphs below follow the order of the
+work, so the earlier tables come from before the later parts existed. The
+figures for the finished model are under "Finished model on the alfalfa
+populations", "Tables from updog's and polyRAD's simulators" and "Time and
+memory".
+
+**Differences from polyRAD.**
+
+- MADCATS keeps likelihoods as logarithms. polyRAD exponentiates them and
+  sets a sample's likelihoods to 1 when they all underflow to 0.
+- Each record iterates until its own allele frequencies settle. polyRAD stops
+  all loci together on their mean change.
+- There is an iteration limit (`--max-iterations`).
+- Ties between dosages, and corrections with no possible step, give a missing
+  genotype.
+
+**Agreement with polyRAD.** `scripts/make_polyrad_fixture.R` runs polyRAD on
+three simulated loci (2, 3 and 4 alleles, and 16 samples of ploidy 2, 3, 4
+and 6) and stores the values in `tests/fixtures/polyrad_parity.json`:
+
+| Compared | Agreement |
+|---|---|
+| Likelihoods, priors and posteriors from the same starting frequencies | 9 or more decimal places |
+| Allele frequencies and posteriors after `IterateHWE(tol = 1e-10)` | 7 decimal places |
+| Genotypes after the correction to the ploidy | identical (144 sample-by-allele values) |
+
+**Correction to the ploidy.** With more than two alleles the model finds the
+most probable dosage of each allele separately, and the dosages need not add
+up to the ploidy. polyRAD adds or removes one copy at a time. An exact search
+for the dosages with the highest product of posteriors
+(`best_dosages_summing_to_ploidy`) gave the same genotype in all 4,104
+corrected genotypes of a simulation (hexaploid, five alleles, 40 markers, 200
+samples, 20–200 reads), where 51% of genotypes needed correcting. `call` uses
+polyRAD's method and counts in the QC JSON how often the exact search differs.
+
+**Overdispersion.** polyRAD's default of 9 allows more scatter in read
+fractions than the gap between neighbouring polyploid dosages. On a simulated
+mixed-ploidy table without extra scatter (500 markers, 300 samples, target
+records, other settings at their defaults):
+
+| `--overdispersion` | 2x called / correct | 4x called / correct | 6x called / correct |
+|---|---|---|---|
+| 9 | 93.1% / 99.83% | 11.4% / 83.71% | 2.5% / 65.46% |
+| 50 | 97.6% / 99.98% | 76.7% / 99.63% | 11.1% / 99.25% |
+| 200 | 97.7% / 99.98% | 86.2% / 99.39% | 51.5% / 98.70% |
+| `auto` (chose 300) | 97.7% / 99.98% | 86.9% / 99.33% | 55.2% / 98.34% |
+
+`--overdispersion auto`, the default since the real-data comparison below, is
+a maximum-likelihood estimate over a grid
+(`estimate_overdispersion`). A port of polyRAD's `TestOverdispersion` came
+first and reproduced polyRAD's scores to four decimal places on three
+simulated tables, but both chose 10 for a tetraploid table simulated with 50
+and 4 for a hexaploid table simulated with 20 (and 25 for a diploid table
+simulated with 20). It tests the read counts of samples that a rough estimate
+assigns one allele copy, and in polyploids that estimate is wrong often
+enough to make the counts look more scattered than they are. MADCATS dropped
+the port. The table below gives the maximum-likelihood estimate on 200
+simulated markers and 150 samples per case (20–150 reads unless stated, no
+stray reads), with the simulated value in the first column. It shows the
+estimate as it now stands, with free weights for the dosages and the
+background-read rate estimated alongside (both described further down):
+
+| Simulated | 2x | 4x | 6x | mixed 2x/4x/6x | 4x, 8–40 reads | 4x F1 | 6x F1 | 2x inbred |
+|---|---|---|---|---|---|---|---|---|
+| 5 | 5 | 6 | 8 | 6 | 6 | 5 | 7 | 2 |
+| 10 | 10 | 10 | 10 | 10 | 10 | 10 | 10 | 2 |
+| 20 | 20 | 20 | 20 | 20 | 20 | 20 | 20 | 2 |
+| 50 | 50 | 50 | 50 | 50 | 50 | 50 | 50 | 2 |
+| none (binomial) | 500 | 500 | 500 | 500 | 500 | 500 | 500 | 2 |
+
+From 10 upward the estimate recovers every value. The first version of the
+estimate, which assumed Hardy-Weinberg proportions, read 12–30 for the F1
+columns at 10 and 20, and 75 for the hexaploid F1 at 50. At a simulated 5,
+scatter wider than anything seen in the real tables, polyploid estimates are
+6 to 8, because the estimate takes part of the scatter for background reads.
+The background-read rate came out at the lowest value tried, 0.0002, in 36
+of the 40 cases, and at 0.001 to 0.01 in the other four. Those four are
+random-mating tetraploids and hexaploids at 5, and the low-depth tetraploids
+at 5 and 10.
+
+The inbred diploids here have no heterozygotes and no stray reads, so there is
+no scatter to measure and the estimate ends at the lowest value. `call` then
+warns and uses 9. On the two real alfalfa F1 populations below the first
+version chose 40 and 50, and the finished one 30 and 40 with a background-read
+rate of 0.003.
+
+**Real alfalfa DArTag data (tetraploid, 3K panel).** The `call` model and
+polyRAD 2.0.1 (`IterateHWE`, overdispersion 9, then `GetProbableGenotypes`
+with `multiallelic = "correct"`) called three processed MADCs as tetraploids
+on the same counts. They are the two F1 populations of the G3 article
+jkag131 (I195 × J432 with 186 samples, and E115 × F628 with 374 samples) and
+project DAl22-7249 (615 samples from 20 crosses and their parents).
+
+| MADC | Target genotype values identical | Haplotype genotype values identical |
+|---|---|---|
+| I195 × J432 (tolerance 1e-7) | 1,103,352 of 1,103,352 | 1,385,886 of 1,385,886 |
+| E115 × F628 (tolerance 1e-6) | 2,222,352 of 2,223,056 | 3,251,974 of 3,252,678 |
+| DAl22-7249 (tolerance 1e-6) | 3,485,814 of 3,485,820 | 5,306,214 of 5,306,220 |
+
+Every difference is at one marker (E115 × F628) or two (DAl22-7249) where
+polyRAD had stopped while that marker's allele frequency was still moving. Its
+stopping rule is the mean change over all loci, and those frequencies were
+0.01–0.03 from where they settle. Elsewhere the two tools' allele frequencies
+differ by 1e-7 at the median.
+
+The article publishes the dosages used for its linkage maps. Of its markers,
+974 and 986 are panel targets, and the rest are off-target SNPs. The table
+compares target calls with the published dosages over 166 and 338 progeny
+(the published tables count Ref copies, and count the other allele at 38 and
+43 markers, which were re-oriented). These rows use a contamination rate of
+0.001 and no background-read rate, which is how `call` ran at that point:
+
+| Settings | I195 × J432, called / same dosage | E115 × F628, called / same dosage |
+|---|---|---|
+| Overdispersion 9, no filters (what polyRAD calls) | 100% / 88.81% | 100% / 86.33% |
+| `--overdispersion auto`, no filters | 100% / 90.80% | 100% / 89.93% |
+| Overdispersion 9, default filters | 40.9% / 93.17% | 41.3% / 91.78% |
+| `--overdispersion auto`, default filters | 89.0% / 93.15% | 91.8% / 92.19% |
+| `--overdispersion auto --prior uniform`, default filters | 86.6% / 93.01% | 90.2% / 91.98% |
+
+In every row 98.5–99.4% of calls are within one copy of the published dosage.
+The published dosages come from another caller, so a difference is not
+necessarily an error of either. Calling from the Ref and Alt rows alone,
+without the Match rows, lowered agreement to 80%, so the published calls also
+counted Match rows.
+
+To see what a port would gain on these families, polyRAD's other priors ran
+on the same target counts at the published markers, with the overdispersion
+`call` estimated (40 and 50):
+
+| polyRAD prior | I195 × J432, called / same dosage | E115 × F628, called / same dosage |
+|---|---|---|
+| `IterateHWE` | 100% / 90.80% | 100% / 89.93% |
+| `IteratePopStruct` | 100% / 90.74% | 100% / 89.91% |
+| `PipelineMapping2Parents` (F1, no linkage) | 93.9% / 91.08% | 95.0% / 90.42% |
+
+A single F1 family has no population structure, so the population-structure
+prior changes nothing here. At these depths (medians of about 180 and 430
+reads per sample and marker) the prior matters little.
+
+**Against updog's norm model.** updog 2.1.7 (`flexdog`, `model = "norm"`) ran
+on the same target counts at the published markers. Unfiltered agreement
+with the published dosages was 92.98% and 92.68%, against 90.80% and 89.93%
+for `call` with the HWE prior, and updog took 235 s and 453 s on four cores.
+The two callers give the same dosage for 96.99% and 96.54% of genotypes, and
+where they differ the published dosage sides with updog about nine times in
+ten, so the published dosages probably come from updog or a similar caller.
+Split by the allelic bias updog fitted for each marker:
+
+| Fitted bias of the marker | Share of genotypes | updog = `call` | updog = published | `call` = published |
+|---|---|---|---|---|
+| 0.8–1.25 | 73%, 69% | 99.19%, 99.28% | 93.59%, 92.91% | 93.09%, 92.50% |
+| outside that, within 0.67–1.5 | 17%, 21% | 94.96%, 95.36% | 93.63%, 92.85% | 89.31%, 89.05% |
+| outside 0.67–1.5 | 10%, 11% | 83.77%, 81.16% | 87.09%, 90.83% | 75.54%, 75.11% |
+
+updog's per-marker fits had a median bias of 0.99 and 0.98 (10th–90th
+percentile 0.72–1.24 and 0.72–1.30), a median sequencing-error rate of 0.09%
+and 0.24%, and a median overdispersion of 395 and 183 on polyRAD's scale. The
+single values `call` estimated for these tables (40 and 50) are lower because
+they absorb the bias, which `call` did not model at that point.
+
+On simulated tetraploid tables with known genotypes (100 markers, 150 samples,
+20–60 reads, overdispersion 40, 0.5% read errors, one table per case),
+accuracy of the most probable dosage:
+
+| Population | updog norm | `call` defaults | `call`, contamination 0.01 and overdispersion 40 |
+|---|---|---|---|
+| Random mating | 87.5% | 84.8% | 89.2% |
+| F1 | 88.7% | 88.2% | 89.4% |
+| Two subpopulations | 88.8% | 80.3% | 89.5% |
+| Inbred lines | 83.4% | 86.6% | 96.8% |
+| Random mating, biased markers | 86.0% | 79.7% | 82.3% |
+| F1, biased markers | 86.9% | 82.4% | 84.9% |
+| Two subpopulations, biased markers | 89.0% | 77.9% | 85.3% |
+| Inbred lines, biased markers | 84.9% | 86.2% | 96.6% |
+
+Biased markers had a bias of 2^N(0, 0.5). Three things separate the columns.
+(1) Read errors above the contamination rate pull the overdispersion estimate
+down. With a true value of 40 it was 30, 16, 12 and 8 at error rates of 0.1%,
+0.3%, 0.5% and 1%, and 40–50 throughout once the contamination rate was 0.01.
+(2) The estimate assumed Hardy-Weinberg proportions and failed on the
+two-subpopulation table (7) and on inbred lines (fell back to 9). (3) With
+the right overdispersion and stray-read rate, `call` matches or beats updog on
+unbiased markers and trails it by 2–4 points on biased ones. A prototype of a
+normal-shaped prior in the `call` engine (not in the repository) changed these
+figures by at most 1.5 points. The background-read rate, the free-weights
+estimate and the allelic bias, all described below, answer these three points
+in turn, and the same eight tables come back, called with the finished model,
+under "Tables from updog's and polyRAD's simulators".
+
+**The norm prior (`--prior norm`).** updog's `norm` genotype distribution
+became a prior. It makes dosage probabilities proportional to a normal
+density, with a mean and standard deviation fitted to the summed posteriors
+in every iteration. The fit is exact, since the prior depends on the samples
+only through those sums. It uses Newton's method on the two natural
+parameters, where the function has a single peak, and searches the edges of
+updog's parameter limits when the peak lies outside them, and it takes
+0.2 ms on average. On 130 sets of dosage weights no point of a fine grid
+fitted better.
+
+The fit shortens a Newton step that does not improve it by adding to the
+diagonal of the curvature (Levenberg-Marquardt). The first version halved the
+step instead, and stopped at its starting values when they put almost all of
+the prior on one dosage, because the curvature there is next to nothing and
+the step is too long by tens of orders of magnitude. The audit found it in 1
+of 40 single fits (weights 0.0003, 0.27 and 14.0 on the dosages of a diploid,
+start at mean 1.98 and standard deviation 0.137), 0.39 below updog's optimum
+in mean log prior. On 2,954 fits with many near-zero weights and arbitrary
+starts the damped fit was never worse than the halved one and better in 337.
+Calls changed little. The potato comparison below is the same to the last digit
+(92.10% with `norm`, 96.57% with `norm` and the bias), and of twelve stored
+runs the three that use `norm` changed in 8 of 257,400 target and haplotype
+genotypes and in the off-target records of three markers, each with a higher
+penalised likelihood than before.
+
+`scripts/make_updog_fixture.R` stores updog 2.1.7 values in
+`tests/fixtures/updog_norm.json`. For 14 sets of weights (ploidies 2 to 8
+and the shapes one peak, rare and common alleles, two peaks, flat and a
+single class) the fitted priors agree to 2e-5. For four simulated markers
+(random-mating tetraploid, one hexaploid family, inbred diploid, rare-allele
+tetraploid), fitted by updog with its bias, sequencing error and
+overdispersion held fixed, the priors agree to 1e-5 and every genotype is
+the same. Posteriors agree to 1e-6 except for samples with a few reads of an
+allele, where updog's minimum sequencing-error rate of 1e-6 leaves dosage 0
+a probability of up to 5e-4.
+
+Each ploidy among the samples gets its own fit, and a ploidy with fewer
+than 10 samples uses Hardy-Weinberg proportions. On the two alfalfa F1
+populations the norm prior agreed with the published dosages as often as HWE
+did (90.38% against 90.80%, and 89.78% against 89.93%, unfiltered) and took
+about 35% longer (29 s against 22 s, and 37 s against 27 s, for all 3,000
+markers on four workers).
+
+The processed layout of these files has a `readCountSum` column before the
+samples, which `call` skips.
+
+**Background-read rate (`--background-rate`).** In polyRAD a read of an allele
+the sample does not carry can only come from contamination, at the allele's
+frequency among the other samples. That cannot account for stray reads of an
+allele that is rare in the table, and read errors beyond the contamination
+rate counted as scatter and pulled the overdispersion estimate down (point
+1 above). `call` therefore has updog's sequencing-error term, under the name
+background-read rate. A read shows the other allele with probability *e*, so
+an expected fraction *f* becomes *f*(1 − *e*) + (1 − *f*)*e*. It is one value
+for the table, where updog fits one per marker, and the default contamination
+rate became 0. With polyRAD's settings a diploid with 10 Ref reads and 1 Alt
+read comes out heterozygous (posterior 0.95 in a table of 21 samples), while
+with a background rate of 0.002 and an overdispersion of 40 the same sample
+is homozygous with a posterior of 0.69.
+
+`estimate_read_model` estimates the rate together with the overdispersion.
+For a given rate the overdispersion is the maximum-likelihood value on its
+grid, and the rate kept is the one at which the counts are most probable,
+found by starting at 0.002 and moving to a neighbouring rate (eight values
+from 0.0002 to 0.02) for as long as that raises the likelihood. The estimate
+can separate the two because they show in different samples. Stray reads
+show in samples that do not carry an allele, and scatter in samples that
+carry both.
+
+The estimate ran on eighty simulated tables of 50 markers and 120 samples.
+They cover random mating, one F1 family, two subpopulations and inbred
+lines, each with a background rate of 0.001, 0.003 and 0.01 at an
+overdispersion of 40, and with 0.003 at 150. Estimates of the
+overdispersion, and the number of tables whose background rate was the
+simulated one:
+
+| Samples | Reads per sample | Simulated 40 (12 tables) | Simulated 150 (4 tables) | Background rate |
+|---|---|---|---|---|
+| 4x | 20–120 | 40 in all 12 | 150 in all 4 | 16 of 16 |
+| 2x | 20–120 | 40 in all 12 | 150 in 3, 200 in 1 | 16 of 16 |
+| 6x | 30–150 | 40 in 8, all within 14–50 | 150 in all 4 | 15 of 16 |
+| 4x | 6–25 | 40 in 6, all within 30–75 | 150 in 2, all within 100–500 | 15 of 16 |
+| 2x | 6–25 | 40 in 10, all within 30–50 | 100–300 | 16 of 16 |
+
+The background rate is the simulated one in 78 of the 80 tables and one grid
+step away in the other two. The overdispersion is the simulated one in 31 of
+the 32 diploid and tetraploid tables with 20 or more reads. The two
+hexaploid estimates furthest out (14 and 25) are at a background rate of 1%.
+With 6 to 25 reads the estimate cannot measure an overdispersion of 150. At
+that depth the sampling of reads hides scatter that small, and for the same
+reason it changes the calls little. Inbred lines are estimable here because
+their homozygotes carry stray reads.
+
+On the alfalfa populations the estimate is a background rate of 0.003 with an
+overdispersion of 30 (I195 × J432) and 40 (E115 × F628). With the bias fitted
+it is 0.0005 with 150, and 0.001 with 150, nearer updog's per-marker medians
+for the same tables (0.09% and 0.24%, and 395 and 183).
+
+**Free weights for the estimate.** The estimate sums the genotypes out, so it
+needs genotype proportions for each marker. With Hardy-Weinberg proportions it
+failed on two subpopulations and on inbred lines (point 2 above). With the
+`norm` shape, which cannot describe an excess of both homozygotes, it still
+failed on inbred and partly inbred tables. The estimate now gives every dosage
+its own probability at each marker (`PRIOR_FREE`, the summed posteriors
+normalised), under any `--prior` the run uses. This is the form of updog's
+`flex` model. updog's default is `norm`, and it suggests `norm` in place of
+`flex` when there are fewer than 10 × (ploidy + 1) samples, since `flex` has
+one free weight per dosage at every marker. Here only the estimate, which
+pools the markers, uses it, and the calls never do.
+Estimates without bias fitting,
+as overdispersion and background rate, on eight of the simulated tables
+described under "Tables from updog's and polyRAD's simulators":
+
+| Table | Simulated | `norm` shape | Free weights |
+|---|---|---|---|
+| polyRAD 4x, inbreeding 0.5 | 20 with 0.001 contamination and 0.001 errors | 2 (fails), 0.0002 | 20, 0.001 |
+| polyRAD 4x outbred | same | 20, 0.001 | 20, 0.001 |
+| polyRAD 6x outbred | same | 20, 0.001 | 20, 0.001 |
+| updog 4x random mating, biased | 49–499, 0.005 | 25, 0.01 | 25, 0.01 |
+| updog 4x F1, biased | 49–499, 0.005 | 30, 0.01 | 30, 0.01 |
+| Two subpopulations | 40, 0.005 | 40, 0.005 | 40, 0.005 |
+| Inbred lines | 40, 0.005 | 2 (fails), 0.0002 | 40, 0.005 |
+| F1, biased | 40, 0.005 | 30, 0.005 | 30, 0.005 |
+
+Free weights give the same values as the `norm` shape where that worked, and
+the simulated values on both tables where it failed. On biased tables both
+read low unless the run fits the bias, and then both gave 100 and 0.005 on
+the two updog tables. The inbred table is estimable because its homozygotes
+carry stray reads. A table with neither heterozygotes nor stray reads still
+ends at the lowest overdispersion tried, and `call` then warns and uses 9.
+
+**Allelic bias (`--allele-bias fit`).** The comparison with updog put the gap
+at markers where a copy of one allele yields more reads than a copy of the
+other (point 3 above). updog's bias now applies to records with two alleles.
+With bias *h*, an expected reference fraction *f* becomes
+*f* / (*h*(1 − *f*) + *f*). As in updog, the log of the bias has a normal
+prior (mean 0, standard deviation 0.7), the search starts from five values
+(exp(−1) to exp(1)), and it keeps the fit with the highest log-likelihood
+after that prior. Two things differ from updog:
+
+- MADCATS applies the bias to the sample's own allele copies and adds
+  background reads afterwards. updog applies its sequencing error first. In
+  updog's order, samples that do not carry an allele inform its bias through
+  their stray reads, and with one background rate for the whole table that
+  would turn markers with more or fewer stray reads than average into biased
+  ones.
+- The search is over the bias alone. Each trial value is a complete fit of the
+  record at that bias, scored by its log-likelihood with the genotypes summed
+  out. The search fits the five starting values from scratch and refines
+  every one that scores at least as high as its neighbours by a
+  golden-section search within half a log unit of it, to 0.01 in the log of
+  the bias. updog optimises bias, sequencing error and overdispersion
+  together from each start. The range searched is exp(−2) to exp(2), 0.14 to
+  7.4.
+
+`tests/fixtures/updog_norm.json` holds ten updog fits with the bias estimated
+and the other parameters fixed. They cover five simulated markers (a diploid
+simulated with a bias of 0.5, a hexaploid family with 1.5, and tetraploids
+with 0.6, 1.9 and 1), each under updog's `norm` and `hw` models. The fitted
+biases agree to 0.07%, the priors to 1e-4 and the posteriors to 1e-3, and
+all 1,140 genotypes are the same. For the hexaploid family both tools fit a
+bias of 2.1 (`norm`) and 2.7 (`hw`) where the simulation used 1.5, because
+with few dosage classes a bias and a shift of every dosage explain the
+counts about equally well.
+
+The first version of the search refined only the best starting value. On
+updog-simulated F1 markers with one or two dosage classes it then kept the
+wrong one (90.7% of genotypes correct against updog's 94.0%). Refining every
+start that scores at least as high as its neighbours gave 93.3%.
+
+Haplotype records and sites with three or more bases get calls without a
+bias, because updog defines its bias for two alleles, and a bias per allele
+of a multi-allele record has not been worked out or tested.
+
+**Finished model on the alfalfa populations.** Target calls against the
+published dosages, without filters, with the estimates above:
+
+| Settings | I195 × J432, same dosage | E115 × F628, same dosage |
+|---|---|---|
+| polyRAD's settings (overdispersion 9, contamination 0.001) | 88.81% | 86.33% |
+| `--prior hwe` (the defaults) | 90.87% | 90.04% |
+| `--prior norm` | 90.11% | 89.80% |
+| `--prior hwe --allele-bias fit` | 92.17% | 91.79% |
+| `--prior norm --allele-bias fit` | 92.26% | 91.94% |
+| updog 2.1.7, `norm` | 92.98% | 92.68% |
+
+In the four rows of the finished model 98.3–98.7% of calls are within one copy
+of the published dosage. The published dosages probably come from updog
+(above), so the last row is partly a comparison of updog with itself. With
+`--prior norm`, of the 2,966 and 2,972 target records fitted, 38% and 40%
+have a bias outside 0.8–1.25 and 26% and 27% outside 0.67–1.5 (median 1.0),
+and 3% end at a limit of the search.
+
+**Potato DArTag against SNP-array genotypes.** The alfalfa dosages above
+probably come from updog, so they cannot say whether updog or `call` is nearer
+the truth. The potato data of Endelman et al. (2024, The Plant Genome,
+doi:10.1002/tpg2.20484) have genotypes from a second technology. The
+polyBreedR repository (`inst/vignette_data`) carries the part of that dataset
+from a five-parent half-diallel. It has 85 tetraploid clones in ten F1
+families, with DArTag read counts (`diallel_DArTag.vcf.gz`, the `AD` field)
+and Infinium array genotypes called with fitPoly (`diallel_array.vcf.gz`).
+The two files share 1,544 markers with the same REF and ALT, and the median
+depth is 304 reads per sample and marker. The VCF has no tag sequences, so
+`call` got the reference and alternate counts as a two-row-per-marker MADC
+with stand-in sequences. Most probable dosage against the array dosage,
+without filters, over the 131,224 genotypes with reads:
+
+| Caller | Same dosage | RMSE | Markers with under 10% wrong | Bias 0.8–1.25 (1,135 markers) | Bias outside (409) |
+|---|---|---|---|---|---|
+| `call` with polyRAD's settings | 87.92% | 0.353 | 905 | 91.9% | 76.9% |
+| polyRAD `IterateHWE`, overdispersion 9 | 87.92% | 0.353 | 905 | 91.9% | 76.9% |
+| polyRAD `IteratePopStruct`, overdispersion 9 | 90.53% | 0.314 | 1,095 | 94.5% | 79.5% |
+| `call --prior hwe` (the defaults) | 92.26% | 0.290 | 1,199 | 96.7% | 79.9% |
+| `call --prior norm` | 92.10% | 0.294 | 1,191 | 96.7% | 79.4% |
+| `call --prior hwe --allele-bias fit` | 96.60% | 0.192 | 1,396 | 97.1% | 95.2% |
+| `call --prior norm --allele-bias fit` | 96.57% | 0.192 | 1,394 | 97.1% | 95.2% |
+| updog `norm` on the same 85 samples | 96.69% | 0.188 | 1,403 | 97.2% | 95.4% |
+| updog `norm` as stored in the VCF (fitted on 703 samples) | 96.86% | 0.181 | 1,399 | 97.3% | 95.7% |
+
+The last two columns split the markers by the bias updog stored in the VCF.
+Every row has 99.8–99.9% of calls within one copy.
+
+- `call` with polyRAD's settings and polyRAD give the same share to two
+  decimals, as on the alfalfa data.
+- The estimated read model (overdispersion 75, background rate 0.003) adds
+  4.3 points over polyRAD's defaults.
+- Fitting the bias adds another 4.3 points, 15 at the 409 markers updog
+  found biased. The estimate with the bias fitted is 300 and 0.001, and 31% of
+  the fitted biases are outside 0.8–1.25.
+- With the bias fitted, `call` is 0.1 points below updog on the same samples
+  and took 52–56 s on four workers against updog's 150 s (CPU 197–214 s
+  against 394 s, memory 150 MB against 693 MB). Without the bias it took 6–7 s.
+- polyRAD's population-structure prior adds 2.6 points at an overdispersion
+  of 9, where the prior carries more weight, and still ends below `call` with
+  the HWE prior and estimated values. With an overdispersion of 75 polyRAD's
+  HWE prior gives 92.41%, leaving 210 genotypes uncalled, and its structure
+  prior stops with an error (a regression with no usable cases).
+
+**The whole potato deposit, and the paper's own error table.** The deposit
+of Endelman et al. (2024) is on Dryad (doi:10.5061/dryad.8pk0p2nw4, CC0) with
+a copy on Zenodo (record 11286799). File S1 has the DArTag read counts of 703
+tetraploid samples at the 2,503 markers of the first panel version, File S5
+the array genotypes of 298 of them, and File S12 the paper's error of the
+DArTag genotypes (updog's `norm`, stored in File S1) against the array for
+each of the 1,862 markers that are in both files with the same alleles. Each
+caller called all 703 samples together, without filters, and the scores use
+the 298 with array genotypes. The median depth is 201 reads per sample and
+marker.
+
+The first three columns are File S12's measures, per marker over the genotypes
+with an array dosage, as mean and median over the 1,862 markers. They are the
+root mean squared error, the share with another dosage, and the share in
+another class of absent, mixed and fixed. The last column is the share of all
+550,052 genotypes with reads that have the array's dosage.
+
+| Caller | RMSE, mean and median | Another dosage, mean and median | Another class, mean and median | Same dosage, all genotypes |
+|---|---|---|---|---|
+| File S12 as published | 0.363, 0.224 | 13.4%, 5.0% | 6.5%, 0.7% | |
+| updog `norm` as stored in File S1 | 0.363, 0.224 | 13.4%, 5.0% | 6.5%, 0.7% | 87.15% |
+| `call --prior hwe --allele-bias fit` | 0.347, 0.224 | 12.9%, 5.0% | 5.8%, 0.7% | 87.46% |
+| `call --prior norm --allele-bias fit` | 0.349, 0.232 | 12.9%, 5.0% | 5.9%, 0.7% | 87.45% |
+| `call --prior hwe` (the defaults) | 0.415, 0.278 | 17.5%, 7.7% | 7.1%, 0.7% | 82.81% |
+| `call --prior norm` | 0.418, 0.278 | 17.6%, 7.7% | 7.2%, 0.7% | 82.74% |
+| `call --prior structure` | 0.412, 0.278 | 17.3%, 7.4% | 7.1%, 0.7% | 83.02% |
+| polyRAD `IterateHWE`, overdispersion 75 | 0.414, 0.284 | 17.4%, 7.7% | 6.7%, 1.0% | 83.02% |
+| polyRAD `IteratePopStruct`, overdispersion 75 | 0.413, 0.278 | 17.2%, 7.7% | 6.7%, 1.0% | 83.23% |
+| `call` with polyRAD's settings | 0.498, 0.393 | 22.6%, 15.4% | 7.9%, 4.0% | 77.73% |
+| polyRAD `IterateHWE`, overdispersion 9 | 0.502, 0.393 | 22.6%, 15.4% | 7.9%, 4.0% | 77.72% |
+| polyRAD `IteratePopStruct`, overdispersion 9 | 0.474, 0.362 | 20.4%, 12.8% | 7.4%, 3.4% | 80.03% |
+
+- The stored genotypes scored here give File S12's figures to the last
+  decimal, so these columns measure what the paper measured.
+- With the bias fitted `call` has the paper's median error and a lower mean,
+  12.9% of genotypes with another dosage against 13.4%. The estimate was an
+  overdispersion of 150 and a background rate of 0.003.
+- Without the bias (estimate 75 and 0.005) `call` is 4.6 points behind, level
+  with polyRAD given the same overdispersion and 5 points ahead of polyRAD's
+  defaults. Fitting the bias gains as much here as on the 85 clones.
+- The structure priors add 0.2 points in both tools. polyRAD's finished at an
+  overdispersion of 75 with 703 samples, but with 85 it stopped with an error.
+- Agreement is lower than on the 85 clones for every caller because the
+  markers had no selection. At 331 of the 1,862 markers fewer than 80% of the
+  stored genotypes have the array's dosage, and at 153 fewer than half. No
+  sample is under 60%, and the median marker is at 95%. The disagreement is
+  between the two assays at particular markers, which is why the medians say
+  more than the means.
+- On four workers that other jobs were also using, `call` took 19 s with the
+  HWE prior, 38 s with the structure prior, and 233 s (HWE) and 432 s (norm)
+  with the bias fitted, while polyRAD's structure model took 90 s.
+
+**A vendor MADC with diploid and tetraploid samples (potato, second panel
+version).** File S4 of the same deposit is the MADC as DArT delivered it for
+the second panel version, with 375 samples, 52 of them diploid, and 3,915
+markers. File S3 has the paper's genotypes of those samples, and File S13
+its error against the array per marker, as the share of genotypes in another
+class of absent, mixed and fixed (the measure that suits both ploidies).
+`call` read File S4 as it is, with `--ploidy 4` and a `--ploidy-file` naming
+the diploids (each sample's ploidy came from its genotypes in File S3). It
+wrote 3,906 target records, 5,879 records in the `all` VCF and 3,915
+haplotype records. Nine markers have no target record because their Ref and
+Alt tags differ at more than one position. The median depth is 273 reads.
+78 samples are on the array (38 diploid, 40 tetraploid), and 2,603 markers
+are in both files with the same alleles and have a target record, which
+gives 202,143 genotypes with reads.
+
+| Caller | Same dosage, all | Diploids (98,339) | Tetraploids (103,804) | Another class per marker, mean and median |
+|---|---|---|---|---|
+| File S13 as published | | | | 5.3%, 3% |
+| Genotypes stored in File S3 | 91.83% | 92.61% | 91.09% | 5.3%, 2.6% |
+| `call --prior hwe --allele-bias fit` | 91.91% | 92.61% | 91.25% | 5.1%, 2.6% |
+| `call --prior norm --allele-bias fit` | 91.89% | 92.58% | 91.23% | 5.1%, 2.6% |
+| `call --prior hwe` (the defaults, no filters) | 89.14% | 92.02% | 86.41% | 5.7%, 2.6% |
+| `call --prior norm` | 88.80% | 92.04% | 85.74% | 5.7%, 2.6% |
+| `call --prior structure` | 89.31% | 92.03% | 86.74% | 5.7%, 2.6% |
+| polyRAD `IterateHWE`, overdispersion 30 | 89.38% | 92.28% | 86.62% | 5.4%, 2.6% |
+| polyRAD `IteratePopStruct`, overdispersion 30 | 89.60% | 92.31% | 87.03% | 5.4%, 2.6% |
+| `call` with polyRAD's settings | 86.25% | 92.62% | 80.21% | 6.6%, 3.8% |
+| polyRAD `IterateHWE`, overdispersion 9 | 86.23% | 92.60% | 80.20% | 6.6%, 3.8% |
+| polyRAD `IteratePopStruct`, overdispersion 9 | 87.80% | 92.64% | 83.22% | 6.2%, 3.8% |
+
+File S13 rounds to two decimals, and the stored genotypes scored here give a
+mean of 5.30% against its 5.28%.
+
+- One run calls a vendor MADC of mixed ploidy, and with the bias fitted the
+  result is level with the paper's genotypes for the diploids and 0.2 points
+  above them for the tetraploids. The estimate was an
+  overdispersion of 100 and a background rate of 0.003, and 1,507 of the
+  3,904 fitted biases are outside 0.8 to 1.25.
+- Without the bias (estimate 30 and 0.005) the tetraploids are 4.8 points
+  behind, level with polyRAD at the same overdispersion and 6.2 points ahead
+  of polyRAD's defaults.
+- For the diploids the defaults are 0.6 points behind polyRAD's settings. The
+  two differ in 1,512 diploid genotypes at 528 markers. In 1,034 the array has
+  a heterozygote that the defaults call as fixed and polyRAD's settings as
+  mixed, and in 445 the array has a fixed genotype that the defaults get
+  right. These are markers where one allele gives few reads. For example, a
+  diploid heterozygote with 210 reference and 47 alternate reads, at a marker
+  with a fitted bias of 0.27, gets a call without the alternate allele under
+  an overdispersion of 30, because with a background rate the homozygote's
+  distribution has a long tail. Under an overdispersion of 9, which lets a
+  heterozygote stray further from half, it comes out mixed. Fitting the bias
+  settles it and gives 92.61%.
+- The default filters keep 87.5% of the genotypes (98.4% of the diploid,
+  77.1% of the tetraploid), and 92.2% of those have the array's dosage.
+- On shared workers the run that wrote all three VCFs took 88 s, the norm
+  prior 34 s, the structure prior 63 s, and the runs with the bias 159 to
+  169 s, while polyRAD's structure model took 113 to 200 s.
+
+**Which rows a target genotype counts.** `call` counts every row of a marker
+by the base it has at the target, so a RefMatch or AltMatch haplotype adds
+its reads to the allele it carries. A workflow that takes the exact Ref and
+Alt rows only, as the sweetpotato study below did, leaves those reads out.
+The potato vendor MADC and the array decide between the two.
+File S4 was cut down to its 7,830 Ref and Alt rows (of 13,187) and called
+again.
+
+| Counts | `--prior hwe`, for all, diploids and tetraploids | With the bias fitted |
+|---|---|---|
+| Every row, by its base at the target | 89.14%, 92.02%, 86.41% | 91.91%, 92.61%, 91.25% |
+| Ref and Alt rows only | 82.06%, 85.25%, 79.04% | 84.36%, 85.77%, 83.03% |
+
+With the Ref and Alt rows alone 7 points fewer genotypes have the array's
+dosage, and 2.1% of the genotypes have no reads at all. The reads on the
+other rows are reads of the target's alleles.
+
+**Which thresholds on the VCF remove the worst markers.** The two potato
+panels have array dosages for every marker and no selection for good
+behaviour, so they show which statistics of a `call` VCF pick out the markers
+that disagree with the array. Both runs used `--prior hwe --allele-bias
+fit` and no filters, so that every genotype has its GQ. A marker is
+"bad" when fewer than 80% of its genotypes have the array's dosage. That
+holds for 324 of 1,862 on the first panel and 229 of 2,602 on the second.
+
+For a genotype, on the first panel (550,052 genotypes) and the second
+(202,143), the table gives the share with the array's dosage among those
+kept, and the share kept.
+
+| Genotype kept when | First panel | Second panel |
+|---|---|---|
+| Any GQ | 87.5%, all | 91.9%, all |
+| GQ 10 or more | 90.8% of 90.3% | 93.2% of 96.2% |
+| GQ 20 or more | 92.4% of 80.4% | 93.9% of 91.1% |
+| GQ 30 or more | 93.1% of 70.3% | 94.2% of 84.6% |
+| GQ 40 or more | 93.4% of 59.4% | 94.3% of 76.4% |
+| GQ 10 or more and depth 10 or more (the defaults) | 91.3% of 89.4% | 93.3% of 96% |
+
+For a marker, how well each statistic separates the bad markers from the
+others (the probability that a bad marker ranks worse than a good one, where
+0.5 is chance), with every sample of the VCF used and no truth:
+
+| Statistic | First panel | Second panel |
+|---|---|---|
+| Share of samples that pass the default filters (call rate) | 0.86 | 0.83 |
+| Mean depth | 0.78 | 0.66 |
+| Estimated share miscalled (1 minus the mean posterior of the called genotype) | 0.77 | 0.77 |
+| Fewer heterozygous calls than random mating gives at the marker's allele frequency | 0.76 | 0.59 |
+| Mean GQ | 0.73 | 0.69 |
+| `BIAS`, as distance from 1 | 0.69 | 0.67 |
+| Minor allele frequency | 0.56 | 0.46 |
+
+Filters, as markers removed, share of the removed that are bad, share of the
+bad markers removed, and the agreement of the genotypes that pass the default
+filters at the markers left (91.3% and 93.3% with no marker filter):
+
+| Marker removed when | First panel | Second panel |
+|---|---|---|
+| Call rate under 0.8 | 284 / 64% / 56% / 92.8% | 205 / 36% / 32% / 94.0% |
+| Call rate under 0.9 | 555 / 45% / 77% / 94.1% | 530 / 28% / 65% / 95.0% |
+| `BIAS` outside 0.5 to 2 | 162 / 62% / 31% / 92.8% | 179 / 32% / 25% / 93.9% |
+| `BIAS` outside 0.33 to 3 | 94 / 73% / 21% / 92.5% | 69 / 42% / 13% / 93.6% |
+| Estimated share miscalled over 0.15 | 90 / 88% / 24% / 91.5% | 33 / 70% / 10% / 93.4% |
+| Heterozygous calls 0.2 under expectation | 25 / 92% / 7% / 91.8% | 20 / 95% / 8% / 93.6% |
+| Mean depth under 30 | 120 / 79% / 29% / 91.7% | 63 / 51% / 14% / 93.4% |
+| Call rate under 0.8, or `BIAS` outside 0.5 to 2 | 369 / 58% / 66% / 93.6% | 333 / 31% / 45% / 94.4% |
+
+- GQ sorts genotypes as far as 20, and beyond that the genotypes lost are
+  mostly right ones. A genotype with a GQ of 30 or more is wrong 6 to 7 times
+  in 100 here, where its posterior says once in 1,000. The errors left are at
+  markers where the model is confident and the array differs, which a
+  genotype threshold cannot reach.
+- The call rate under the default filters is the best single marker
+  statistic on both panels. At an equal number of markers removed, the lowest
+  call rates take out more bad markers than the most extreme biases, the
+  highest miscall estimates or the lowest depths (of 200 removed on the first
+  panel, 146, 111, 133 and 125 are bad).
+- `BIAS` helps less as a filter than its use in updog suggests. A marker
+  with a strong bias gets the right calls once the run fits the bias, so the
+  range 0.5 to 2 removes 62 good markers of 162 on the first panel and 121 of
+  179 on the second. Added to a call-rate filter it gains 0.2 to 0.3 points
+  on the first panel over removing the same number by call rate alone, and
+  nothing on the second.
+- Two statistics remove few markers and almost only bad ones. They are a
+  deficit of heterozygous calls of 0.2, which is what a null allele gives,
+  and a miscall estimate over 0.15.
+- Without the bias fitted the GQs of a biased panel are lower and a call-rate
+  threshold removes far more. Under 0.8 it removes 454 markers on the first
+  panel and 1,125 on the second. The thresholds above belong to a run with
+  the bias.
+- On the delta smelt panel, which has no such markers, the same rules remove
+  little. Of 983 records 16 or 17 have a call rate under 0.8, and 37 of 946 a
+  bias outside 0.5 to 2 (16 outside 0.33 to 3).
+- No filter finds every bad marker, and the worst are not a calling problem.
+  Of the 132 and 84 markers with under half their genotypes right, the
+  called dosage follows the array's closely (correlation 0.9 or more) at 5
+  and 2, and at the others the two assays measure something different. The
+  strictest filter in the table, a call rate under 0.9, still leaves 30% and
+  38% of them.
+
+**Replicates of eight hexaploid sweetpotato clones.** The deposit of a study
+of DNA from sweetpotato leaves and roots (Zenodo record 22288064, CC-BY) has
+a vendor MADC of 80 samples, ten of each of eight clones, and the study's
+genotypes from updog's `norm` model (`multidog`, ploidy 6, written by BIGr's
+`updog2vcf`). There is no second assay, so the measure is how often two
+samples of one clone get the same dosage. The MADC as delivered names each
+sample twice, once per extraction method, and `call` refuses repeated sample
+names, so the second of each pair got a suffix.
+
+The study's genotypes use the exact Ref and Alt rows, so `call` first ran
+on those rows alone (6,240 of 19,319), which gives both tools the same
+counts. 2,636 markers are in every output and 622,513 pairs of samples of one
+clone both have reads:
+
+| Caller | Pairs with the same dosage | Different dosages among the eight clones, per marker | Same genotype as the study's |
+|---|---|---|---|
+| updog `norm`, as stored in the deposit | 87.31% | 2.16 | |
+| `call --prior norm --allele-bias fit` | 86.68% | 2.18 | 90.86% |
+| `call --prior norm` | 86.14% | 2.12 | 80.76% |
+| `call --prior hwe --allele-bias fit` | 85.66% | 2.19 | 87.48% |
+| `call --prior hwe` | 84.79% | 2.17 | 80.24% |
+| `call` with polyRAD's settings | 80.02% | 2.00 | 74.57% |
+| `call --prior hwe`, default filters | 99.02% of the 53.0% of pairs with both called | 1.77 | 93.70% |
+| `call --prior norm --allele-bias fit`, default filters | 96.90% of the 65.9% | 2.01 | 93.69% |
+
+- On the same counts `call` with the norm prior and the bias fitted is 0.6
+  points behind updog in agreement between replicates and gives the study's
+  genotype in 91% of cases. The eight clones are ten samples each, which is
+  not a population in Hardy-Weinberg proportions, and the norm prior suits it
+  better than the HWE prior by 1 to 1.4 points.
+- The estimate was an overdispersion of 50 and a background rate of 0.002,
+  and 150 and 0.001 with the bias fitted. The default filters leave two
+  thirds or less of the pairs called, and 97 to 99% of those agree.
+- With every row counted, as `call` does by default, the picture changes.
+  Then 72.8% (HWE) to 75.9% (norm) of pairs agree, the clones show 3.2
+  different dosages per marker instead of 2.2, and only 36% of the genotypes
+  are the study's. At Chr01_000084128 the Alt row has 7 reads in all 80
+  samples and the study's genotypes have no alternate allele. AltMatch rows
+  with the alternate base carry 7 to 29% of each sample's reads, alike within
+  a clone and different between clones, and `call` gives dosages of 1 and 2.
+- Agreement between replicates cannot rank the two count sets, because a
+  marker that looks monomorphic agrees with itself. The potato comparison
+  above can, because there the rows left out are reads of the target's
+  alleles. The lower agreement with every row counted is what more
+  heterozygous genotypes cost in a hexaploid at this overdispersion, and no
+  truth for these clones is at hand to say how many of them are right.
+
+**Tables from updog's and polyRAD's simulators.** To have truth that does not
+come from MADCATS code, the simulators the two packages ship (`rgeno` and
+`rflexdog` in updog, and `SimGenotypes` and `SimAlleleDepth` in polyRAD) also
+drew read counts, 150 markers by 150 samples per table, with
+negative-binomial depths of mean 150, or 25 where the table is marked low
+depth. updog's tables have a sequencing-error rate of 0.5%, an overdispersion
+of 49–499 on polyRAD's scale drawn per marker and, where marked biased, a bias
+of exp(N(0, 0.5)) per marker. polyRAD's have an overdispersion of 20, a
+contamination rate of 0.001 and an error rate of 0.001. The first eight rows
+are the tetraploid tables of the earlier comparison (100 markers, 150 samples,
+20–60 reads, overdispersion 40, 0.5% read errors, bias 2^N(0, 0.5) where
+marked). The table gives the share of genotypes whose most probable dosage is
+the true one, without filters, and polyRAD is `IterateHWE` with its defaults:
+
+| Table | polyRAD | updog `norm` | `call` hwe | `call` norm | hwe + bias | norm + bias |
+|---|---|---|---|---|---|---|
+| 4x random mating | – | 87.5% | 89.5% | 89.5% | 89.1% | 88.9% |
+| 4x F1 | – | 88.7% | 89.5% | 90.7% | 85.6% | 89.9% |
+| 4x two subpopulations | – | 88.8% | 89.8% | 90.2% | 87.2% | 88.7% |
+| 4x inbred lines | – | 83.4% | 97.4% | 98.6% | 71.7% | 90.3% |
+| 4x random mating, biased | – | 86.0% | 81.8% | 81.3% | 87.4% | 87.4% |
+| 4x F1, biased | – | 86.9% | 85.5% | 85.2% | 85.9% | 88.9% |
+| 4x two subpopulations, biased | – | 89.0% | 85.4% | 85.4% | 88.7% | 89.6% |
+| 4x inbred lines, biased | – | 84.9% | 97.3% | 98.4% | 72.8% | 89.8% |
+| updog 4x random mating | 84.3% | 96.7% | 96.8% | 96.7% | 96.7% | 96.7% |
+| updog 4x random mating, biased | 72.3% | 96.3% | 82.3% | 81.5% | 96.2% | 96.2% |
+| updog 4x F1, biased | 76.1% | 94.0% | 81.6% | 81.1% | 87.6% | 93.9% |
+| updog 4x `norm` genotypes, biased | 74.6% | 95.9% | 84.2% | 83.6% | 95.8% | 95.9% |
+| updog 2x random mating, biased | 99.5% | 100.0% | 99.6% | 99.6% | 100.0% | 100.0% |
+| updog 6x random mating, biased | 58.3% | 86.4% | 67.3% | 66.6% | 86.5% | 86.3% |
+| updog 4x random mating, biased, low depth | 74.5% | 84.1% | 76.3% | 75.6% | 84.6% | 84.4% |
+| polyRAD 4x outbred | 87.0% | 87.3% | 89.0% | 88.8% | 88.5% | 88.5% |
+| polyRAD 4x, inbreeding 0.5 | 88.7% | 93.6% | 93.2% | 93.9% | 90.7% | 93.1% |
+| polyRAD 2x outbred | 99.7% | 99.9% | 99.9% | 99.9% | 99.9% | 99.9% |
+| polyRAD 6x outbred | 73.1% | 65.7% | 75.3% | 75.2% | 71.7% | 65.3% |
+| polyRAD 4x outbred, low depth | 81.5% | 79.2% | 82.4% | 82.4% | 81.8% | 81.7% |
+
+`call` leaves a sample without reads uncalled, and the other two call it from
+the prior. Such samples are 0.1% of the low-depth tables, and the scores for
+`call` leave them out. What the table shows:
+
+- Without bias in the data, `call` without bias fitting is within half a point
+  of updog or ahead of it on every table. It is ahead by 0 to 3 points on
+  outbred tetraploids, 10 on the polyRAD hexaploid and 14 to 15 on inbred
+  lines. On polyRAD's partly inbred table `hwe` is 0.4 behind and `norm` 0.3
+  ahead.
+- With bias in the data, `--prior norm --allele-bias fit` is within 0.7 points
+  of updog on all seven of updog's tables and ahead of it on the four biased
+  tables of the first group. Without bias fitting `call` is 8 to 20 points
+  behind updog on updog's biased polyploid tables.
+- Fitting a bias that is not there costs 0 to 1.5 points on outbred
+  tetraploids with `--prior norm`. Fitting one costs 8 points on inbred lines,
+  whether or not the data are biased, and 10 on the polyRAD hexaploid. updog,
+  which always fits a bias, is at 83–85% and 66% on those tables. Without
+  heterozygotes, or with seven dosage classes of scattered counts, a bias and
+  a shift of the dosages are hard to tell apart.
+- `--prior hwe --allele-bias fit` fails where the samples are not in
+  Hardy-Weinberg proportions, with 72–73% on inbred lines, and 86–88% on the
+  three F1 tables against 89–93% with `norm`. The bias needs a prior that can
+  follow the genotype proportions.
+- polyRAD with its default overdispersion of 9 is 2 to 12.5 points below
+  `call` hwe, the same model with estimated values, on updog's polyploid
+  tables, whose scatter is far smaller than 9 allows. On polyRAD's own tables,
+  simulated with 20, it is 0 to 4.5 points below.
+- With no bias fitted, the mean probability `call` gives its called dosage is
+  within 1.5 points of its accuracy on every table without bias in the data.
+  With `--prior norm --allele-bias fit` it is within 3 points on the outbred
+  tetraploid tables, apart from updog's F1 table (4 above). updog's is 4.5 to
+  8 points above its accuracy on the outbred tetraploid tables that are not
+  its own and 0 to 4 above on its own tables, 21 above on the polyRAD
+  hexaploid and 22 below on inbred lines.
+- With the bias fitted, the overdispersion estimate was one grid step high on
+  several unbiased tables (50 for a simulated 40, 25 for 20), and wrong on the
+  polyRAD hexaploid, at 10 with a background rate of 0.0002, where the
+  simulation used 20 and 0.001 and the estimate without bias gave 20 and
+  0.001.
+
+**Other seeds, and samples of mixed ploidy.** The tables above are one draw
+each. Fifteen scenarios of the same two simulators were drawn again with
+other seeds (150 samples, 150 markers), and `call`, polyRAD and, for the
+first seed, updog called them. Two seeds finished all fifteen tables and two
+more finished part of them before the runs reached their time limit, so each
+scenario has two to four draws.
+
+Three of the scenarios have diploid, tetraploid and hexaploid samples in one
+table, which the tables above did not test (polyRAD's simulator,
+overdispersion 20). Share of dosages right, in all and by ploidy, as means
+over the draws:
+
+| Scenario | `call` hwe for all, 2x, 4x and 6x | `call` structure | polyRAD `IterateHWE`, overdispersion 20 | polyRAD `IteratePopStruct`, overdispersion 20 |
+|---|---|---|---|---|
+| One population, 25 reads | 85.6%, 99.1%, 82.1%, 65.5% | 85.6%, 99.1%, 82.1%, 65.5% | 85.5%, 99.0%, 82.1%, 65.5% | 84.3%, 99.0%, 80.5%, 62.5% |
+| Three groups, 25 reads | 86.8%, 99.2%, 83.9%, 67.7% | 87.9%, 99.3%, 85.2%, 70.8% | 86.7%, 99.1%, 83.8%, 67.7% | 87.5%, 99.1%, 84.6%, 70.3% |
+| Three groups, 8 reads | 79.2%, 95.6%, 73.7%, 57.6% | 81.1%, 95.9%, 76.1%, 61.3% | 79.0%, 95.5%, 73.4%, 57.3% | 80.5%, 95.5%, 75.4%, 60.4% |
+
+- With samples of three ploidies in one table `call` with the HWE prior has
+  polyRAD's shares at the same overdispersion, to 0.3 points for every
+  ploidy, and `structure` is 0.4 to 0.6 points above polyRAD's
+  population-structure model where there are groups. With one population
+  `structure` equals `hwe` and polyRAD's structure model loses 1.2 points,
+  3 for the hexaploids.
+- The other twelve scenarios repeat the comparison above, and the draws agree
+  with it. Without bias in the data `call` is level with updog on updog's
+  tetraploids (97.0% against 96.9%) and ahead on polyRAD's low-depth
+  tetraploids (82.4% against 78.7%) and hexaploids (73.7% against 63.1%).
+  With bias in the data, `--prior norm --allele-bias fit` has 96.5% against
+  updog's 96.7% on biased tetraploids, 84.9% against 84.0% on hexaploids and
+  92.1% against 90.6% on the F1 table, and is 1.1 points behind at low depth
+  (84.7% against 85.8%).
+- Draws of one scenario differ by 1.5 points at most for `call` on the
+  tables without bias, and by up to 3 where a bias in the data stays
+  unfitted. The F1 table stands apart. Each draw picks new parental genotypes,
+  and `--prior hwe` ranges from 75.2% to 82.7% where `--prior norm --allele-bias
+  fit` ranges from 91.0% to 93.6%.
+- The overdispersion estimate was the simulated 20 on polyRAD's tables in
+  most draws (18 or 25 in the others), and 30 or 40 on the mixed-ploidy table
+  at 8 reads.
+
+**Time and memory.** All three tools called one table, the first 1,000
+markers of I195 × J432 (186 tetraploid samples, 2,486 MADC rows), with target
+records and default filters, on a four-core Intel Xeon at 2.1 GHz with 15 GB
+of memory. Each command ran in its own session, and every process in that
+session was sampled ten times a second for the wall time, the CPU time of all
+its processes together, and the peak of their summed proportional memory,
+which counts a page shared by several processes once. polyRAD is
+`IterateHWE` with an overdispersion of 9 followed by `GetProbableGenotypes`,
+and updog is `multidog` with `model = "norm"`. Both read the reference and
+alternate counts `call` derives from the MADC rows. `IterateHWE` has no
+option to use more than one core.
+
+| Tool and settings | Cores | Wall | CPU | Peak memory |
+|---|---|---|---|---|
+| polyRAD 2.0.1, `IterateHWE` | 1 | 5 s | 5 s | 284 MB |
+| `call` with polyRAD's settings (nothing estimated) | 1 | 6.5 s | 6 s | 56 MB |
+| `call` with polyRAD's settings | 4 | 2 s | 7 s | 109 MB |
+| `call --prior hwe` (the defaults) | 1 | 23 s | 22 s | 59 MB |
+| `call --prior hwe` | 4 | 6.5 s | 23 s | 159 MB |
+| `call --prior norm` | 1 | 24 s | 24 s | 58 MB |
+| `call --prior norm` | 4 | 7 s | 25 s | 159 MB |
+| `call --prior structure` | 1 | 30 s | 29 s | 67 MB |
+| `call --prior structure` | 4 | 9 s | 32 s | 204 MB |
+| `call --prior hwe --allele-bias fit` | 4 | 43 s | 160 s | 182 MB |
+| `call --prior norm --allele-bias fit` | 1 | 170 s | 168 s | 64 MB |
+| `call --prior norm --allele-bias fit` | 4 | 47 s | 170 s | 181 MB |
+| updog 2.1.7, `norm` | 1 | 1,115 s | 1,108 s | 281 MB |
+| updog 2.1.7, `norm` | 4 | 325 s | 1,128 s | 765 MB |
+
+The estimate of the overdispersion and the background-read rate is a fixed
+cost, because it works on at most 20,000 sample-by-marker cells however large
+the table is (107 of the 1,000 markers here). The same runs on one core with
+the two values given as numbers, so that the run estimates nothing:
+
+| Settings, values given | Wall | Share of the full run |
+|---|---|---|
+| `--prior hwe` | 4.5 s | 4.5 of 23 s |
+| `--prior norm` | 7 s | 7 of 24 s |
+| `--prior norm --allele-bias fit` | 57 s | 57 of 170 s |
+
+- With polyRAD's settings `call` takes 6.5 s on one core where polyRAD takes
+  5 s, in a fifth of the memory, and 2 s on four cores.
+- A default run spends 18 of its 23 s on the estimate. Calling alone takes
+  4.5 s with `hwe` and 7 s with `norm`.
+- With the bias fitted the estimate takes about 115 s, since it fits the bias
+  of every sampled marker again for each pair of values tried. Calling with
+  the bias takes 57 s, eight times as long as without.
+- The whole run with the bias is 6.5 times as fast as updog on one core and 7
+  times on four, with the accuracy shown above. Without the bias,
+  `call --prior norm` is 46 times as fast as updog on one core and 45 times on
+  four.
+- Four workers give 3.1 to 3.6 times the speed of one. Memory with four
+  workers is that of five Python processes, 110–205 MB.
+
+The `call` rows come from a second measurement, after a review of the code
+for work done more than once. polyRAD's and updog's rows are from the first
+measurement. Before the review the default run took 33 s on one core and 10 s
+on four, `norm` 38 s and 10 s, and `norm` with the bias 301 s and 80 s.
+Calling alone took 6 s, 10 s and 97 s. `call` with polyRAD's settings, whose
+code changed least, took 7 s then and 6.5 s now, so the two measurements are
+of comparable machines. Three changes account for the gain, and none changes
+a result (51 output files of twelve runs were the same byte for byte before
+and after):
+
+- The code computes the likelihoods of a record's read counts once and not
+  in every pass. They depend on the allele frequencies only through
+  polyRAD's contamination term, so it recomputes them in every pass only
+  when `--contamination-rate` is above 0.
+- The estimate chose its markers again for every background-read rate it
+  tried, and now chooses them once.
+- The code computes the binomial coefficient of a sample's counts once per
+  sample and the terms that depend only on the overdispersion tried once per
+  value, not once per dosage.
+
+**Shortening the estimate when the bias is fitted was tried and not done.**
+With the bias fitted, two thirds of a run is the read-model estimate (113 of
+170 s above). On the benchmark table, in one process, the estimate takes 108 s
+against 17 s without the bias. It works on 107 markers, tries five background
+rates and passes over the markers nine times, and each pass fits every
+marker's bias again, 963 fits of 0.1 s. A fit calls the record at about 21
+bias values (17 to 43), and each call takes 3 passes with `hwe`, 4 with `norm`
+and 6 with the free weights the estimate uses. A profile of the fit found no
+step done twice. The time is in the passes themselves, not in the read-count
+likelihoods, which the fit already computes once per bias value.
+
+That leaves fitting the bias less often, tried in three ways:
+
+| Change | Estimate on the benchmark table | What it cost |
+|---|---|---|
+| None | 108 s, 150 and 0.0005 | |
+| Fit each marker's bias once, under the read model the search starts from | not run | The bias depends on the overdispersion the fit uses. Against the fit under the final read model, the log bias differed by a median of 0.14 and by more than 0.05 at 64 of the 107 markers (9 of 107 when fitted under an overdispersion of 100 where 150 is final) |
+| Keep each marker's bias for an overdispersion when the search moves to another background rate | 86 s, 150 and 0.001 | A different background rate on both real tables (0.003 on potato where it is 0.001), for a whole run that is 19% shorter on the benchmark table and 5% longer on potato. Potato accuracy did not change (96.59% against 96.57%) |
+| Start the search from an estimate made on a quarter of the markers | 53 s, 150 and 0.0005 | No gain without the bias (17.3 s against 16.9 s). With an eighth of the markers, 91 s with the bias and 24 s without. The gain depends on the pilot landing near the answer |
+
+None was kept. The first two change what the estimate finds, because two
+neighbouring background rates often fit almost equally well and any change in
+the biases decides between them. The third leaves the estimate alone but does
+not reliably save time. A run with the bias gets shorter with more workers,
+with `--overdispersion` and `--background-rate` given as numbers once a first
+run has estimated them (57 s where the full run takes 170 s), or with a
+compiled kernel, which is not planned.
+
+**Keeping a fitted bias only where it earns its place (`--allele-bias auto`).**
+Fitting the bias raises agreement with the array by 4 points on the potato
+data and lowers accuracy on tables without bias, by up to 8 points for
+hexaploids pooled from real diploid reads (below). A rule was tried in a
+scratch copy of the module, and then built. Under it, a record keeps its
+fitted bias only when the fit raises the log-likelihood, after the prior on
+the bias, by a set margin over calling without one. Each run used
+`--prior hwe` and the read model that the data set's own run with the bias
+had estimated, so that only the rule differs. Share of genotypes right,
+without filters:
+
+| Data set | No bias (its own read model) | Bias always | Margin 2 | Margin 5 | Margin 10 | Margin 20 |
+|---|---|---|---|---|---|---|
+| Potato, 85 clones, against the array | 92.26% | 96.60% | 96.59% | 96.56% | 96.47% | 96.23% |
+| Potato vendor MADC, diploids | 92.02% | 92.61% | 92.60% | 92.60% | 92.60% | 92.58% |
+| Potato vendor MADC, tetraploids | 86.41% | 91.25% | 91.25% | 91.23% | 91.19% | 91.15% |
+| Delta smelt targets (diploid) | 99.41% | 99.28% | 99.27% | 99.27% | 99.27% | 99.27% |
+| Delta smelt off-target | 99.70% | 99.39% | 99.39% | 99.39% | 99.39% | 99.39% |
+| Pooled tetraploids, 50 reads, targets | 90.56% | 89.65% | 90.17% | 90.46% | 90.53% | 90.64% |
+| Pooled hexaploids, 50 reads, targets | 77.60% | 69.83% | 75.53% | 77.17% | 77.60% | 77.60% |
+| Pooled hexaploids, off-target | 89.03% | 85.92% | 88.03% | 88.56% | 88.99% | 89.03% |
+
+Potato keeps a bias at 1,513, 1,153, 965, 789 and 590 of 1,544 records at
+margins 0, 2, 5, 10 and 20. The vendor MADC keeps one at 3,851, 3,266, 2,949,
+2,591 and 2,155 of 3,904. Smelt keeps one at 905, 330, 195, 137 and 84 of 946.
+Pooled tetraploids keep one at 920, 123, 53, 29 and 19 of 946. Pooled
+hexaploids keep one at 926, 89, 40, 26 and 18 of 944.
+
+- A margin of 10 keeps the gain where there is bias (96.47% of 96.60%,
+  91.19% of 91.25%) and removes the loss where there is none (90.53% against
+  90.56%, 77.60% against 77.60%). On real unbiased reads nine records in ten
+  give the bias up, while on potato half to two thirds keep it.
+- Smelt stays 0.14 points (targets) and 0.31 (off-target) under the run
+  without bias at every margin. There the loss does not come with the many
+  small biases. It comes with the read model the bias run estimated
+  (overdispersion 200 where the run without bias has 150) or with the few
+  records that keep a large bias.
+- The rule is now `--allele-bias auto`, with a margin of 10
+  (`BIAS_AUTO_MIN_GAIN`). A record that gives its bias up gets the same call
+  as without one, since the call at a bias of 1 is among those the search
+  makes. The output still holds its fitted bias. `INFO/BIAS` and the bias
+  table hold the fit for every two-allele record, the same values a run with
+  `fit` writes, and a record called without it carries `INFO/BIASUNUSED`
+  (`Used` 0 in the table). On the potato data 755 of 1,544 records are called
+  without their bias, and 26 of those have a fitted bias outside 0.8 to 1.25,
+  down to 0.37, which a filter on the bias would not see if the field held
+  the bias used. With the read model the run itself estimates, `auto` gives
+  the figures of the margin-10 column for all five data sets, and on the
+  potato data the same records and bias table as the scratch copy.
+- The estimate of the overdispersion and background rate fits every record's
+  bias and keeps it, as under `fit`. Applying the rule in the estimate too
+  gave estimates that were the same or one step of the background rate apart
+  (potato 300 and 0.002 against 0.001, pooled tetraploids 500 and 0.002
+  against 0.003), and calls that were the same or 0.02 to 0.07 points worse
+  (potato 96.45% against 96.47%, pooled tetraploids 90.46% against 90.53%).
+- `off` stays the default. `auto` takes as long as `fit`, several times a run
+  without a bias, and on smelt it is 0.14 points under `off`.
+
+**`auto` on other kinds of population, and inbred lines.** The rule was chosen
+on five data sets of outbred samples. The twenty tables of the simulator
+comparison above (the same draws) were called again with each prior and each
+setting of `--allele-bias`, every run with the read model it estimates. Share
+of dosages right, without filters, and the records whose bias `auto` used:
+
+| Table | hwe, `off` | `fit` | `auto` | norm, `off` | `fit` | `auto` | Biases `auto` used with hwe and norm |
+|---|---|---|---|---|---|---|---|
+| 4x random mating | 89.5% | 89.1% | 89.5% | 89.5% | 89.0% | 89.4% | 0 of 100, 0 of 100 |
+| 4x F1 | 89.5% | 85.6% | 89.5% | 90.7% | 90.0% | 90.7% | 0 of 100, 0 of 100 |
+| 4x two subpopulations | 89.8% | 87.2% | 88.6% | 90.2% | 88.7% | 90.0% | 9 of 100, 1 of 100 |
+| 4x inbred lines | 97.4% | 71.7% | 71.7% | 98.6% | 90.3% | 90.3% | 100 of 100, 100 of 100 |
+| 4x random mating, biased | 81.8% | 87.4% | 85.4% | 81.3% | 87.4% | 85.2% | 22 of 100, 20 of 100 |
+| 4x F1, biased | 85.5% | 85.9% | 85.2% | 85.2% | 88.9% | 86.5% | 21 of 100, 13 of 100 |
+| 4x two subpopulations, biased | 85.4% | 88.7% | 87.9% | 85.4% | 89.6% | 87.7% | 18 of 100, 12 of 100 |
+| 4x inbred lines, biased | 97.3% | 72.8% | 72.8% | 98.4% | 89.8% | 89.8% | 100 of 100, 100 of 100 |
+| updog 4x random mating | 96.8% | 96.7% | 96.8% | 96.7% | 96.7% | 96.7% | 0 of 150, 0 of 150 |
+| updog 4x random mating, biased | 82.3% | 96.2% | 96.1% | 81.5% | 96.2% | 96.1% | 115 of 150, 115 of 150 |
+| updog 4x F1, biased | 81.6% | 87.6% | 90.5% | 81.1% | 93.9% | 93.8% | 109 of 150, 107 of 150 |
+| updog 4x `norm` genotypes, biased | 84.3% | 95.8% | 95.7% | 83.6% | 95.9% | 95.8% | 114 of 150, 114 of 150 |
+| updog 2x random mating, biased | 99.6% | 100.0% | 100.0% | 99.6% | 100.0% | 100.0% | 115 of 150, 115 of 150 |
+| updog 6x random mating, biased | 67.3% | 86.5% | 83.8% | 66.6% | 86.3% | 82.6% | 76 of 150, 69 of 150 |
+| updog 4x random mating, biased, low depth | 76.3% | 84.6% | 83.0% | 75.6% | 84.4% | 82.2% | 66 of 150, 56 of 150 |
+| polyRAD 4x outbred | 89.0% | 88.5% | 89.0% | 88.9% | 88.5% | 88.9% | 0 of 150, 0 of 150 |
+| polyRAD 4x, inbreeding 0.5 | 93.2% | 90.7% | 92.9% | 93.9% | 93.1% | 94.1% | 14 of 150, 2 of 150 |
+| polyRAD 2x outbred | 99.9% | 99.9% | 99.9% | 99.9% | 99.9% | 99.9% | 0 of 150, 0 of 150 |
+| polyRAD 6x outbred | 75.3% | 71.8% | 73.4% | 75.2% | 65.3% | 72.0% | 0 of 150, 0 of 150 |
+| polyRAD 4x outbred, low depth | 82.4% | 81.8% | 82.4% | 82.4% | 81.7% | 82.4% | 0 of 150, 0 of 150 |
+
+Eighty of these figures repeat the earlier table. Seventy-nine came out the
+same. `--prior norm --allele-bias fit` on updog's F1 table gives 93.9% where
+the earlier table recorded 93.3%, and that table now has 93.9%.
+
+- Without bias in the data, `auto` uses no record's bias in one population or
+  an F1 family (six tables) and is within 0.1 points of `off`, where `fit`
+  loses up to 3.8 points. In two subpopulations it uses 9 and 1 of 100 and
+  loses 1.2 points with `hwe` and 0.2 with `norm`. With half-inbred samples
+  it uses 14 and 2 of 150 and is within 0.3 points of `off`.
+- With bias in the data, how much of the gain `auto` keeps goes with the depth
+  and the size of the biases. On updog's tetraploid tables at 150 reads it
+  uses three quarters of the biases and is within 0.2 points of `fit` (ahead
+  of it by 3.0 on the F1 table with `hwe`). At 25 reads it uses 4 in 10 and
+  is 1.6 to 2.1 points behind, and on the hexaploids it uses half and is 2.7
+  to 3.7 behind. On the first group's biased tables (20 to 60 reads, smaller
+  biases) it uses an eighth to a fifth and is 0.8 to 2.4 points behind
+  `fit`, and 0.3 below `off` on the F1 table with `hwe`.
+- On the polyRAD hexaploid table `auto` uses no record's bias and is still
+  1.9 points (`hwe`) and 3.2 (`norm`) under `off`. The loss comes with the
+  read model a run with a bias estimates. It has an overdispersion of 10 and
+  a background rate of 0.0002, where the simulation used 20 and 0.001, the
+  values the run without a bias estimates.
+- On inbred lines `auto` fails as `fit` does. Every record's bias ends at a
+  limit of the search (0.135 or 7.39) with a gain of 19 to 115, over the
+  margin of 10, so the rule uses every one. A bias changes the expected read
+  fraction of the heterozygous dosages only. Pushed to the limit under a
+  prior that expects heterozygotes, it lets samples with all their reads on
+  one allele pass for one to three copies. With `hwe`, the run calls 2,222
+  of 6,965 samples without the allele with one to three copies, where the
+  run without a bias miscalls 208.
+
+For inbred lines the setting that matters is the selfing rate. The two inbred
+tables with `--prior hwe`, how many of the 100 records ended at a limit, and
+how many `auto` used:
+
+| Table, selfing rate | `off` | `fit` | `auto` | At a limit | `auto` used |
+|---|---|---|---|---|---|
+| 4x inbred lines, none | 97.4% | 71.7% | 71.7% | 100 | 100 |
+| 4x inbred lines, 0.95 | 99.6% | 98.5% | 99.4% | 85 | 7 |
+| 4x inbred lines, 0.99 | 99.9% | 99.6% | 99.9% | 0 | 0 |
+| 4x inbred lines, biased, none | 97.3% | 72.8% | 72.8% | 100 | 100 |
+| 4x inbred lines, biased, 0.95 | 99.6% | 98.3% | 99.0% | 79 | 18 |
+| 4x inbred lines, biased, 0.99 | 99.8% | 99.7% | 99.8% | 0 | 0 |
+
+With the selfing rate given, the prior no longer wants heterozygotes and the
+bias has little to gain (at 0.99 no gain reaches 3). The bias in the data
+makes no difference to these samples. Without a bias fitted, the biased and
+unbiased tables are within 0.1 points of each other.
+
+A scratch copy tried a change to the rule, so that under `auto` a bias that
+ends at a limit of the search goes unused. Each data set under the read model
+of its run with `auto`, with `--prior hwe`:
+
+| Data set | `auto` | `auto`, biases at a limit not used | At a limit and used |
+|---|---|---|---|
+| 4x inbred lines | 71.7% | 97.6% | 100 of 100 |
+| 4x inbred lines, biased | 72.8% | 97.6% | 100 of 100 |
+| The other six tables of the first group | unchanged | unchanged | 0 of 100 |
+| Potato, 85 clones, against the array | 96.47% | 96.36% | 4 of 1,544 |
+| Potato vendor MADC | 91.88% | 91.80% | 25 of 3,904 |
+| Delta smelt targets | 99.27% | 99.27% | 10 of 946 |
+| Delta smelt off-target | 99.39% | 99.43% | |
+| Pooled tetraploids, 50 reads, targets | 90.53% | 90.53% | 15 of 946 |
+| Pooled hexaploids, 50 reads, targets | 77.60% | 77.60% | 23 of 944 |
+
+It restores the inbred tables (98.7% and 98.5% with `--prior norm`) and costs
+0.1 points on both potato sets, where the few markers at a limit are strongly
+biased in truth. The share of records at a limit separates the cases without
+changing a call. It is 0.3 to 2.5% on the five real data sets and all of them
+on inbred lines.
+
+The rule was then built (`ModelSettings.reject_bias_at_limit`), because the
+gain on inbred lines was judged worth the 0.1 points lost on potato. Under
+`auto`, `call` does not use a bias at a limit of the search and warns, the
+bias table gives the reason in a `Rejected` column and the QC JSON lists the
+records. `fit` still uses such a bias, and warns when a fifth or more of the
+fits end at a limit.
+
+**What `auto` changed on the unbiased hexaploid table, and the read model of
+a record called without its bias.** On the polyRAD hexaploid table `auto`
+used no record's bias and was still 1.85 points under `off`. Every record got
+the same call as without a bias, so the difference had to be in the two
+values every record shares, and it was. The run had an overdispersion of 10
+where `off` estimates 20, and a background rate of 0.0002 where it estimates
+0.001. Run without a bias at each pair:
+
+| Overdispersion, background rate | Share of dosages right |
+|---|---|
+| 20, 0.001 (what `off` estimates) | 75.28% |
+| 10, 0.0002 (what the run with a bias estimated) | 73.43%, the figure of `auto` |
+| 10, 0.001 | 73.55% |
+| 20, 0.0002 | 75.15% |
+
+The overdispersion accounts for 1.7 of the 1.85 points. It was not a better
+fit of a different model but a search that stopped early. Log-likelihood of
+the markers the estimate uses, at the better background rate for each value:
+
+| Overdispersion | Without a bias | With every record's bias fitted |
+|---|---|---|
+| 10 | −77,432 | −77,294 |
+| 20 | −77,297 | −77,189 |
+
+With the bias fitted too, 20 is more probable than 10 by 105. The estimate
+calls every marker at the current overdispersion, holds each marker's allele
+frequency, dosage weights and bias, scores every overdispersion with them,
+and repeats from the best until the choice stops changing. With a bias and
+seven dosage weights fitted at 10 and held, 10 scored best, so started from
+polyRAD's 9 the search moved to 10 and stayed. Two changes followed:
+
+- The estimate with a bias now starts from the estimate without one. On this
+  table it then finds 20, and `fit` goes from 71.75% to 73.78% (73.88% under
+  the read model of `off`, so 1.4 of its 3.5 points under `off` are the
+  biases themselves).
+- Under `auto`, a record called without its bias uses the estimate made
+  without a bias, the same way `off` does. Only the records that keep their
+  bias use the estimate made with the bias fitted. On this table `auto` then
+  has the genotypes of `off`.
+
+The table compares four ways of choosing the read model under `auto`, each
+with the limit rule and `--prior hwe`. It gives the share of dosages right,
+and in brackets how far the mean probability `call` gives its called dosage
+lies above that share (positive means over-confident):
+
+| Table | Every record under the estimate with every bias fitted (as before) | Records without their bias under the estimate without a bias (built) | Every record under the estimate without a bias | One estimate that applies the rule itself |
+|---|---|---|---|---|
+| 4x random mating, biased | 85.35% (+2.3) | 85.00% (−1.2) | 84.02% (−1.1) | 84.02% (−1.1) |
+| updog 4x random mating, biased | 96.14% (+0.6) | 95.94% (−0.6) | 93.14% (−3.0) | |
+| updog 4x random mating, biased, low depth | 83.02% (+2.8) | 82.82% (0.0) | 79.94% (+0.8) | |
+| updog 4x F1, biased | 90.53% (+5.8) | 90.65% (+4.6) | 87.99% (+2.6) | |
+| updog 6x random mating, biased | 83.84% (+4.2) | 83.04% (−0.2) | | |
+| 4x two subpopulations | 88.57% (+2.8) | 88.45% (+2.2) | | |
+| polyRAD 4x, inbreeding 0.5 | 92.94% (+2.4) | 92.53% (+2.0) | | |
+| 4x random mating | 89.49% (+1.0) | 89.49% (+0.1), as `off` | | |
+| Potato, 85 clones, against the array | 96.34% | 96.37% | 96.41% | 96.34% |
+| Potato vendor MADC | 91.80% | 91.76% | 91.47% | 91.80% |
+| Delta smelt targets | 99.27% | 99.27% | 99.28% | 99.27% |
+| Pooled tetraploids, 50 reads | 90.46% | 90.46% | 90.46% | 90.46% |
+| Pooled hexaploids, 50 reads | 77.60% | 77.60% | 77.60% | 77.60% |
+
+- Refitting the read model pays off for the records that keep their bias.
+  With every record under the estimate without a bias, the biased simulated
+  tables lose 1 to 3 points and the vendor MADC 0.3.
+- One estimate that applies the rule itself did not move from where it
+  started. Started from the estimate without a bias, few biases gain the
+  margin under its wide scatter, so the scatter stays wide (first row).
+- For the records called without their bias, the estimate with every bias
+  fitted is between 0.1 points worse and 0.8 better on the simulated tables
+  and no better on the real data. It is over-confident on every simulated
+  table, by 0.6 to 5.8 points. With the estimate without a bias the four
+  random-mating tables with bias are within 1.2 points and the table
+  without bias within 0.1, as `off` is. These records now get the estimate
+  without a bias, so a record `auto` leaves without a bias is then the
+  record `off` writes, on every table.
+
+**Replicates and calibration of `off`, `fit` and `auto`.** The comparisons
+above are one draw per scenario, and several came before the rules were
+final. With the rules as built, three sets of simulated tables were called
+with each setting of `--allele-bias`, without filters:
+
+- Ten scenarios drawn with stated seeds, five draws each, from the model of
+  the first group of tables (100 markers, 150 samples, 20 to 60 reads, an
+  overdispersion of 40, 0.5% of reads showing the wrong allele, and where
+  marked a bias of 2^N(0, 0.5) per marker), tetraploid and hexaploid.
+- Seven scenarios of updog's simulator, four draws each (150 markers, 150
+  samples, 150 reads or 25 at low depth, a bias of exp(N(0, 0.5))).
+- Eight scenarios of polyRAD's simulator, four draws each, three of them
+  with diploid, tetraploid and hexaploid samples in one table.
+
+Share of dosages right with `--prior hwe`, as the mean over the draws, and
+for `auto` against `off` the difference within each draw:
+
+| Scenario | Draws | `off` | `auto` | `fit` | `auto` minus `off`, mean (lowest to highest draw) | Biases `auto` used |
+|---|---|---|---|---|---|---|
+| 4x random mating | 5 | 89.69% | 89.69% | 89.23% | +0.00 (+0.00 to +0.00) | 0% |
+| 4x random mating, biased | 5 | 83.90% | 86.98% | 88.68% | +3.08 (+2.71 to +3.61) | 24% |
+| 4x F1 | 5 | 90.05% | 89.37% | 85.29% | -0.68 (-1.17 to -0.09) | 2% |
+| 4x F1, biased | 5 | 85.56% | 86.58% | 87.05% | +1.02 (-0.07 to +2.21) | 27% |
+| 4x two subpopulations | 5 | 89.65% | 89.02% | 87.63% | -0.63 (-0.79 to -0.37) | 4% |
+| 4x two subpopulations, biased | 5 | 83.63% | 85.52% | 87.12% | +1.89 (+0.70 to +2.39) | 25% |
+| 4x inbred lines | 5 | 97.34% | 97.34% | 73.71% | +0.00 (+0.00 to +0.00) | 0% |
+| 4x inbred lines, biased | 5 | 97.16% | 97.16% | 71.60% | +0.00 (+0.00 to +0.00) | 0% |
+| 6x random mating | 5 | 75.02% | 75.02% | 73.26% | +0.00 (+0.00 to +0.00) | 0% |
+| 6x random mating, biased | 5 | 66.69% | 67.83% | 72.56% | +1.14 (+0.45 to +1.83) | 7% |
+| updog 4x random mating | 4 | 96.99% | 96.99% | 96.91% | +0.00 (+0.00 to +0.00) | 0% |
+| updog 4x random mating, biased | 4 | 84.80% | 96.25% | 96.46% | +11.45 (+9.80 to +13.47) | 72% |
+| updog 4x random mating, biased, low depth | 4 | 76.10% | 82.82% | 84.70% | +6.72 (+5.63 to +8.03) | 35% |
+| updog 4x `norm` genotypes, biased | 4 | 82.47% | 95.35% | 95.74% | +12.88 (+11.46 to +14.55) | 70% |
+| updog 4x F1, biased | 4 | 79.28% | 83.95% | 81.44% | +4.67 (-0.99 to +8.21) | 70% |
+| updog 2x random mating, biased | 4 | 99.63% | 99.98% | 99.98% | +0.35 (+0.24 to +0.63) | 75% |
+| updog 6x random mating, biased | 4 | 66.73% | 82.56% | 85.83% | +15.82 (+14.68 to +19.05) | 52% |
+| polyRAD 4x outbred | 4 | 88.94% | 88.94% | 88.53% | +0.00 (+0.00 to +0.00) | 0% |
+| polyRAD 4x outbred, low depth | 4 | 82.39% | 82.39% | 81.91% | +0.00 (+0.00 to +0.00) | 0% |
+| polyRAD 4x, inbreeding 0.5 | 4 | 93.47% | 92.68% | 90.61% | -0.79 (-1.11 to -0.60) | 12% |
+| polyRAD 2x outbred | 4 | 99.94% | 99.94% | 99.94% | +0.00 (+0.00 to +0.00) | 0% |
+| polyRAD 6x outbred | 4 | 73.68% | 73.68% | 72.38% | +0.00 (+0.00 to +0.00) | 0% |
+| polyRAD 2x, 4x and 6x, one population, 25 reads | 4 | 85.49% | 85.49% | 85.28% | +0.00 (+0.00 to +0.00) | 0% |
+| polyRAD 2x, 4x and 6x, three groups, 25 reads | 4 | 86.81% | 86.80% | 86.54% | -0.01 (-0.03 to +0.00) | 0% |
+| polyRAD 2x, 4x and 6x, three groups, 8 reads | 4 | 79.33% | 79.31% | 79.04% | -0.02 (-0.10 to +0.00) | 0% |
+
+Calibration. The probability `call` gives a called genotype comes from its
+GQ. The figure is the mean of that probability over the called genotypes
+minus the share of them that are right, in points, as the mean over the
+draws, and is positive when the calls are over-confident.
+
+| Scenario | `off` | `auto` | `fit` |
+|---|---|---|---|
+| 4x random mating | -0.1 | -0.1 | +0.6 |
+| 4x random mating, biased | +1.9 | -0.3 | +1.1 |
+| 4x F1 | -0.3 | +0.2 | +3.0 |
+| 4x F1, biased | +2.4 | +1.1 | +2.3 |
+| 4x two subpopulations | +0.5 | +1.2 | +2.9 |
+| 4x two subpopulations, biased | +2.1 | +1.3 | +2.7 |
+| 4x inbred lines | +0.4 | +0.4 | +14.4 |
+| 4x inbred lines, biased | +0.5 | +0.5 | +14.0 |
+| 6x random mating | -0.5 | -0.5 | +4.0 |
+| 6x random mating, biased | +4.6 | +3.7 | +5.0 |
+| updog 4x random mating | +0.3 | +0.3 | +0.4 |
+| updog 4x random mating, biased | +5.4 | -0.5 | +0.5 |
+| updog 4x random mating, biased, low depth | +4.8 | -0.2 | +1.1 |
+| updog 4x `norm` genotypes, biased | +6.4 | -0.6 | +0.8 |
+| updog 4x F1, biased | +8.6 | +11.1 | +14.7 |
+| updog 2x random mating, biased | 0.0 | 0.0 | 0.0 |
+| updog 6x random mating, biased | +10.8 | 0.0 | +2.2 |
+| polyRAD 4x outbred | -0.2 | -0.2 | +0.4 |
+| polyRAD 4x outbred, low depth | 0.0 | 0.0 | +0.5 |
+| polyRAD 4x, inbreeding 0.5 | +1.4 | +2.3 | +4.7 |
+| polyRAD 2x outbred | 0.0 | 0.0 | 0.0 |
+| polyRAD 6x outbred | -0.1 | -0.1 | +1.4 |
+| polyRAD 2x, 4x and 6x, one population, 25 reads | +0.2 | +0.2 | +0.7 |
+| polyRAD 2x, 4x and 6x, three groups, 25 reads | +0.3 | +0.4 | +1.6 |
+| polyRAD 2x, 4x and 6x, three groups, 8 reads | +0.7 | +0.8 | +2.1 |
+
+- Where the data have no bias and the samples are one population or inbred
+  lines, `auto` is `off` in every draw. No record keeps a bias, and the
+  genotypes are the same. That holds for diploids, tetraploids and
+  hexaploids from all three simulators, and for diploid, tetraploid and
+  hexaploid samples in one table, where `fit` loses up to 1.8 points, and
+  for inbred lines, where `fit` loses 24 to 26. The polyRAD hexaploid
+  scenario is the one on which `auto` was 1.9 points under `off` before a
+  record without its bias got the read model of `off`. With three groups of
+  samples of mixed ploidy `auto` is within 0.1 points of `off`.
+- Where the data have a bias, what `auto` keeps of the gain of `fit` goes
+  with the depth and the size of the biases. It keeps 97 to 100% at 150
+  reads in diploids and tetraploids and 83% in hexaploids, 78% at 25 reads,
+  and at 20 to 60 reads with the smaller biases 54 to 68% in tetraploids and
+  19% in hexaploids, where it uses 7 records in 100.
+- `auto` is the best calibrated of the three where the samples mate at
+  random and the data have a bias. It is within 0.6 points on the five such
+  tetraploid and diploid scenarios and exact on updog's hexaploids, where
+  `off` is over-confident by up to 10.8 points and `fit` by up to 2.2. The
+  exception is the hexaploids at 20 to 60 reads, where it uses few biases
+  and stays near `off` (+3.7 against +4.6).
+- In F1 families, two subpopulations and half-inbred samples without bias,
+  `auto` with `--prior hwe` uses a bias at 2, 4 and 12 records in 100 and
+  loses 0.7, 0.6 and 0.8 points (`fit` loses 4.8, 2.0 and 2.9). The prior
+  does not fit such samples, and a bias can make up for it. None of these
+  biases ends at a limit of the search, so the limit rule does not see them.
+  On updog's F1 tables with bias every setting is over-confident under
+  `hwe`, by 9 to 15 points.
+
+The same with `--prior norm`, on the scenarios it ran on:
+
+| Scenario | Draws | `off` | `auto` | `fit` | `auto` minus `off`, mean (lowest to highest draw) | Biases `auto` used |
+|---|---|---|---|---|---|---|
+| 4x random mating | 5 | 89.66% | 89.66% | 89.15% | +0.00 (+0.00 to +0.00) | 0% |
+| 4x random mating, biased | 5 | 83.37% | 86.26% | 88.56% | +2.89 (+2.37 to +3.77) | 20% |
+| 4x F1 | 5 | 91.02% | 91.02% | 90.51% | +0.00 (+0.00 to +0.00) | 0% |
+| 4x F1, biased | 5 | 85.52% | 89.09% | 91.42% | +3.57 (+2.01 to +4.93) | 24% |
+| 4x two subpopulations | 5 | 89.94% | 89.85% | 88.79% | -0.09 (-0.18 to +0.00) | 1% |
+| 4x two subpopulations, biased | 5 | 83.84% | 86.22% | 88.34% | +2.38 (+1.23 to +2.86) | 19% |
+| 4x inbred lines | 5 | 98.43% | 98.43% | 90.49% | +0.00 (+0.00 to +0.00) | 0% |
+| updog 4x F1, biased | 4 | 78.68% | 91.51% | 91.64% | +12.83 (+9.77 to +16.21) | 71% |
+| polyRAD 4x, inbreeding 0.5 | 4 | 94.07% | 93.99% | 93.05% | -0.09 (-0.16 to +0.00) | 2% |
+
+| Scenario | `off` | `auto` | `fit` |
+|---|---|---|---|
+| 4x random mating | 0.0 | 0.0 | +0.7 |
+| 4x random mating, biased | +2.8 | +0.5 | +1.3 |
+| 4x F1 | +0.4 | +0.4 | +1.1 |
+| 4x F1, biased | +4.6 | +1.9 | +1.2 |
+| 4x two subpopulations | +0.1 | +0.2 | +1.5 |
+| 4x two subpopulations, biased | +1.9 | +0.3 | +1.2 |
+| 4x inbred lines | +0.1 | +0.1 | -7.4 |
+| updog 4x F1, biased | +12.4 | +4.9 | +5.6 |
+| polyRAD 4x, inbreeding 0.5 | +0.8 | +0.9 | +2.2 |
+
+- With `norm`, `auto` on F1 families without bias uses no record's bias and
+  is `off` in every draw, and in two subpopulations it loses 0.1 points.
+- `norm` is ahead of `hwe` in F1 families, by 1.0 point without a bias (0.6
+  to 1.5 over the draws), by 2.5 with `auto` and 4.4 with `fit` where the
+  data have a bias, and on updog's F1 tables by 7.6 with `auto` and 10.2
+  with `fit` (91.5% and 91.6% against 84.0% and 81.4%). In two
+  subpopulations it is 0.3 ahead without a bias and 0.7 with `auto`. On
+  inbred lines it is 1.1 ahead without a selfing rate.
+- In one randomly mating population `norm` is level with `hwe` where the
+  data have no bias (0.03 points below) and 0.5 to 0.7 below it where they
+  have one and the run leaves it unfitted or uses `auto`. With `fit` it is
+  0.1 below.
+- On the half-inbred samples, where `auto` with `hwe` loses 0.8 points, a
+  prior that fits them removes the loss. With `norm`, `auto` uses 2 records
+  in 100 and is 0.1 points under its `off`, which is itself 0.6 above
+  `hwe`. With `--prior hwe --selfing-rate 0.5` the share is 93.91% without
+  a bias (93.47% for `hwe` alone) and 93.70% with `auto`, which uses 2 to 7
+  records of 150.
+- `--prior structure`, which takes no bias, is 0.6 points ahead of `hwe` in
+  two subpopulations without bias and 1.1 with (five draws each, 40
+  neighbours chosen in each), and equals `hwe` in one F1 family, where it
+  chose no neighbours in any draw.
+
+The real data sets with the rules as built, `--prior hwe`:
+
+| Data set | `off` | `auto` | `fit` | Biases `auto` used | Calibration of `off`, `auto`, `fit` |
+|---|---|---|---|---|---|
+| Potato, 85 clones, against the array | 92.26% | 96.37% | 96.59% | 785 of 1,544 | +4.8, +2.3, +2.5 |
+| Potato vendor MADC | 89.14% | 91.76% | 91.91% | 2,566 of 3,904 | |
+| Potato vendor MADC, diploids | 92.02% | 92.51% | 92.61% | | |
+| Potato vendor MADC, tetraploids | 86.41% | 91.06% | 91.25% | | |
+| Delta smelt targets | 99.41% | 99.27% | 99.28% | 127 of 946 | +0.5, +0.6, +0.6 |
+| Delta smelt off-target | 99.70% | 99.43% | 99.39% | | |
+| Pooled tetraploids, 50 reads, targets, three draws | 90.44% | 90.35% | 89.47% | 15, 16 and 29 of 946 | +1.1, +1.2, +2.3 |
+| Pooled hexaploids, 50 reads, targets, three draws | 77.79% | 77.79% | 71.03% | 3, 10 and 12 of 944 | +0.8, +0.8, +8.3 |
+
+- On the pooled polyploids, whose reads have no bias, `auto` is 0.1 points
+  under `off` in each tetraploid draw and equal to it at the targets in each
+  hexaploid draw, where `fit` loses 0.9 to 1.1 and 6.2 to 7.8.
+- On the potato clones `auto` halves the over-confidence of `off` against
+  the array (the array and the reads also differ for reasons a caller cannot
+  see, so the gap is not all the caller's). On the pooled reads its
+  calibration is that of `off`, and `fit` is over-confident by 2 and 8
+  points.
+- The limit rule under `auto` rejected 4 records on the potato clones, 25
+  on the vendor MADC, 10 on smelt and 14 to 23 on the pooled tables.
+
+**`MPP` and `PMC`, updog's two summaries of the posterior.** BIGr's
+`updog2vcf` writes updog's `maxpostprob` for each sample as `MPP` and its
+`prop_mis` for each marker as `PMC`, and its `filterVCF` filters on both.
+`call` writes them under those names on two-allele records. The source of
+updog 2.1.7 shows what the two values are:
+
+- `flexdog_full` (`R/ashdog.R`) takes each individual's posterior over the
+  dosages from `get_wik_mat` (`src/flexdog.cpp`). That posterior is the
+  prior times the beta-binomial likelihood at the fitted bias, sequencing
+  error and overdispersion, normalised. `geno` is the first dosage with the
+  largest posterior, `maxpostprob` is that posterior, and `prop_mis` is
+  `1 - mean(maxpostprob)`.
+- updog removes individuals with a missing count before the fit, and they
+  take no part in the mean. Individuals with a depth of 0 stay. Their
+  posterior is the prior and their `maxpostprob` its largest probability.
+  `multidog` drops a marker only when every individual has a depth of 0 or
+  is missing.
+- The documentation calls `prop_mis` the posterior proportion of individuals
+  mis-genotyped, and gives as an example discarding markers over 0.05 and
+  individuals with a `maxpostprob` under 0.95. The vignettes use 0.05
+  together with a bias between exp(-1) and exp(1), and call 0.2 a loose cut
+  to start from. Gerard et al.
+  (2018) define the two values and report the estimated minus the true
+  proportion misgenotyped, and Gerard and Ferrão (2020) report it by prior.
+- BIGr 0.7.2 writes `maxpostprob` and `prop_mis` unchanged. `filterVCF` sets
+  a genotype to missing where `MPP` is under `filter.MPP` and keeps markers
+  with `PMC` under `filter.PMC`. It reads `PMC` with the pattern
+  `PMC=([0-9.]+)`, which a number written with an exponent does not match,
+  and takes the INFO and FORMAT keys of a file from its first record.
+
+In `call` the posterior of a two-allele record is the same object, the prior
+times the beta-binomial likelihood normalised over the dosages
+(`dosage_posterior`), for whichever prior, bias and read model the call used.
+`MPP` is the largest value of `GP`, `GQ` is `MPP` on the Phred scale, and
+`PMC` is one minus the mean of `MPP`. Both have four decimals and no
+exponent. Three points needed a decision:
+
+- `PMC` leaves out samples without reads, and they have no `MPP`. `call`
+  writes no genotype for them, and counting them would mix missing data into
+  a statement about genotypes. This is what updog gives when it gets such
+  samples as missing. Given a depth of 0 they raise its value.
+- `--min-dp` and `--min-gq` do not enter `PMC`. It describes the model's fit
+  at the marker, as in updog, which filters nothing before computing it.
+- Records with more than two alleles carry neither. They have one posterior
+  per allele, and `MPC` is an upper bound, not the genotype's probability.
+
+*Against updog's own numbers.* `scripts/make_updog_fixture.R` now stores
+`maxpostprob` and `prop_mis` of its 14 fits (regenerating it left every
+earlier value unchanged), and a fit of 100 tetraploids of which 8 have no
+reads. With updog's prior, bias and overdispersion, the record `call` writes:
+
+| Fit | Prior | updog `prop_mis` | `PMC` | Largest difference of `MPP` from `maxpostprob` |
+|---|---|---|---|---|
+| Random-mating tetraploids | norm | 0.11309 | 0.1131 | 0.0003 |
+| One hexaploid family | norm | 0.17282 | 0.1728 | 0.0001 |
+| Inbred diploids | norm | 0.00001 | 0 | 0.0001 |
+| Rare allele, tetraploids | norm | 0.00040 | 0.0004 | 0.0005 |
+| Tetraploids, bias 0.6 | norm, hw | 0.14372, 0.14516 | 0.1437, 0.1451 | 0.0006, 0.0004 |
+| Tetraploids, bias 1.9 | norm, hw | 0.16657, 0.16682 | 0.1666, 0.1668 | 0.0001, 0.0009 |
+| Tetraploids, no bias, bias fitted | norm, hw | 0.10257, 0.09483 | 0.1025, 0.0948 | 0.0010, 0.0010 |
+| Diploids, bias 0.5 | norm, hw | 0.00001, 0.00001 | 0, 0 | 0.0001, 0.0001 |
+| Hexaploid family, bias 1.5 | norm, hw | 0.36025, 0.40599 | 0.3602, 0.4059 | 0.0003, 0.0007 |
+
+In the fit with 8 samples without reads, updog's `prop_mis` is 0.15484 with
+them given a depth of 0 (each at 0.4046, the largest probability of the
+prior) and 0.11653 with them given as missing, and `call` writes 0.1165.
+
+*Against known genotypes.* On the replicate tables above, called without
+filters, `PMC` and the share of samples whose most probable dosage is wrong
+were compared marker by marker. Averaged over a table, `PMC` minus that
+share is the calibration gap of the table above with its sign turned.
+Different scripts computed the two, one from `GQ` and one from `GP`, and
+they agree. Mean over the draws, in points, `--prior hwe`, where negative is
+too low:
+
+| Table | `off` | `auto` | `fit` | Mean difference at one marker, `auto` |
+|---|---|---|---|---|
+| 4x random mating | +0.1 | +0.1 | −0.6 | 1.7 |
+| 4x random mating, biased | −2.0 | +0.2 | −1.2 | 3.2 |
+| 4x F1 | +0.3 | −0.3 | −3.0 | 2.3 |
+| 4x two subpopulations | −0.5 | −1.2 | −3.0 | 2.5 |
+| 4x inbred lines | −0.4 | −0.4 | −14.4 | 1.0 |
+| 6x random mating | +0.3 | +0.3 | −4.2 | 2.7 |
+| 6x random mating, biased | −4.7 | −3.8 | −5.1 | 7.0 |
+| updog 4x random mating | −0.3 | −0.3 | −0.4 | 1.1 |
+| updog 4x random mating, biased | −5.4 | +0.5 | −0.5 | 2.0 |
+| updog 6x random mating, biased | −10.9 | −0.1 | −2.3 | 6.5 |
+| updog 4x F1, biased | −8.7 | −11.1 | −14.7 | 13.7 |
+| polyRAD 4x outbred | +0.2 | +0.2 | −0.5 | 1.8 |
+| polyRAD 6x outbred | 0.0 | 0.0 | −1.5 | 2.7 |
+| polyRAD 4x outbred, low depth | −0.1 | −0.1 | −0.5 | 2.2 |
+| polyRAD 2x, 4x and 6x, three groups, 8 reads | −0.8 | −0.8 | −2.2 | 2.5 |
+
+updog's `prop_mis` on the tables it ran on (one draw each), beside
+`call` with `auto` on the same draw:
+
+| Table | `call`, hwe | `call`, norm | updog `norm` |
+|---|---|---|---|
+| updog 4x random mating | −0.3 | | −0.6 |
+| updog 4x random mating, biased | +0.1 | | −0.7 |
+| updog 4x random mating, biased, low depth | +0.3 | | −2.1 |
+| updog 6x random mating, biased | −1.5 | | −6.2 |
+| updog 4x F1, biased | −13.4 | −4.7 | −6.9 |
+| polyRAD 4x outbred | +0.9 | | −5.6 |
+| polyRAD 4x outbred, low depth | −0.6 | | −8.5 |
+| polyRAD 6x outbred | −0.4 | | −22.8 |
+| polyRAD 4x, inbreeding 0.5 | −1.9 | −0.7 | −3.8 |
+| Potato, 85 clones, against the array | −2.3 | | −2.3 |
+
+- Where the model fits the samples, `PMC` is the share of wrong genotypes to
+  within 0.4 points with `off` and `auto`. For one marker of 150 samples it
+  is off by 1.7 to 2.7 points on average.
+- Where the model does not fit, `PMC` is too low, as with a bias in the data
+  and none fitted (2 to 11 points), a bias fitted on inbred lines (14) and a
+  biased F1 family under `hwe` (9 to 15).
+- updog's value is further from the truth than `call`'s on every polyploid
+  table but the F1 one under `hwe`. On polyRAD's tables its overdispersion,
+  fitted at every marker, read less scatter than the simulation put in. It
+  had a median of 41, 95 and 248 on `call`'s scale in the three tables, for
+  a simulated 20, and in the hexaploid table 23% of markers got a bias
+  beyond 1.5-fold where the simulation had none.
+- `PMC` depends on ploidy and depth as much as on the marker. Of the 4x
+  random-mating markers at 20 to 60 reads, 17% have a `PMC` under 0.05, and
+  of the 6x ones under 1%. Nothing is wrong with the others.
+
+*As a marker filter.* The test uses the two potato panels of the filter
+study above, called again with the code as committed (`--allele-bias fit`,
+which reproduces the figures of that study). A marker is bad when fewer than
+80% of its genotypes have the array's dosage. Markers removed, share of them
+bad, share of the bad removed, and agreement of the genotypes that pass the
+default filters at the markers left (91.3% and 93.3% with no marker filter):
+
+| Marker removed when | First panel | Second panel |
+|---|---|---|
+| `PMC` of 0.05 or more | 356, 52%, 57%, 92.7% | 290, 32%, 40%, 94.2% |
+| `PMC` of 0.1 or more | 164, 71%, 36%, 91.8% | 86, 51%, 19%, 93.6% |
+| `PMC` of 0.2 or more | 53, 94%, 15%, 91.3% | 17, 94%, 7%, 93.4% |
+| Call rate under 0.9 | 555, 45%, 77%, 94.1% | 530, 28%, 65%, 95.0% |
+| As many markers as the row above, by highest `PMC` | 555, 40%, 69%, 93.2% | 530, 25%, 58%, 94.7% |
+
+- The call rate under the default filters finds more of the bad markers than
+  `PMC` at an equal number removed. On both panels every marker with a
+  `PMC` of 0.05 or more also has a call rate under 0.9.
+- With `auto` the figures are close. On the first panel a `PMC` of 0.05 or
+  more removes 383 markers and leaves 92.2% agreement (90.9% with no marker
+  filter), and a call rate under 0.9 removes 590 and leaves 93.8%. On the
+  second they give 555 and 94.1% (from 93.3%) against 811 and 94.8%.
+- On the 85 potato clones, with `auto`, a `PMC` under 0.05 keeps 1,438 of
+  1,544 markers and raises agreement of all genotypes from 96.4% to 97.0%,
+  while updog's `prop_mis` under 0.05 keeps 1,466 of its markers and raises
+  its agreement from 96.7% to 97.4%.
+
+*Read by BIGr.* BIGr failed to install here (its dependency vcfR is not
+available), so `filterVCF` itself never ran. Its two functions that read
+INFO, copied from its source and run on the potato VCF of `call`, find
+`PMC` and `BIAS` among the keys of the first record and read all 1,544
+values of each as written. `filter.PMC = 0.05` keeps 1,438 records. `MPP`
+taken by its place in FORMAT, as vcfR's `extract.gt` takes it, is a number in
+131,224 cells and missing in the 16 without reads, and `filter.MPP = 0.95`
+would set 2,687 of 126,058 genotypes to missing. In an `all` VCF whose first
+record has more than two alleles, `filterVCF` would not find the two keys.
+
+**The structure prior (`--prior structure`).** polyRAD's `IteratePopStruct`
+gives each sample its own allele frequencies. It runs a principal component
+analysis of the genotype estimates of all markers, regresses every allele on
+the components, and repeats both with the calling until they settle. A port
+would need a matrix library and would replace the marker-by-marker design
+with an iteration over the whole table. `call` instead finds, once, the
+samples most like each sample (`find_neighbours`) and then calls each record
+separately with Hardy-Weinberg proportions at the allele frequency among a
+sample's neighbours. This is a second run of the record's iteration
+(`_iterate_record`), started from the result of the first. Likeness is the
+sum of squared
+differences between two samples' expected allele shares over the markers,
+from a first pass with the `hwe` prior, which ranks pairs as a genomic
+relationship matrix would. The number of neighbours (0, 5, 10, 20, 40 or 80)
+is the one whose neighbours, found on one half of the markers, best predict
+the samples' shares at the other half. A choice of 0 is the `hwe` prior.
+
+The test tables are tetraploid, with 300 samples and 500 markers, read
+counts from polyRAD's `SimAlleleDepth` (overdispersion 20, contamination and
+error rates 0.001) and negative-binomial depths of mean 8, 25 or 150. The
+populations are three groups of 100 with Balding-Nichols allele frequencies
+at three values of FST, a cline in which every sample is a different mixture
+of two sources (FST 0.3 between them), fifteen full-sib families of twenty,
+and one random-mating population. The last two rows are the 85 potato clones
+above with every read kept with probability 10/366 or 25/366, scored against
+the array genotypes. polyRAD got the simulated overdispersion (75 for the
+potato rows), and `call` got that value and a background rate of 0.001
+(0.003). Share of genotypes with reads whose most probable dosage is the true
+one:
+
+| Population | Mean depth | polyRAD `IterateHWE` | polyRAD `IteratePopStruct` | `call` hwe | `call` structure | Neighbours chosen |
+|---|---|---|---|---|---|---|
+| Three groups, FST 0.05 | 8 | 71.2% | 71.3% | 71.1% | 71.9% | 80 |
+| Three groups, FST 0.15 | 8 | 72.3% | 74.7% | 72.3% | 75.1% | 80 |
+| Three groups, FST 0.15 | 25 | 83.2% | 84.6% | 83.4% | 84.8% | 80 |
+| Three groups, FST 0.15 | 150 | 89.5% | 90.3% | 89.7% | 90.5% | 80 |
+| Three groups, FST 0.30 | 8 | 73.9% | 79.0% | 73.9% | 79.4% | 80 |
+| Three groups, FST 0.30 | 25 | 84.7% | 87.0% | 84.8% | 87.3% | 80 |
+| Cline | 8 | 75.4% | 76.7% | 75.4% | 76.7% | 80 |
+| Cline | 25 | 85.1% | 85.7% | 85.3% | 85.8% | 80 |
+| Fifteen families | 8 | 70.8% | 73.1% | 70.8% | 73.8% | 20 |
+| Fifteen families | 25 | 81.9% | 83.4% | 82.0% | 83.9% | 20 |
+| One population | 8 | 70.5% | 67.1% | 70.5% | 70.5% | 0 |
+| Potato families, thinned | 10 | 71.0% | 71.1% | 70.9% | 71.8% | 10 |
+| Potato families, thinned | 25 | 80.8% | 81.4% | 80.7% | 81.4% | 10 |
+
+- The structure prior calls as many genotypes correctly as `IteratePopStruct`
+  on every table or more, by up to 0.7 points. The cline is the case
+  principal components describe best, and the two are level there.
+- On the six tables with three groups it equals what calling each group
+  separately with the `hwe` prior gives (72.0%, 75.1%, 84.8%, 90.5%, 79.4%
+  and 87.3%), which is the most a prior can gain from knowing the groups.
+- With one population `IteratePopStruct` kept 51 components and lost 3.4
+  points. The structure prior chose 0 neighbours.
+- The gain over `hwe` falls with depth. It is 0.8 to 5.5 points at 8 reads,
+  0.5 to 2.5 at 25, and 0.8 at 150. At full depth the potato clones go from
+  92.3% to 92.3% (10 neighbours), and the two alfalfa populations from
+  90.87% and 90.04% agreement with the published dosages to 90.89% and
+  89.98% (20 neighbours each).
+- With the read model estimated instead of given, three of the tables, run
+  again, gave the same shares (79.4%, 73.8% and 71.8%).
+
+A test bench with one likelihood and one first pass (not in the repository,
+built on numpy) compared three ways of using the same relationships. They
+were the nearest samples as above, principal components with their number
+chosen on held-out markers, and a ridge predictor from the whole relationship
+matrix with its shrinkage chosen the same way. On the group and cline tables
+the three were within 0.3 points of each other. On the families the nearest
+samples gave 73.8% and 83.9%, the components 73.1% and 83.8%, and the ridge
+predictor 72.7% and 83.4%. On the thinned potato counts the ridge predictor
+failed (33.9% and 56.0%, with the least shrinkage offered), and the other two
+were level (71.9% and 81.3% against 71.7% and 81.4%). All three left a
+sample's own value out of its own prediction.
+
+The number of neighbours, components or the shrinkage has to be chosen on
+markers that took no part in measuring the relationships. Chosen on the same
+markers, the bench took the least shrinkage and the most components on offer
+(44.1% and 72.9% on the first table, against 72.3% for `hwe`), because each
+marker is then one of the features its own prediction uses.
+
+On the benchmark table of "Time and memory" the structure prior took 30 s on
+one worker against 23 s for `hwe`, and 9 s against 6.5 s on four, with 204 MB
+against 159 MB. The read-model estimate is 18 s of both. With the read model
+given it took 10.6 s against 4.0 s on one worker. That time covers the first
+pass over the markers that the samples are compared on, the comparison, and
+the second run of every record. (An earlier version of this paragraph gave
+34.6 s against 33.4 s for the whole run, which understated the difference.
+That code, measured again with the read model given, took 12.5 s against
+5.1 s.) On the simulated tables, 500 markers and 300 samples, it took 4 to
+5 s against 2 s on four workers with the read model given.
+
+No accuracy test covers ploidies other than four, samples of mixed ploidy,
+or read counts from other simulators. A run with diploid and tetraploid
+samples and all three VCF types completes, and `bcftools view` reads its
+output. The prior does not combine with the allelic bias or the selfing
+rate, and `call` refuses both combinations.
+
+**Family priors, measured and not built.** updog's `f1` model and polyRAD's
+`PipelineMapping2Parents` give the offspring of a cross the dosages their
+parents' genotypes can segregate into. A test bench (not in the repository)
+measured whether `call` needs such a prior. It uses the `call` likelihood
+and, per family and marker, the pair of parental dosages that makes the
+reads most probable, under polysomic inheritance without double reduction
+and with 1% of the prior spread evenly over the dosages for off-types.
+
+One biparental population with both parents among the samples is the common
+case. The two alfalfa populations have that. Their reads were also thinned,
+parents included, and the calls of the 974 and 986 published markers compared
+with the published dosages, which come from the full depth:
+
+| Population | Mean depth | hwe | norm | structure | F1, both parents' reads | F1, one parent's reads | F1, offspring only |
+|---|---|---|---|---|---|---|---|
+| I195 × J432 | 174 | 90.87% | 90.11% | 90.85% | 91.01% | 90.82% | 90.64% |
+| I195 × J432 | 25 | 84.53% | 84.08% | 84.60% | 85.14% | 84.95% | 84.79% |
+| I195 × J432 | 10 | 75.72% | 76.04% | 75.74% | 76.73% | 76.63% | 76.58% |
+| E115 × F628 | 424 | 90.04% | 89.80% | 89.98% | 90.33% | 90.26% | 90.15% |
+| E115 × F628 | 25 | 82.23% | 82.25% | 82.25% | 82.84% | 82.78% | 82.71% |
+| E115 × F628 | 10 | 74.15% | 74.68% | 74.33% | 75.05% | 74.99% | 74.94% |
+
+With both parents' reads the F1 prior is 0.1 to 0.3 points above the best of
+the three priors `call` has at full depth, 0.5 to 0.6 at 25 reads and 0.4 to
+0.7 at 10. The parents' reads account for 0.1 to 0.4 of that. The rest comes
+from the segregation shape, which a family of this size shows by itself.
+
+Many small families are the other case. On the potato half-diallel (ten
+families of 1 to 20) and on fifteen simulated full-sib families of 20:
+
+| Data | Mean depth | hwe | structure | F1, parents estimated from offspring | F1, parental genotypes given |
+|---|---|---|---|---|---|
+| Simulated families | 8 | 70.8% | 73.8% | 75.0% | |
+| Simulated families | 25 | 82.0% | 83.9% | 84.9% | |
+| Potato, thinned | 10 | 70.9% | 71.8% | 71.8% | 76.1% |
+| Potato, thinned | 25 | 80.7% | 81.4% | 81.1% | 84.1% |
+| Potato, full depth | about 300 | 92.3% | 92.3% | 92.3% | 93.4% |
+
+Only parental genotypes known from elsewhere help much here. Those given were
+the article's phased parents, from array data and linkage analysis, which are
+better than a parent's own reads would give. That needs a pedigree, which is
+often not available, and is not built. A single biparental population gains
+under a point from an F1 prior, so that prior is not built either.
+
+A simulation of the biparental case also tried the parent models of the
+other two tools, polyRAD's `PipelineMapping2Parents` (F1, no linkage, given
+the overdispersion `call` estimated) and updog's `f1` model with both
+parents named, against updog's `norm`. The tables are tetraploid, with 200
+progeny and both parents and 300 markers, and their genotypes and reads come
+from polyRAD's simulators (`SimGenotypesMapping` and `SimAlleleDepth`,
+overdispersion 20, no bias) or updog's (`rgeno` and `rflexdog`, sequencing
+error 0.5%, overdispersion 49–499 and a bias of exp(N(0, 0.5)) per marker).
+The parents were sequenced like the progeny.
+Share of the progeny's genotypes called correctly:
+
+| Reads from | Mean depth | `call` hwe | `call` norm | `call` norm + bias | F1 prior on `call`'s likelihood | polyRAD mapping | updog `norm` | updog `f1` |
+|---|---|---|---|---|---|---|---|---|
+| polyRAD | 8 | 74.9% | 77.1% | | 77.5% | 77.3% | 74.0% | 75.4% |
+| polyRAD | 25 | 84.5% | 85.7% | | 86.0% | 85.8% | 80.6% | 82.3% |
+| polyRAD | 150 | 90.3% | 91.2% | | 91.3% | 91.2% | 88.9% | 89.5% |
+| updog | 8 | 69.3% | 70.1% | 75.3% | 70.3% | 70.6% | 75.5% | 74.4% |
+| updog | 25 | 79.4% | 79.1% | 87.8% | 80.1% | 80.0% | 87.6% | 87.6% |
+| updog | 150 | 85.2% | 84.5% | 97.1% | 85.5% | 84.9% | 97.1% | 97.3% |
+
+On unbiased reads the `norm` prior is within 0.4 points of the F1 prior and
+of polyRAD's mapping prior, because it fits the narrow spread of one family's
+dosages. On biased reads `call` with `norm` and the bias fitted is within 0.3
+points of updog's `norm` and `f1` at 25 and 150 reads. The structure prior
+gave the same shares as `hwe` on all six tables. polyRAD's mapping prior left
+13–16% of the genotypes of the biased tables uncalled.
+
+With 10% of the progeny replaced by unrelated samples (25 reads), true
+progeny and off-types apart:
+
+| Reads from | Caller | True progeny | Off-types |
+|---|---|---|---|
+| polyRAD | `call` hwe | 84.6% | 81.3% |
+| polyRAD | `call` norm | 85.8% | 79.4% |
+| polyRAD | F1 prior on `call`'s likelihood | 86.2% | 76.2% |
+| polyRAD | polyRAD `IterateHWE` | 84.4% | 81.4% |
+| polyRAD | polyRAD mapping | 86.1% | 70.8% |
+| polyRAD | updog `norm` | 79.9% | 78.9% |
+| polyRAD | updog `f1` | 82.4% | 75.6% |
+| updog | `call` norm + bias | 87.6% | 82.0% |
+| updog | updog `norm` | 87.6% | 82.6% |
+| updog | updog `f1` | 87.3% | 79.0% |
+| updog | polyRAD mapping | 78.1% | 65.6% |
+
+A family prior costs 3 to 11 points on the samples that are not of the
+family, because it leaves them only the family's dosage classes, and gains
+at most 2.5 points on those that are.
+
+The same parent models ran on the alfalfa populations, with the parents
+named and polyRAD given the overdispersion `call` estimated. Agreement with
+the published dosages, which updog itself called from the full depth. For
+polyRAD's mapping prior the brackets give the share of genotypes it called,
+and its agreement is among those:
+
+| Population | Mean depth | `call` hwe | `call` norm | `call` norm + bias | polyRAD `IterateHWE` | polyRAD mapping | updog `norm` | updog `f1` |
+|---|---|---|---|---|---|---|---|---|
+| I195 × J432 | 174 | 90.87% | 90.11% | 92.27% | 90.78% | 90.83% (92.7%) | 92.98% | 93.29% |
+| I195 × J432 | 25 | 84.53% | 84.08% | 85.77% | 84.44% | 85.12% (90.0%) | 86.26% | 86.61% |
+| I195 × J432 | 10 | 75.72% | 76.04% | 76.03% | 75.52% | 77.02% (87.5%) | 75.87% | 75.56% |
+| E115 × F628 | 424 | 90.04% | 89.80% | 92.00% | 89.93% | 90.42% (93.7%) | 92.68% | 93.06% |
+| E115 × F628 | 25 | 82.23% | 82.25% | 84.36% | 81.81% | 83.23% (90.9%) | 84.53% | 84.39% |
+
+E115 × F628 at 10 reads is missing because the run reached its time limit
+twice before that row. updog's `f1` model is 0.3 to 0.4 points above its
+`norm` at full depth and, in the first family, at 25 reads. In the second it
+is 0.1 below at 25 reads, and in the first 0.3 below at 10. polyRAD's mapping
+prior is 0.05 to 1.5 points above its `IterateHWE` on the genotypes it calls
+and leaves 6 to 13% uncalled. `call` with `norm` and the bias is 0.2 to 0.7
+points below updog's `norm` at full depth and at 25 reads and level with it
+at 10. The truth here favours updog, whose calls it is.
+
+**Priors on haplotype records.** Neither polyRAD's paper nor its package
+gives accuracy figures for multi-allele (haplotype) calls. The paper scores
+two-allele SNPs with array truth, and the package has import examples and
+small demonstration datasets without expected genotypes. On polyRAD's own
+DArTag example (`inst/extdata/DArTag_example.csv`, two markers with three and
+five haplotypes, four tetraploid samples) `call --vcf haplotype` with
+polyRAD's settings gives polyRAD's genotype for all eight sample-by-marker
+genotypes.
+
+The accuracy test used microhaplotype tables from polyRAD's simulators
+(`SimGenotypes`, `SimGenotypesMapping` and `SimAlleleDepth`, with
+overdispersion 20 and contamination and error rates 0.001). They have 300
+markers of 3 to 6 alleles and 300 samples, as one population, three groups
+(FST 0.15) or fifteen full-sib families of 20. polyRAD got the
+overdispersion, and `call` that and a background rate of 0.001. Share of
+genotypes with reads in which the dosage of every allele is right, without
+filters:
+
+| Ploidy | Population | Mean depth | polyRAD `IterateHWE` | polyRAD `IteratePopStruct` | `call` hwe | `call` norm | `call` structure | `call` uniform |
+|---|---|---|---|---|---|---|---|---|
+| 4 | One population | 25 | 75.0% | stopped with an error | 74.6% | 74.6% | 74.6% (0 neighbours) | 70.9% |
+| 4 | Three groups | 8 | 55.2% | 58.9% | 55.1% | 56.8% | 59.3% | 53.6% |
+| 4 | Three groups | 25 | 75.1% | 77.0% | 75.0% | 75.5% | 77.0% | 73.5% |
+| 4 | Three groups | 150 | 85.8% | 86.8% | 85.7% | 85.8% | 86.7% | 84.5% |
+| 4 | Families | 8 | 54.7% | 56.8% | 54.7% | 54.8% | 58.6% | 48.5% |
+| 4 | Families | 25 | 75.0% | 76.8% | 74.6% | 74.9% | 77.1% | 71.0% |
+| 2 | Three groups | 8 | 92.5% | 93.0% | 92.6% | 92.7% | 93.0% | 92.2% |
+| 2 | Families | 8 | 91.8% | 92.3% | 91.8% | 92.1% | 92.6% | 90.9% |
+
+- `hwe` is within 0.4 points of polyRAD's HWE prior, as it should be.
+- `structure` is never below `hwe` and gains 1 to 4 points in tetraploids
+  with groups or families. It is within 0.1 points of `IteratePopStruct` or
+  above it on every table, by 1.8 points on the low-depth families. With one
+  population it chooses 0 neighbours.
+- `norm` is never below `hwe` and gains at most 1.7 points. It takes two to
+  five times as long, and 2 and 11 of the 300 records of the two low-depth
+  tetraploid tables reached the iteration limit.
+- `uniform` is the lowest on every table, by up to 6 points.
+
+With the default filter (`--min-marginal-posterior 0.9`), 94 to 99% of the
+genotypes kept are right under each of `hwe`, `norm` and `structure`. The
+share kept at this overdispersion is 4 to 37% in tetraploids and 74 to 83% in
+diploids, and is 3 to 8 points higher with `structure` than with `hwe` where
+there are groups or families.
+
+The tests do not cover read counts from other simulators, real haplotype
+data with known genotypes, or hexaploids.
+
+**Off-target records (`--vcf all`).** The same eight tables give truth for
+the off-target records, which no earlier comparison scored. Every haplotype
+other than Ref and Alt carries one substitution of its own, so the true
+dosage of a substitution is that of its haplotype. `call --vcf all` ran with
+its defaults, so it estimated the overdispersion (18 to 20 where 20 was
+simulated, and 30 on the tetraploid families at 8 reads) and the background
+rate (0.0002 to 0.001). Share of genotypes with reads called correctly, for
+target and off-target records, without filters, and for `hwe` with the
+default filters (`--min-dp 10`, `--min-gq 10`), the share of the off-target
+genotypes kept that are right and the share kept:
+
+| Ploidy | Population | Mean depth | Off-target records | hwe, target and off-target | structure, target and off-target | norm, target and off-target | hwe with default filters, right and kept |
+|---|---|---|---|---|---|---|---|
+| 4 | One population | 25 | 760 | 86.8%, 88.2% | 86.8%, 88.2% | 86.7%, 88.2% | 97.8%, 61% |
+| 4 | Three groups | 8 | 758 | 78.4%, 80.5% | 80.6%, 82.2% | 79.2%, 81.0% | 96.8%, 22% |
+| 4 | Three groups | 25 | 759 | 87.0%, 88.6% | 88.2%, 89.6% | 87.4%, 88.9% | 98.1%, 62% |
+| 4 | Three groups | 150 | 760 | 92.2%, 93.1% | 92.9%, 93.7% | 92.4%, 93.2% | 98.8%, 79% |
+| 4 | Families | 8 | 758 | 77.8%, 79.7% | 79.7%, 81.3% | 77.8%, 79.8% | 96.2%, 22% |
+| 4 | Families | 25 | 760 | 86.9%, 88.2% | 88.0%, 89.2% | 86.9%, 88.3% | 97.8%, 61% |
+| 2 | Three groups | 8 | 747 | 96.5%, 96.9% | 96.7%, 97.1% | 96.6%, 97.0% | 99.8%, 33% |
+| 2 | Families | 8 | 750 | 96.4%, 96.6% | 96.8%, 96.9% | 96.5%, 96.7% | 99.8%, 33% |
+
+- Off-target records are called as well as target records, with 0.2 to 2.1
+  points more of their genotypes right. Their alternate alleles are a little
+  rarer in these tables (mean frequency 0.14 to 0.23, against 0.25 for the
+  target's).
+- The priors rank as they do on target records. `structure` gains up to 2.2
+  points on targets and 1.7 on off-target records where there are groups or
+  families and nothing with one population, and `norm` is within 0.1 points
+  below and 0.8 above `hwe`.
+- With the default filters 96 to 99.8% of the off-target genotypes kept are
+  right.
+
+**Off-target substitutions shared by haplotypes.** In the tables above a
+substitution is on one haplotype only and never on the Alt tag. In real tags
+several haplotypes can carry the same one, and its record then adds their
+reads together. The same reads and true haplotype dosages got other stand-in
+tags. One substitution is on two of the haplotypes with the reference base
+at the target, a second is on two as well, and a third is on a
+haplotype that has the target's alternate base, so that the target's record
+adds two haplotypes too. The true dosage of a substitution is the sum over the
+haplotypes that carry it. Of the 760 off-target records 311 add two
+haplotypes, and 149 of the 300 target records do. Share of genotypes with
+reads called correctly, as in the table above:
+
+| Ploidy | Population | Mean depth | hwe, target and off-target | structure, target and off-target | norm, target and off-target | hwe with default filters, target right and kept | hwe with default filters, off-target right and kept |
+|---|---|---|---|---|---|---|---|
+| 4 | One population | 25 | 82.8%, 85.4% | 82.8%, 85.4% | 82.8%, 85.4% | 97.0%, 47% | 97.4%, 53% |
+| 4 | Three groups | 8 | 73.4%, 76.5% | 75.9%, 78.8% | 74.2%, 77.3% | 96.2%, 16% | 96.6%, 19% |
+| 4 | Three groups | 25 | 83.9%, 86.1% | 85.2%, 87.3% | 84.3%, 86.5% | 97.6%, 50% | 97.8%, 56% |
+| 4 | Three groups | 150 | 90.2%, 91.6% | 91.0%, 92.2% | 90.3%, 91.7% | 98.3%, 69% | 98.6%, 73% |
+| 4 | Families | 8 | 71.9%, 75.7% | 74.9%, 77.9% | 72.1%, 75.8% | 95.9%, 15% | 96.0%, 18% |
+| 4 | Families | 25 | 83.0%, 85.5% | 84.6%, 86.8% | 83.0%, 85.6% | 97.0%, 47% | 97.4%, 54% |
+| 2 | Three groups | 8 | 95.8%, 96.3% | 96.0%, 96.5% | 95.8%, 96.3% | 99.8%, 33% | 99.8%, 33% |
+| 2 | Families | 8 | 95.4%, 96.0% | 96.0%, 96.4% | 95.5%, 96.0% | 99.7%, 33% | 99.7%, 33% |
+
+- A record that adds the reads of several haplotypes is the same call as a
+  two-allele marker with those reads. The reads of the carriers and of the
+  other haplotypes were added up outside `call` and called as two-row markers
+  under the same overdispersion and background rate. All 2,538,900 genotypes
+  of the eight tables are the same as in the `all` VCF.
+- Fewer genotypes are right than in the tables with one haplotype per
+  substitution (by 1 to 6 points for tetraploids, under 1 for diploids)
+  because the added alleles are more frequent, with a mean of 0.33 against
+  0.25 at targets and 0.29 against 0.21 at off-target records. More
+  genotypes then have a dosage in the middle, where neighbouring dosages are
+  harder to tell apart.
+- Off-target records are still called as well as target records, the priors
+  rank as before, and with the default filters 96 to 99.8% of the genotypes
+  kept are right.
+
+**Hexaploid microhaplotype tables.** The haplotype and off-target tables
+above are diploid and tetraploid. The same simulator drew five hexaploid
+tables (300 samples, 300 markers of three to six haplotypes, overdispersion
+20), scored the same three ways. A haplotype genotype is right when the
+dosage of every allele is right:
+
+| Population, mean depth | polyRAD `IterateHWE` | polyRAD `IteratePopStruct` | `call` hwe | `call` norm | `call` structure |
+|---|---|---|---|---|---|
+| One population, 25 | 47.4% | 44.7% | 47.3% | 47.1% | 47.3% |
+| Three groups, 8 | 31.0% | 37.5% | 30.9% | 34.5% | 37.8% |
+| Three groups, 25 | 49.2% | 53.5% | 49.1% | 51.0% | 53.6% |
+| Three groups, 150 | 62.5% | 65.6% | 62.6% | 63.6% | 65.7% |
+| Families, 25 | 47.3% | 49.1% | 47.2% | 47.4% | 51.2% |
+
+Target and off-target records of `--vcf all`, share of genotypes right
+without filters, with one haplotype per substitution and with substitutions
+shared by haplotypes, and for `hwe` with the default filters, the share of
+the target and off-target genotypes kept that are right and the share kept:
+
+| Population, mean depth | hwe, target and off-target | structure | norm | Shared, hwe | Shared, structure | Shared, norm | hwe with default filters, right and kept | Shared, default filters |
+|---|---|---|---|---|---|---|---|---|
+| One population, 25 | 74.2%, 76.0% | 74.2%, 76.0% | 74.1%, 75.9% | 67.4%, 71.3% | 67.4%, 71.3% | 67.3%, 71.2% | 96.3%, 36% and 96.0%, 39% | 95.8%, 22% and 95.8%, 29% |
+| Three groups, 8 | 65.7%, 68.4% | 69.1%, 71.3% | 66.8%, 69.3% | 57.7%, 62.9% | 62.5%, 66.6% | 59.4%, 64.2% | 95.0%, 14% and 94.7%, 16% | 94.2%, 8% and 94.4%, 12% |
+| Three groups, 25 | 74.8%, 77.2% | 77.3%, 79.4% | 75.8%, 78.0% | 68.8%, 72.9% | 71.9%, 75.6% | 70.0%, 73.9% | 97.1%, 40% and 97.1%, 44% | 96.5%, 28% and 96.7%, 36% |
+| Three groups, 150 | 81.2%, 83.3% | 83.0%, 84.8% | 81.8%, 83.8% | 76.7%, 80.0% | 78.9%, 81.8% | 77.5%, 80.6% | 98.5%, 55% and 98.6%, 60% | 98.2%, 44% and 98.4%, 52% |
+| Families, 25 | 74.2%, 76.1% | 76.0%, 77.9% | 74.2%, 76.1% | 67.3%, 71.4% | 69.9%, 73.6% | 67.4%, 71.4% | 96.0%, 37% and 96.0%, 40% | 95.2%, 24% and 95.5%, 31% |
+
+- In hexaploids the priors rank as in tetraploids. `call` with the HWE prior
+  has polyRAD's share to 0.1 points on every table, and `structure` equals or
+  passes polyRAD's population-structure model (by 2.1 points for families).
+  Where there is one population polyRAD's structure model loses 2.7 points to
+  its own HWE model and `structure` loses nothing, because it found no
+  useful neighbours.
+- Fewer genotypes are right than in tetraploids at the same depth (74% of
+  target genotypes at 25 reads against 87%), as seven dosage classes leave
+  less room between neighbours than five. With the default filters 94 to
+  98.6% of the genotypes kept are right, and the filters keep fewer, 36 to
+  44% at 25 reads against 61%.
+- At 8 reads the estimate put the overdispersion at 100 and 50 where the
+  simulation used 20, while from 25 reads on it is 20. At that depth
+  hexaploid counts hold too little to tell scatter from dosage.
+
+The delta smelt comparison below tests real off-target genotypes.
+
+**The polyRAD paper's own benchmark.** Clark et al. (2019) tested polyRAD on
+read depths simulated from the real SNP-array and GoldenGate genotypes of
+diversity panels and mapping populations, with reads drawn binomially at a
+mean depth of about 10 (15 to 21% of the cells have no reads). The data, the
+scripts and the results are in the Illinois Data Bank
+(doi:10.13012/B2IDB-9729830_V2), with the error of every marker under each
+model of polyRAD 0.4-0 and under EBG and GATK-style calls. `call` ran on the
+same read depths and was scored as the paper did. The score is the root mean
+squared error between true and estimated copy number at each marker, over
+the cells with reads, for the posterior mean ("continuous") and for the most
+probable genotype ("discrete"), averaged over the markers. Lower is better.
+`call` estimated an overdispersion of 500, the highest it tries, as it should
+for binomial reads (100 on the soybean set). Continuous and discrete error:
+
+| Data set | Samples × markers | polyRAD HWE (archive) | `call` hwe | polyRAD PopStruct (archive) | `call` structure | `call` norm |
+|---|---|---|---|---|---|---|
+| *Miscanthus sinensis* diversity panel, 2x | 565 × 395 | 0.154, 0.175 | 0.154, 0.175 | 0.140, 0.161 | 0.140, 0.162 | 0.150, 0.170 |
+| The same, simulated tetraploids | 565 × 395 | 0.420, 0.464 | 0.421, 0.464 | 0.338, 0.384 | 0.326, 0.372 | 0.398, 0.457 |
+| Apple diversity panel, 2x | 96 × 3,704 | 0.173, 0.197 | 0.173, 0.197 | 0.176, 0.200 | 0.172, 0.196 | 0.173, 0.196 |
+| Potato diversity panel, 4x | 221 × 3,763 | 0.439, 0.499 | 0.439, 0.499 | 0.427, 0.491 | 0.428, 0.488 | 0.438, 0.502 |
+| *Glycine soja*, 2x, selfing rate 0.95 | 1,179 × 2,957 | 0.037, 0.034 | 0.037, 0.034 | 0.038, 0.037 | not with a selfing rate | |
+
+Two sets are F1 populations, which polyRAD called with its mapping prior and
+the parents named, while `call` has no family prior:
+
+| Data set | Samples × markers scored | polyRAD mapping (archive) | `call` hwe | `call` norm |
+|---|---|---|---|---|
+| *Miscanthus* F1, 2x | 85 × 185 | 0.186, 0.205 | 0.200, 0.226 | 0.186, 0.213 |
+| Potato F1, 4x | 238 × 2,306 | 0.391, 0.447 | 0.409, 0.478 | 0.385, 0.446 |
+
+- `call` with the `hwe` prior has polyRAD's published HWE error to the third
+  decimal on all five diversity sets, soybean with `--selfing-rate 0.95`.
+- `structure` equals polyRAD's population-structure model on *Miscanthus* and
+  potato and is better on the simulated tetraploids (0.326 against 0.338) and
+  on apple, where polyRAD's model was worse than its HWE.
+- `norm`, told nothing about the cross, matches polyRAD's mapping prior on
+  the *Miscanthus* F1 and is 0.006 below it on the potato F1 in continuous
+  error. In discrete error it is within 0.008.
+- polyRAD's models that use linkage between markers are better than `call` on
+  five of the seven sets, by 0.003 to 0.044 in continuous error. They reach
+  0.137 on *Miscanthus* (`call` at its best 0.140), 0.412 on potato (0.428),
+  0.164 on apple (0.172), and 0.170 and 0.340 on the two F1 populations
+  (0.186 and 0.385). `call` treats markers independently. On the simulated
+  tetraploids `structure` is below polyRAD's structure-and-linkage model
+  (0.326 against 0.335), and on soybean linkage made polyRAD worse.
+- Without the selfing rate the soybean errors are 0.157 with `hwe`, 0.124 with
+  `norm` and 0.110 with `structure`, against 0.037 with it, so for inbred
+  samples the selfing rate has to be given.
+- EBG's HWE model, the other caller in the archive with a population prior,
+  has the discrete error of `call` with `hwe` (0.464 against 0.464 on the
+  simulated tetraploids, 0.500 against 0.499 on potato), as two HWE callers
+  should on binomial reads. The GATK-style calls, which have no population
+  prior, are far above both on the polyploid sets (0.523 and 0.696).
+- With polyRAD's present defaults (overdispersion 9) `call` is a little
+  worse on these binomial reads, 0.458 against 0.421 on the simulated
+  tetraploids.
+
+The archive's eighth set is a simulated allohexaploid (soybean genotypes on
+one of three subgenomes, so 0 to 2 copies of the allele out of 6, at a mean
+depth of 30). polyRAD modelled it as three diploid genomes and has 0.194 and
+0.219 with HWE and 0.178 and 0.199 with population structure. `call` has no
+such model and called it as an autohexaploid. It has 0.360 and 0.429 with
+`hwe` (82.1% of genotypes right), 0.312 and 0.365 with `norm` (87.3%), and
+0.336 and 0.402 with `structure`.
+Markers that sit on one subgenome of an allopolyploid are outside what `call`
+models, because it spreads the prior over all 0 to 6 copies.
+
+**Delta smelt GT-seq against alignment-based genotypes (diploid).** The
+example data of gtseq_microhap (Zenodo, doi:10.5281/zenodo.19069550,
+CC-BY-4.0) are 96 delta smelt, 410 loci, 150,000 read pairs per fish, with the
+panel's primer file and a VCF of 2,787 biallelic SNPs called from the same
+reads by BWA and bcftools on the reference genome. `generate` has been
+measured on them (see "External benchmarks on public datasets"), and here
+they test `call` on real diploid reads, at targets and at off-target SNPs,
+against genotypes from an alignment-based caller.
+
+Its two primers placed every locus on the genome (GCA_021917145.1), all 410
+once. For the 368 loci with a polymorphic SNP of the comparison VCF in the
+first 81 bases, the tag is the genome sequence from the forward primer and
+the target is the SNP with the highest minor allele frequency. `generate` on
+the R1 reads gave 1,527 allele rows and assigned about 100,000 reads per
+fish, some 280 per marker. `call --vcf all --ploidy 2` wrote 368 target
+records and 615 off-target records. Of these off-target records, 467 are a
+SNP of the comparison VCF with the same two bases (111 are not in it, 36
+have more than two alleles and 1 has other bases). Agreement with the
+comparison genotype:
+
+| Caller | Targets (35,073 genotypes) | Off-target SNPs (44,777) |
+|---|---|---|
+| `call --prior hwe` (the defaults, with overdispersion 150 and background 0.003) | 99.57% of the 98.8% called | 99.80% of the 99.1% called |
+| `call --prior norm` | 99.58% of 98.8% | 99.81% of 99.1% |
+| `call --prior structure` (5 neighbours) | 99.58% of 98.8% | 99.80% of 99.1% |
+| `call --prior hwe --allele-bias fit` | 99.42% of 98.8% | 99.48% of 99.1% |
+| `call` with polyRAD's settings | 99.20% of 98.1% | 99.43% of 98.7% |
+| `call --prior hwe`, no filters | 99.41% | 99.70% |
+| polyRAD `IterateHWE`, overdispersion 9 | 98.71% | 99.08% |
+| polyRAD `IteratePopStruct`, overdispersion 9 | 98.85% | 99.13% |
+| polyRAD `IterateHWE`, overdispersion 150 | 99.38% of the 99.7% called | 99.66% |
+| updog `norm` | 99.27% | 99.38% |
+
+Every row uses the same genotypes, those where the sample has reads at the
+record and the comparison genotype rests on 10 or more reads. polyRAD and
+updog also give a genotype where a sample has no reads, and the scores leave
+those out.
+
+polyRAD and updog got the reference and alternate counts of the 947
+two-allele records and call every genotype, so the row to compare them with is
+`call` without filters.
+
+- On real diploid reads `call` with its defaults agrees with the
+  alignment-based genotypes more often than polyRAD or updog do on the same
+  counts, by 0.14 points on targets and 0.32 on off-target SNPs over updog,
+  and by 0.70 and 0.62 over polyRAD's defaults.
+- Off-target SNPs are called as well as targets, here on real reads, and the
+  simulated tables under "Off-target records" said the same.
+- Fitting the bias lowers the agreement, by 0.15 points on targets and 0.3 on
+  off-target SNPs. updog, which always fits one (median 0.98 here, with 176
+  of 946 outside 0.8 to 1.25), is also below `call` without it. On the
+  potato data fitting the bias raised agreement with the array by 4.3
+  points. Whether it helps depends on the data, which is a reason to leave
+  it off by default.
+- polyRAD's population-structure model stopped with an error at an
+  overdispersion of 150, as it did on the potato data at 75.
+- The comparison genotypes come from the same reads, so this measures
+  agreement between callers and not error against an independent assay.
+
+**Polyploids pooled from real diploid reads.** No public panel has both a
+vendor-style read table and independent dosages for a polyploid at low depth,
+so polyploids with known dosages were made from the smelt reads, as Cooke et
+al. (2022, Genome Research 32:766) made synthetic polyploids from human
+samples. The 96 diploids were divided at random into groups of two
+(tetraploids, 48 samples) or three (hexaploids, 32). At each marker every
+member gave the same number of reads, drawn without replacement, and the
+group's true dosage at a SNP is the sum of its members' alignment-based
+genotypes, known where every member's genotype rests on 10 or more reads.
+The pooled reads were also thinned to a mean of 50, 25 and 10 per sample and
+marker (524 for tetraploids and 744 for hexaploids before thinning). The
+reads are real, with their real scatter and without allelic bias beyond what
+diploid reads have, but the genotype frequencies are those of pooled
+individuals, not of a polyploid population. Share of genotypes with reads
+called correctly, targets and off-target SNPs, without filters, as means
+over three random groupings (two for the hexaploids at 25 and 10 reads,
+where the run reached its time limit), which differ from one another by 0.9
+points at most for `call` without the bias and 1.9 for the other columns
+(updog ran on the first grouping only):
+
+| Ploidy, mean depth | `call --prior hwe` | `call --prior norm` | `call --prior hwe --allele-bias fit` | `call` with polyRAD's settings | polyRAD `IterateHWE`, overdispersion 9 | polyRAD at the overdispersion `call` estimated | updog `norm` |
+|---|---|---|---|---|---|---|---|
+| 4x, all reads | 98.3%, 98.9% | 98.3%, 98.9% | 97.9%, 98.3% | 93.1%, 94.6% | 93.1%, 94.6% | did not finish | 98.2%, 98.5% |
+| 4x, 50 | 90.4%, 95.3% | 90.4%, 95.2% | 89.5%, 94.9% | 85.2%, 90.7% | 85.0%, 90.7% | 90.1%, 95.2% | 89.1%, 94.9% |
+| 4x, 25 | 83.2%, 92.0% | 82.9%, 91.9% | 81.7%, 91.4% | 79.8%, 89.2% | 79.4%, 89.1% | 82.8%, 91.8% | 80.9%, 91.0% |
+| 4x, 10 | 70.4%, 85.1% | 69.9%, 84.8% | 68.3%, 84.5% | 69.0%, 84.3% | 68.6%, 84.2% | 69.9%, 85.0% | 66.4%, 83.9% |
+| 6x, all reads | 96.9%, 98.1% | 96.9%, 98.0% | 96.1%, 96.8% | 71.5%, 80.1% | 71.5%, 80.1% | did not finish | 96.9%, 97.5% |
+| 6x, 50 | 77.8%, 88.9% | 77.4%, 88.7% | 70.9%, 86.4% | 65.6%, 82.2% | 65.4%, 82.2% | 77.4%, 88.7% | 68.0%, 84.9% |
+| 6x, 25 | 67.1%, 83.1% | 66.6%, 82.8% | 59.6%, 80.5% | 59.8%, 79.5% | 59.3%, 79.3% | 66.6%, 82.7% | 57.1%, 79.1% |
+| 6x, 10 | 53.7%, 74.1% | 52.0%, 73.6% | 48.6%, 72.2% | 50.4%, 72.9% | 49.5%, 72.7% | 52.8%, 73.9% | 47.2%, 70.8% |
+
+- `call` estimated an overdispersion of 500, the highest value it tries, in
+  all but two tables (150 for tetraploids at 10 reads in two groupings),
+  because pooled reads of well-behaved diploid markers scatter little. With
+  that value in place of polyRAD's 9, 5 points more tetraploid and 12 to 25
+  points more hexaploid target genotypes are right at 50 reads and above.
+- polyRAD given the same overdispersion is 0.3 to 0.9 points below `call`
+  with the HWE prior, which also has a background rate. At full depth its
+  iteration did not end in 300 s at an overdispersion of 500, in any
+  grouping.
+- updog, which fits a bias and an overdispersion for every SNP, equals `call`
+  at full depth and is 1 to 4 points behind it for tetraploids and 6 to 10
+  for hexaploids once the reads are thinned. `call` with the bias fitted
+  loses the same way, up to 7.6 points for hexaploids at 25 reads, because
+  on reads without bias a parameter per SNP fits noise.
+- With the default filters 95.7 to 98.9% of the tetraploid target genotypes
+  kept are right, with 98%, 74%, 52% and 20% of them kept from full depth
+  down to 10 reads. For hexaploids the figures are 93.3 to 98.4%, with 96%,
+  40%, 17% and 4% kept.
+- Off-target SNPs score better than targets in every row. The targets are
+  the most polymorphic SNP of each tag, so more of their genotypes are
+  heterozygous.
+
+**Audit against both packages' sources.** The audit read every function of
+`madcats_call.py` against polyRAD 2.0.1's and updog 2.1.7's source and ran
+it against the packages on the same inputs, to settle what is adopted, what
+is adapted and what is MADCATS's own. The module's opening comment and the
+functions' comments now record the origin of each part, with the full
+references.
+
+| Compared | Result |
+|---|---|
+| Six simulated records (ploidy 2, 4, 6 and mixed, with 2 to 4 alleles and one with selfing) against `IterateHWE` | likelihoods, posteriors, frequencies and corrected genotypes agree to 1e-13 |
+| 366 random corrections of dosages to the ploidy against `CorrectGenos` | 366 the same |
+| The same where no step has any probability | `call` gives no call, while polyRAD returned all-zero dosages in 33 cases and did not return in one |
+| Ties between dosages | `BestGenos` compares in single precision and takes the first, so posteriors 0.4, 0.4, 0.2 give dosage 0 in polyRAD and no call in `call` |
+| Prior on the bias, bias formula at error rate 0, limits of `norm` | identical to updog's `pen_bias`, `xi_fun` and bounds |
+| 40 single `norm` fits against updog's | 39 agree to 4e-5, and the fortieth is the stalled fit described under "The norm prior", since fixed |
+
+Three statements were wrong and are corrected. This record listed the
+free-weights prior as MADCATS's own (it is updog's `flex`, and only its use
+for the estimate is new), the command's description said "The model is
+polyRAD's", and a comment described the frequency floor of 1 / (2 × samples)
+as polyRAD's for a diploid population (polyRAD divides by the largest locus
+ploidy it receives, which is 2 in the stored comparisons, regardless of the
+samples' ploidy).
+
+**The read-model estimate: which markers it uses and where its search ends.**
+The estimate took its markers at even spacing through those with target reads,
+judged every overdispersion with the allele frequencies and dosage weights
+fitted at one value, and stopped after four rounds. Three cohort tables showed
+what that does: hexaploid sweetpotato (80 samples, 3,087 markers with target
+reads, 250 used), tetraploid alfalfa (356 samples, 3,000 markers, 56 used) and
+diploid pecan (376 samples, 3,098 markers, 53 used).
+
+On the sweetpotato table the estimate was 40. Without the table's first marker
+it was 30, and 13.0% fewer target genotypes were called (66,609 against
+76,582). With one marker's target reads gone and the table otherwise the same
+it was 30 as well: the list of markers with reads was one shorter, the even
+spacing landed on other markers from the second one on, and only 125 of the 250
+were the same. No genotype was called differently, only fewer. How much the
+calls depend on the value, at the background rate each table estimates:
+
+| Cohort | Value every marker gives | One grid step down | One grid step up |
+|---|---|---|---|
+| sweetpotato, 6x | 40 | 30: 13.0% fewer called | 50: 30.3% more |
+| alfalfa, 4x | 30 | 25: 4.8% fewer | 40: 5.3% more |
+| pecan, 2x | 18 | 16: 0.1% fewer | 20: 0.1% more |
+
+To replay the search on any choice of markers, every marker's log-likelihood
+was computed at each pair of grid values (the value its frequencies and weights
+were fitted at, and the value judged). On every marker of the sweetpotato table
+the old search rests at 30 when started at 9 and at 40 when started at 500;
+with each value judged by its own fit, 40 is ahead of 30 by 317 log units.
+Pecan and alfalfa have one resting value on all markers (18 and 30). Over 300
+random draws of the number of markers each cohort uses, the old search from 9
+was still moving after four rounds in 295 (sweetpotato), 114 (alfalfa) and 0
+(pecan), and ended elsewhere from 500 than from 9 in 190, 81 and 14. The
+log-likelihood of each value under its own fit had a single peak on the grid in
+all 2,400 draws tried, and a walk to the better neighbour reached it from 9 and
+from 500 in every one. That walk is the search now.
+
+On simulated hexaploid tables (100 markers, free weights, six seeds each), the
+old search run until it rests and the new one:
+
+| Samples | Simulated | Old, from 9 | Old, from 500 | New |
+|---|---|---|---|---|
+| 80 | 20 | 20, 20, 20, 18, 20, 20 | 25, 25, 25, 20, 25, 25 | 20, 25, 20, 20, 25, 25 |
+| 80 | 40 | 30, 50, 40, 50, 40, 50 | 40, 50, 50, 50, 40, 50 | 40, 50, 50, 50, 40, 50 |
+| 160 | 20 | 10, 20, 20, 10, 20, 20 | 25 in all six | 20, 25, 20, 20, 20, 20 |
+| 160 | 40 | 10, 40, 40, 40, 40, 10 | 40, 40, 40, 40, 50, 40 | 40 in all six |
+| 320 | 20 | 10, 20, 9, 10, 10, 10 | 20, 25, 25, 20, 25, 25 | 20, 20, 20, 20, 20, 25 |
+| 320 | 40 | 10, 40, 10, 9, 10, 9 | 40, 40, 40, 50, 50, 40 | 40 in all six |
+
+The more samples a marker has, the more the old search stayed where it
+started. The new one recovers the simulated value from 160 samples up. With 80
+samples it is one grid step high in half the tables and never low, as a
+likelihood maximised over one set of dosage weights per marker is expected to
+be; the old search's reluctance to move up hid that at this size. With four
+rounds from 9, as the old search ran when called once, hexaploid tables of 150
+markers and 80 samples simulated at 20 to 50 all gave 16 or 18. Simulated
+tetraploid tables gave the simulated value with either search. The tables
+earlier in this record were made with the old search.
+
+Even spacing sampled no better than chance. Taking every possible offset, it
+gave the value of every marker in 83% of the offsets on sweetpotato, 12% on
+pecan and 21% on alfalfa, against 73%, 13% and 38% of random draws. The markers
+are now those that come first by a hash of their IDs, which is a random draw
+that one marker more or less changes by one marker at most.
+
+**How many markers the estimate uses.** With the limit of 20,000 cells alone,
+alfalfa was estimated from 56 markers and pecan from 53, and the new stable
+draw gave 40 and 25 where every marker gives 30 and 18. So few markers are too
+few however they are drawn. Share of 1,000 random draws that give the value of
+every marker, and that come within one grid step of it:
+
+| Markers | sweetpotato | alfalfa | pecan |
+|---|---|---|---|
+| under the cell limit (250, 56, 53) | 73% / 100% | 38% / 78% | 13% / 44% |
+| twice | 86% / 100% | 49% / 89% | 20% / 61% |
+| four times | 95% / 100% | 60% / 96% | 30% / 78% |
+| eight times | 100% / 100% | 64% / 100% | 39% / 93% |
+| sixteen times | | 68% / 100% | 56% / 99% |
+
+The estimate now uses at least 250 markers (`OVERDISPERSION_MIN_MARKERS`, 20
+before), which is what sweetpotato's 80 samples already had. With more than 80
+samples it therefore takes longer the more samples there are, and the timings
+earlier in this record were made under the old limit. The real `call`, old and
+new, on four tables per cohort:
+
+| Table | sweetpotato old | new | alfalfa old | new | pecan old | new |
+|---|---|---|---|---|---|---|
+| as written | 40 | 40 | 30 | 30 | 18 | 16 |
+| markers in the opposite order | 40 | 40 | 30 | 30 | 18 | 16 |
+| without the first marker | 30 | 40 | 30 | 30 | 18 | 16 |
+| one marker without target reads | 30 | 40 | 30 | 30 | 18 | 16 |
+
+The new estimate is made on the same 250 markers in all four tables of a
+cohort, and the background-read rate is the old one in each (0.005, 0.005,
+0.003). On the tables as written it calls as many target genotypes as the old
+one on sweetpotato and alfalfa (76,582 and 780,411) and 0.08% fewer on pecan
+(1,080,081 against 1,080,921). Pecan's 16 is one grid step below the 18 of
+every marker; from 500 markers it is 18. Replaying the estimate from the
+per-marker tables on the markers the code takes gives the same three values.
+On a quiet machine and four cores the runs took 12 s against 10 s
+(sweetpotato), 9 s against 6 s (pecan) and 26 s against 8 s (alfalfa). The
+search for like samples (`--prior structure`) still takes its markers at even
+spacing.
+
+**Other checks.** On the bundled example all 96 target and 96 haplotype
+genotypes equal the simulated truth. `bcftools view` reads the three VCF types
+without warnings, including mixed-ploidy output. Output is identical for any
+`--jobs`. The simulated table above took 63 s on one core and 17 s on four for
+all three VCF types.
+
 ## Downstream fixed allele IDs
 
 This pipeline's responsibility ends with generation of the raw MADC-like
@@ -2263,16 +4454,17 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 248 unit and end-to-end tests across nine files:
+The suite contains 386 unit and end-to-end tests across ten files:
 
 - `test_madcats.py` (93): core `generate` pipeline and intake subcommands
-- `test_unresolved.py` (23), `test_read_continuation.py` (27), and `test_reading_ties.py` (15):
+- `test_unresolved.py` (28), `test_read_continuation.py` (27), and `test_reading_ties.py` (16):
   row alignment, unresolved-end handling, read continuation, and Ref/Alt tie-breaking
 - `test_remove_primers.py` (31): `--remove-primers` trimming, merging, and collision guards
 - `test_filter_paralogs.py` (49): genome-based paralog filtering (13 tests invoking the
   real `mappy` aligner are skipped when `mappy` is not installed)
-- `test_tiled_markers.py` (4): tiled markers across `generate` and `filter-paralogs` (1 `mappy`
-  test is skipped when `mappy` is not installed)
+- `test_tiled_markers.py` (6): tiled markers across `generate`, `filter-paralogs`, and `call`
+  (1 `mappy` test is skipped when `mappy` is not installed)
+- `test_call.py` (130): the genotype caller `call`
 - `test_example.py` (5): bundled `examples/madcats-demo` project against simulated truth
 - `test_docs.py` (1): synchronization between `docs/src/commands/` tables and the CLI parser
 
@@ -2332,3 +4524,19 @@ PanelHub:
 The sweetpotato panel publication gives the same classification definitions
 and states that DArT supplies the MADC from its pipeline:
 <https://pmc.ncbi.nlm.nih.gov/articles/PMC11354173/>.
+
+The genotype model of `call` is adapted from polyRAD and updog (see "Genotype
+calling" for which part comes from where):
+
+- Clark LV, Lipka AE, Sacks EJ (2019) polyRAD: genotype calling with
+  uncertainty from sequencing data in polyploids and diploids. G3
+  9(3):663-673. <https://doi.org/10.1534/g3.118.200913>
+- Gerard D, Ferrão LFV, Garcia AAF, Stephens M (2018) Genotyping polyploids
+  from messy sequencing data. Genetics 210(3):789-807.
+  <https://doi.org/10.1534/genetics.118.301468>
+- Gerard D, Ferrão LFV (2020) Priors for genotyping polyploids.
+  Bioinformatics 36(6):1795-1800.
+  <https://doi.org/10.1093/bioinformatics/btz852>
+- de Silva HN, Hall AJ, Rikkerink E, McNeilage MA, Fraser LG (2005)
+  Estimation of allele frequencies in polyploids under certain patterns of
+  inheritance. Heredity 95:327-334. <https://doi.org/10.1038/sj.hdy.6800728>

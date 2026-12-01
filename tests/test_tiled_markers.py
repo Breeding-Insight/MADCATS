@@ -1,8 +1,10 @@
-"""Tiled markers through ``generate`` and ``filter-paralogs``.
+"""Tiled markers through ``generate``, ``filter-paralogs`` and ``call``.
 
 Two markers that read the same tag window (tiles) share every read of their
-amplicon.  ``generate`` credits each read to both.  The paralog filter must not
-take one tile's rows for a copy of the other.
+amplicon.  ``generate`` credits each read to both.  The other two commands
+were written without tiles in mind, so this checks what they do with such a
+table: the paralog filter must not take one tile's rows for a copy of the
+other, and ``call`` must get each tile's own variant right.
 
 The panel is written both ways a tile's tag can carry the other tile's
 variant: as an ambiguity code, the way DArTag panels write it, and as the
@@ -56,6 +58,28 @@ def madc_rows(path):
     header = next(index for index, row in enumerate(rows) if row and row[0] == "AlleleID")
     first_sample = rows[header].index(next(iter(SAMPLES)))
     return [(row[0], row[2], [int(value) for value in row[first_sample:]]) for row in rows[header + 1:]]
+
+
+def alternate_dosage(genotype):
+    """The number of alternate alleles in a GT value, or None for a genotype that was not called."""
+    alleles = genotype.replace("|", "/").split("/")
+    return None if "." in alleles else alleles.count("1")
+
+
+def alternate_dosages(vcf_path):
+    """Records of a VCF as {(marker, position): (is the target, alternate dosage per sample)}.
+
+    A sample without a call has None, so it cannot pass for a homozygous reference call.
+    """
+    records = {}
+    with open(vcf_path) as handle:
+        for line in handle:
+            if line.startswith("#"):
+                continue
+            fields = line.rstrip("\n").split("\t")
+            dosages = [alternate_dosage(column.split(":")[0]) for column in fields[9:]]
+            records[(fields[0], int(fields[1]))] = ("TARGET" in fields[7].split(";"), dosages)
+    return records
 
 
 class TiledPanelTests(unittest.TestCase):
@@ -119,6 +143,14 @@ class TiledPanelTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.directory.cleanup()
 
+    def call(self, style, *options):
+        prefix = self.root / (style.replace(" ", "_") + ".calls")
+        self.assertEqual(run_quietly([
+            "call", "--madc", self.madc[style], "--ploidy", 2, "--jobs", 1, "--min-dp", 0, "--min-gq", 0,
+            "--output-prefix", prefix, *options,
+        ]), 0)
+        return prefix
+
     def test_generate_gives_both_tiles_every_read_of_the_amplicon(self):
         for style, madc in self.madc.items():
             with self.subTest(tags=style):
@@ -180,6 +212,25 @@ class TiledPanelTests(unittest.TestCase):
         member = mp.Locus(1, "grpA__t2", "TTTTTTTTTTTTTTTTTTTT", "", "A", "C", 25, "T" * 81, "T" * 25 + "C" + "T" * 55, locus_group="grpA")
         other_grp = tile(2, "grpB__t1", 50, "grpB")
         self.assertEqual(mp.tile_families([leader, member, other_grp], "auto"), ())
+
+    def test_call_gets_each_tile_its_own_variant(self):
+        for style in self.madc:
+            with self.subTest(tags=style):
+                targets = alternate_dosages(str(self.call(style)) + ".targets.vcf")
+                self.assertEqual(targets[("tileA", SNP_A + 1)], (True, self.truth["tileA"]))
+                self.assertEqual(targets[("tileB", SNP_B + 1)], (True, self.truth["tileB"]))
+
+    def test_the_other_tiles_variant_is_an_off_target_record_only_where_the_tag_has_a_base(self):
+        # With the reference base in the tag, each tile also reports the other tile's variant,
+        # from the same reads and so with the same genotypes.
+        records = alternate_dosages(str(self.call("reference bases", "--vcf", "all")) + ".all.vcf")
+        self.assertEqual(records[("tileA", SNP_B + 1)], (False, self.truth["tileB"]))
+        self.assertEqual(records[("tileB", SNP_A + 1)], (False, self.truth["tileA"]))
+        self.assertEqual(len(records), 5)
+        # A position where the Ref tag holds an ambiguity code gets no off-target record:
+        # the variant is reported once, as the other tile's target.
+        records = alternate_dosages(str(self.call("ambiguity codes", "--vcf", "all")) + ".all.vcf")
+        self.assertEqual(sorted(records), [("other", 41), ("tileA", SNP_A + 1), ("tileB", SNP_B + 1)])
 
 
 if __name__ == "__main__":

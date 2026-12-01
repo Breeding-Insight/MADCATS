@@ -6,7 +6,7 @@ row has two readings of its end.  ``generate`` takes neither: the row is read
 up to the first base the two readings disagree on, its Variants close with
 ``unresolved=k``, and a target in that stretch is ``Other``.  These tests pin
 that one decision where it is used: the category, the Variants and their
-replay, the table with and without primers, and the pooled denoiser.
+replay, the table with and without primers, the pooled denoiser, and ``call``.
 """
 import contextlib
 import csv
@@ -24,6 +24,7 @@ sys.path.insert(0, str(REPO))   # the repository's modules, never an installed m
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # the helpers of test_remove_primers
 
 import madcats as mp            # noqa: E402
+import madcats_call as call     # noqa: E402
 
 BAND = 10
 #          0         1         2         3         4         5         6         7         8
@@ -86,6 +87,7 @@ DELETION_THEN_LATE_GAP = "GCTAAAGACAATTACATAACATACATCAGCACGAAACTTGTTGGCCCAGTGTGA
 class DecisionTests(unittest.TestCase):
     def test_the_modules_under_test_are_the_repository_s(self):
         self.assertEqual(Path(mp.__file__).resolve().parent, REPO)
+        self.assertEqual(Path(call.__file__).resolve().parent, REPO)
 
     def test_target_before_the_unread_end_keeps_its_category(self):
         locus = locus_at(40)
@@ -204,6 +206,10 @@ class DecisionTests(unittest.TestCase):
             events = mp.variant_events(locus, row, BAND)
             self.assertEqual(replay(REF, mp.format_variants(events), row), row)
             self.assertEqual(mp.parse_variants(mp.format_variants(events), REF, row), events)
+            # ``call`` is shown no base in the unread end.
+            reading = call.RowReading(REF, events)
+            self.assertIsNone(reading.base_at(77))
+            self.assertEqual(reading.base_at(60), REF[59])
 
 
 class VariantsCellTests(unittest.TestCase):
@@ -453,6 +459,99 @@ class PooledDenoiserTests(unittest.TestCase):
         events = mp._describe(REF, ONE_BASE_DELETION, BAND, gapped=False)
         self.assertEqual(mp.format_variants(events), "72:A>G;73:G>T;74:T>A;76:A>G;77:G>T;78:T>G;79:G>T;80:T>G;81:G>C")
         self.assertEqual(cell(locus_at(76, alt_base="T"), ONE_BASE_DELETION, 0), mp.format_variants(events))
+
+
+class CallTests(unittest.TestCase):
+    """``call`` on a table with an unresolved row: the row gives no reads to sites in its unread end."""
+
+    SAMPLES = ["s1", "s2", "s3", "s4"]
+
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.dir = Path(self.temporary.name)
+        self.locus = locus_at(76, alt_base="T")
+        self.site_row = REF[:78] + "A" + REF[79:]         # Ref at the target, G>A at base 79
+        self.rows = [
+            ("Ref", REF, [30, 12, 0, 20], "."),
+            ("Alt", self.locus.alt_tag, [0, 14, 25, 0], "77:G>T"),
+            ("RefMatch", self.site_row, [0, 0, 0, 16], "79:G>A"),
+            ("Other", ONE_BASE_DELETION, [0, 0, 0, 18], "unresolved=10"),
+        ]
+
+    def tearDown(self):
+        self.temporary.cleanup()
+
+    def table(self, variants=True, replace=None):
+        header = [mp.ANNOTATION_COLUMNS.get(column, column) if variants else column for column in mp.MADC_METADATA_COLUMNS]
+        path = self.dir / "madc.csv"
+        with open(path, "w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(header + self.SAMPLES)
+            for category, sequence, counts, text in self.rows:
+                cells = dict.fromkeys(header, ".")
+                cells.update(AlleleID=f"m1|{category}", CloneID="m1", AlleleSequence=sequence)
+                if variants:
+                    cells["Variants"] = (replace or {}).get(sequence, text)
+                writer.writerow([cells[column] for column in header] + counts)
+        return path
+
+    def records(self, path):
+        prefix = self.dir / "calls"
+        captured = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(captured):
+            mp.main(["call", "--madc", str(path), "--output-prefix", str(prefix), "--jobs", "1", "--vcf", "all"])
+        self.stderr = captured.getvalue()
+        with open(str(prefix) + ".qc.json") as handle:
+            self.qc = json.load(handle)
+        records = {}
+        with open(str(prefix) + call.VCF_FILE_SUFFIX["all"]) as handle:
+            for line in handle:
+                if not line.startswith("#"):
+                    fields = line.rstrip("\n").split("\t")
+                    keys = fields[8].split(":")
+                    samples = [dict(zip(keys, column.split(":"))) for column in fields[9:]]
+                    records[int(fields[1])] = (fields[3], fields[4], [(sample["AD"], sample["XD"]) for sample in samples])
+        return records
+
+    def test_the_cells_this_table_states_are_what_generate_writes(self):
+        for category, sequence, _, text in self.rows:
+            self.assertEqual(cell(self.locus, sequence), text)
+            if category not in ("Ref", "Alt"):
+                self.assertEqual(mp.classify_sequence(self.locus, sequence, BAND), category)
+
+    def test_unread_end_gives_no_reads_to_the_target_or_to_sites_in_it(self):
+        records = self.records(self.table())
+        # The target, base 77: the unresolved row is Other, so its 18 reads are for neither allele.
+        self.assertEqual(records[77], ("G", "T", [("30,0", "0"), ("12,14", "0"), ("0,25", "0"), ("36,0", "18")]))
+        # The site at base 79 lies in the unread end: the 18 reads show no base there.
+        self.assertEqual(records[79], ("G", "A", [("30,0", "0"), ("26,0", "0"), ("25,0", "0"), ("20,16", "18")]))
+        self.assertEqual(sorted(records), [77, 79])
+        self.assertEqual(self.qc["markers"]["rows_with_reads_whose_variants_were_not_understood"], 0)
+
+    def test_table_without_a_variants_column_is_read_the_same_way(self):
+        stated = self.records(self.table())
+        self.assertEqual(self.records(self.table(variants=False)), stated)
+
+    def test_fixed_offset_reading_would_have_invented_sites(self):
+        # What the unread end replaces: read base by base, the row's shifted end is a run of
+        # substitutions, each a site nobody carries.
+        events = mp._describe(REF, ONE_BASE_DELETION, BAND, gapped=False)
+        self.assertEqual(mp.format_variants(events), "72:A>G;73:G>T;74:T>A;76:A>G;77:G>T;78:T>G;79:G>T;80:T>G;81:G>C")
+        self.assertEqual(cell(self.locus, ONE_BASE_DELETION, 0), mp.format_variants(events))
+
+    def test_cell_with_a_token_call_does_not_know_leaves_the_row_unread(self):
+        # A later ``generate`` may write a token this version has never seen.  The row is not read
+        # from its sequence in the cell's place: its reads show no base anywhere, and it is counted.
+        records = self.records(self.table(replace={self.site_row: "79:G>A;someday=3"}))
+        self.assertEqual(sorted(records), [77])            # the only row that showed the site at 79 is unread
+        self.assertEqual(self.qc["markers"]["rows_with_reads_whose_variants_were_not_understood"], 1)
+        self.assertIn("1 rows with reads have a Variants cell this version of call cannot read", self.stderr)
+        row = call.MadcRow("m1|RefMatch", "RefMatch", self.site_row, (1,), "79:G>A;someday=3")
+        self.assertIs(call.table_events(row, REF), call.NOT_UNDERSTOOD)
+        reading = call.read_row(self.locus, row, BAND)
+        self.assertFalse(reading.understood)
+        self.assertIsNone(reading.base_at(79))
+        self.assertIsNone(reading.base_at(10))
 
 
 if __name__ == "__main__":

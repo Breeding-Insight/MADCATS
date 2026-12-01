@@ -21,6 +21,7 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 import madcats as mp            # noqa: E402
+import madcats_call as call     # noqa: E402
 
 BAND = 10
 #          0         1         2         3         4         5         6         7         8
@@ -229,6 +230,18 @@ class VariantsFollowTheReadingTests(unittest.TestCase):
             self.assertEqual(replay(REF, text, row), row)
             self.assertEqual(mp.parse_variants(text, REF, row), mp.variant_events(locus, row, BAND))
             self.assertEqual(mp.marker_type_label(locus, row, BAND), "indel")
+
+    def test_call_reads_a_deletion_without_an_anchor_from_its_first_base(self):
+        locus = locus_at(30, "A")
+        row = locus.alt_tag[:31] + locus.alt_tag[35:] + "ACGT"
+        reading = call.RowReading(REF, mp.parse_variants("31:G>A;32:CACG>.;overhang=4", REF, row))
+        self.assertEqual(reading.base_at(31), "A")
+        self.assertEqual([reading.base_at(position) for position in range(32, 36)], [None] * 4)
+        self.assertEqual(reading.base_at(36), REF[35])
+        # An anchored deletion still shows the base it is written from.
+        anchored = call.RowReading(REF, [("del", 30, "AGCAC", "A")])
+        self.assertEqual(anchored.base_at(30), "A")
+        self.assertEqual([anchored.base_at(position) for position in range(31, 35)], [None] * 4)
 
     def test_a_row_read_from_the_ref_tag_is_written_as_before(self):
         ref = REF[:41] + "A" + REF[42:]

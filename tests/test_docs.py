@@ -12,7 +12,9 @@ from pathlib import Path
 import madcats
 
 COMMANDS_DIR = Path(__file__).resolve().parents[1] / "docs" / "src" / "commands"
-UNPUBLISHED_COMMANDS: set = set()
+# The caller remains available for development, but is withheld from public docs
+# until its biological validation is ready.
+UNPUBLISHED_COMMANDS = {"call"}
 OPTION = re.compile(r"`(--[a-z0-9-]+)")
 CHOICES = re.compile(r"\{([^}]*)\}")
 

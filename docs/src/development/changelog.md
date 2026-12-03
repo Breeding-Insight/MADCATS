@@ -43,6 +43,7 @@ Notable changes by version. Measurements behind each change are in the
   uses the stored counts without modifying them.
 - **Other changes.** MADC readers accept a header whose first column is not `AlleleID`, as in
   HapApp's fixed-allele-ID output. The cache format is now 0.8.0, so existing caches rebuild once.
+  `generate` also runs faster: three DArTag cohorts took 41% to 47% less time than with 0.13.0.
   This release also revises the CLI help text across subcommands.
 
 ## 0.13.0

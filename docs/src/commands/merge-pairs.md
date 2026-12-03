@@ -50,6 +50,7 @@ Samples are processed independently in parallel using `--jobs`. Each sample is w
 | `--min-overlap <INT>` | 15 | Shortest overlap, in bases, that lets a pair merge |
 | `--max-mismatch-rate <FLOAT>` | 0.1 | Mismatch fraction tolerated inside the overlap |
 | `--unmerged <MODE>` | `r1` | For unmergeable pairs, `r1` keeps the R1, `pool` keeps both mates, and `drop` discards the pair |
+| `--gzip-level <INT>` | 6 | gzip compression level of the merged FASTQs, from 1 (fastest) to 9 (smallest files). The level changes the run time and the file size, not the merged reads |
 | `--jobs <INT>` | up to 4 | Samples processed in parallel |
 
 ## Examples

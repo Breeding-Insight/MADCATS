@@ -569,6 +569,16 @@ def pearson_from_sums(n: int, sx: float, sy: float, sxx: float, syy: float, sxy:
 # ============================================================================
 
 
+@functools.lru_cache(maxsize=16384)
+def _design_pattern_masks(pattern: str) -> Dict[str, int]:
+    """Per observed base, the positions of a design template that it matches (the template is the Myers pattern)."""
+    masks: Dict[str, int] = {}
+    for i, design in enumerate(pattern):
+        for observed in IUPAC_BASES.get(design, frozenset(design)) | {design}:
+            masks[observed] = masks.get(observed, 0) | (1 << i)
+    return masks
+
+
 def _myers_prefix_distances(pattern: str, text: str, design_is_pattern: bool) -> List[int]:
     """Global edit distance of ``pattern`` against every prefix of ``text``.
 
@@ -586,32 +596,26 @@ def _myers_prefix_distances(pattern: str, text: str, design_is_pattern: bool) ->
     m = len(pattern)
     if m == 0:
         return list(range(len(text) + 1))
-    peq: Dict[str, int] = {}
     if design_is_pattern:
-        for i, design in enumerate(pattern):
-            for observed in IUPAC_BASES.get(design, frozenset(design)) | {design}:
-                peq[observed] = peq.get(observed, 0) | (1 << i)
+        eqs = _design_pattern_masks(pattern)
     else:
+        peq: Dict[str, int] = {}
         for i, observed in enumerate(pattern):
             peq[observed] = peq.get(observed, 0) | (1 << i)
-    eq_cache: Dict[str, int] = {}
-
-    def eq_for(design: str) -> int:
         # text is the design: every read position whose base lies in the code's set
-        got = eq_cache.get(design)
-        if got is None:
+        eqs = {}
+        for design in set(text):
             got = 0
             for observed in IUPAC_BASES.get(design, frozenset(design)) | {design}:
                 got |= peq.get(observed, 0)
-            eq_cache[design] = got
-        return got
-
+            eqs[design] = got
+    get_eq = eqs.get
     mask = (1 << m) - 1
     high = 1 << (m - 1)
     pv, mv, score = mask, 0, m
     out = [m]
     for base in text:
-        eq = peq.get(base, 0) if design_is_pattern else eq_for(base)
+        eq = get_eq(base, 0)
         xv = eq | mv
         xh = (((eq & pv) + pv) ^ pv) | eq
         ph = mv | (~(xh | pv) & mask)
@@ -628,18 +632,23 @@ def _myers_prefix_distances(pattern: str, text: str, design_is_pattern: bool) ->
     return out
 
 
-def gapped_prescreen(read: str, ref: str, band: int) -> int:
+def gapped_prescreen(read: str, ref: str, band: int, enough: Optional[int] = None) -> int:
     """Lower bound on the start-anchored, end-free gapped edit distance.
 
     The end may overhang by up to ``band`` bases on either side (a read
     tail past the reference is a deletion's signature; a reference tail
     past the read an insertion's).  Unbanded, so never above the banded
     distance: a value over the budget proves the banded alignment is too.
+
+    A caller that only asks whether the bound is at most ``enough`` can say
+    so: the first of the two passes that shows it ends the search, and the
+    value returned is then at or under ``enough`` but may be above the bound.
     """
     n, m = len(read), len(ref)
-    read_consumed = _myers_prefix_distances(read, ref, design_is_pattern=False)
-    ref_consumed = _myers_prefix_distances(ref, read, design_is_pattern=True)
-    return min(min(read_consumed[max(0, m - band):]), min(ref_consumed[max(0, n - band):]))
+    read_consumed = min(_myers_prefix_distances(read, ref, design_is_pattern=False)[max(0, m - band):])
+    if enough is not None and read_consumed <= enough:
+        return read_consumed
+    return min(read_consumed, min(_myers_prefix_distances(ref, read, design_is_pattern=True)[max(0, n - band):]))
 
 
 def _gapped_dp(read: str, ref: str, band: int):
@@ -845,7 +854,7 @@ def _unverified_gapped_reading(
         return None
     if substitutions is None:
         substitutions = tag_mismatches(sequence, template)
-    if substitutions <= 1 or gapped_prescreen(sequence, template, gap_band) >= substitutions:
+    if substitutions <= 1 or gapped_prescreen(sequence, template, gap_band, substitutions - 1) >= substitutions:
         return None
     ops, end_read, end_ref, edits = gapped_alignment(sequence, template, gap_band)
     if edits >= substitutions:
@@ -2252,6 +2261,11 @@ def select_scan_subset(fastqs: Sequence[Path], count: int, seed: Optional[int]) 
 # ============================================================================
 
 
+PRIMER_MATCH_HEAD = 12        # leading bases after which PrimerIndex.match keeps the state of its search
+PRIMER_MATCH_MEMO = 200_000   # such states kept before the store is emptied
+_NO_BASES: frozenset = frozenset()
+
+
 class PrimerIndex:
     """Compact trie that reports all best primer-prefix matches."""
 
@@ -2260,6 +2274,7 @@ class PrimerIndex:
         self.terminals: List[List[int]] = [[]]
         self.max_length = 0
         self.has_degenerate = False
+        self._heads: Dict[Tuple[str, int], Tuple[tuple, frozenset]] = {}   # (first bases, budget) -> search so far
         for locus in loci:
             node = 0
             self.max_length = max(self.max_length, len(locus.left_primer))
@@ -2289,33 +2304,54 @@ class PrimerIndex:
         resolves multi-locus candidates by full-tag identity, which is the
         stronger signal.
         """
+        start = sequence[: self.max_length]
+        children, terminals = self.children, self.terminals
         if max_mismatches == 0 and not self.has_degenerate:
             node = 0
             matches: List[int] = []
-            for base in sequence[: self.max_length]:
-                child = self.children[node].get(base)
+            for base in start:
+                child = children[node].get(base)
                 if child is None:
                     break
                 node = child
-                if self.terminals[node]:
-                    matches.extend(self.terminals[node])
+                if terminals[node]:
+                    matches.extend(terminals[node])
             return matches
 
-        states = [(0, 0)]
-        candidates: set = set()
-        for base in sequence[: self.max_length]:
+        # The first bases cost the most: every primer of the panel is still in
+        # play there.  Reads of one amplicon share them, so the search is kept
+        # as it stands after PRIMER_MATCH_HEAD bases and taken up from there.
+        head = start[:PRIMER_MATCH_HEAD]
+        known = self._heads.get((head, max_mismatches))
+        if known is None:
+            if len(self._heads) >= PRIMER_MATCH_MEMO:
+                self._heads.clear()
+            states, found = self._search([(0, 0)], set(), head, max_mismatches)
+            known = self._heads[(head, max_mismatches)] = (tuple(states), frozenset(found))
+        states, found = known
+        if not states or len(start) <= len(head):
+            return sorted(found)
+        return sorted(self._search(states, set(found), start[len(head):], max_mismatches)[1])
+
+    def _search(self, states, candidates: set, bases: str, max_mismatches: int):
+        """Follow ``bases`` from ``states`` (node, mismatches so far): the states left and the candidates met."""
+        children, terminals = self.children, self.terminals
+        for base in bases:
             next_states: List[Tuple[int, int]] = []
             for node, mismatches in states:
-                for expected, child in self.children[node].items():
-                    accepted = expected == base or base in IUPAC_BASES.get(expected, frozenset())
-                    new_mismatches = mismatches + (0 if accepted else 1)
-                    if new_mismatches <= max_mismatches:
-                        next_states.append((child, new_mismatches))
-                        candidates.update(self.terminals[child])
-            if not next_states:
-                break
+                for expected, child in children[node].items():
+                    if expected != base and base not in IUPAC_BASES.get(expected, _NO_BASES):
+                        if mismatches >= max_mismatches:
+                            continue
+                        next_states.append((child, mismatches + 1))
+                    else:
+                        next_states.append((child, mismatches))
+                    if terminals[child]:
+                        candidates.update(terminals[child])
             states = next_states
-        return sorted(candidates)
+            if not states:
+                break
+        return states, candidates
 
 
 def locate_leading_anchor(sequence: str, anchor: str, max_mismatches: int = 0) -> Tuple[int, int]:
@@ -2761,14 +2797,26 @@ def tile_families(loci: Sequence[Locus], mode: str = "auto") -> Tuple[Tuple[int,
     return tuple(sorted(tuple(group) for group in components))
 
 
+@functools.lru_cache(maxsize=16384)
+def _tags_apart(ref_tag: str, alt_tag: str) -> int:
+    """Positions at which two tags of one length hold another character."""
+    return sum(1 for a, b in zip(ref_tag, alt_tag) if a != b)
+
+
 def _gapped_edits(tag: str, locus: Locus, max_mismatches: int, gap_band: int) -> Optional[int]:
     """Fewest edits of an accepted gapped reading of ``tag`` against the locus's
     Ref or Alt tag, or ``None`` when neither reading is believed."""
     best: Optional[int] = None
+    ref_bound: Optional[int] = None
     for template in (locus.ref_tag, locus.alt_tag):
         if len(template) != len(tag):
             continue
-        if gapped_prescreen(tag, template, gap_band) > max_mismatches:
+        if ref_bound is not None and ref_bound - _tags_apart(locus.ref_tag, locus.alt_tag) > max_mismatches:
+            continue   # each base the two tags differ at moves the bound by one at most, so the Alt tag's is over the budget too
+        bound = gapped_prescreen(tag, template, gap_band, max_mismatches)
+        if ref_bound is None:
+            ref_bound = bound
+        if bound > max_mismatches:
             continue
         edits, substitutions, gap_bases, gap_events, _, _ = gapped_stats(tag, template, gap_band)
         if edits > max_mismatches or not gapped_explanation_ok(substitutions, gap_bases, gap_events):
@@ -2868,6 +2916,22 @@ def select_marker(
     return (markers[0] if markers else None), status
 
 
+def _n_tag_fits(stretches: Sequence[str], sequence: str) -> bool:
+    """Whether a tag fits a sequence of A, C, G and T only, given the tag's stretches between its N's.
+
+    The same answer as ``compatible_mismatches(tag, sequence, 0) == 0`` for a
+    tag whose only ambiguity code is N: an N fits any base, and every other
+    base must be equal.
+    """
+    start = 0
+    for stretch in stretches:
+        end = start + len(stretch)
+        if stretch != sequence[start:end]:
+            return False
+        start = end + 1
+    return True
+
+
 def resolve_n_tags(
     counts: MutableMapping[Tuple[int, str], int],
     quality_support: MutableMapping[Tuple[int, str], List[int]],
@@ -2894,12 +2958,24 @@ def resolve_n_tags(
     for marker_index, sequence in counts:
         if "N" not in sequence:
             concrete_by_marker[marker_index].append(sequence)
+    # Per marker, the sequences an N tag may go to: those of A, C, G and T only, which
+    # _n_tag_fits compares in stretches, and any other N-free ones, compared base by base.
+    pools: Dict[int, Tuple[List[str], List[str]]] = {}
     for marker_index, tag in n_keys:
-        locus = loci[marker_index]
-        pool = set(concrete_by_marker[marker_index]) | {
-            tag_ for tag_ in (locus.ref_tag, locus.alt_tag) if _CONCRETE.issuperset(tag_)
-        }
-        matches = [s for s in pool if len(s) == len(tag) and compatible_mismatches(tag, s, 0) == 0]
+        if marker_index not in pools:
+            locus = loci[marker_index]
+            pool = set(concrete_by_marker[marker_index]) | {
+                tag_ for tag_ in (locus.ref_tag, locus.alt_tag) if _CONCRETE.issuperset(tag_)
+            }
+            plain = [s for s in pool if _CONCRETE.issuperset(s)]
+            pools[marker_index] = (plain, [s for s in pool if not _CONCRETE.issuperset(s)])
+        plain, coded = pools[marker_index]
+        stretches = tag.split("N")
+        if all(_CONCRETE.issuperset(stretch) for stretch in stretches):
+            matches = [s for s in plain if len(s) == len(tag) and _n_tag_fits(stretches, s)]
+        else:   # the tag holds another ambiguity code as well
+            matches = [s for s in plain if len(s) == len(tag) and compatible_mismatches(tag, s, 0) == 0]
+        matches += [s for s in coded if len(s) == len(tag) and compatible_mismatches(tag, s, 0) == 0]
         count = counts.pop((marker_index, tag))
         support = quality_support.pop((marker_index, tag), None)
         if len(matches) == 1:
@@ -3240,7 +3316,18 @@ def process_sample(
 
 
 def _process_sample_worker(arguments):
-    return process_sample(*arguments)
+    """One sample's read pass, as ``_assign_samples`` hands it out.
+
+    The last argument says whether the caller reads the quality tallies.
+    Only the quality route does.  They are counted and cached either way,
+    but a result that crosses back without them is about a third smaller,
+    and the cohort's results are what the run's memory is made of.
+    """
+    *process_arguments, keep_quality = arguments
+    result = process_sample(*process_arguments)
+    if keep_quality:
+        return result
+    return dataclasses.replace(result, quality_support={}, partial_quality_support={})
 
 
 def discover_fastqs(directory: Path, pattern: str) -> List[Path]:
@@ -3421,11 +3508,36 @@ class EvidenceRule:
         return False, "failed_evidence"
 
 
+def _could_pass(
+    per_sample_counts: Sequence[Mapping[Tuple[int, str], int]], rule: EvidenceRule
+) -> Optional[Set[Tuple[int, str]]]:
+    """The sequences that can pass ``rule`` at all, or ``None`` when any sequence can.
+
+    The reproducibility and depth routes each need one sample with a set
+    number of reads, so a sequence that reaches the smaller of the two
+    numbers in no sample passes neither.  Most sequences of a cohort are
+    read errors seen once, and their evidence need not be added up.  The
+    quality route, and a rule with no route, count reads across samples:
+    any sequence can pass those.
+    """
+    if rule.quality_route_enabled or not rule.any_route_enabled:
+        return None
+    needed = min(
+        ([rule.reproducible_min_reads] if rule.reproducibility_route_enabled else [])
+        + ([rule.depth_min_reads] if rule.depth_route_enabled else [])
+    )
+    if needed <= 1:
+        return None
+    return {key for counts in per_sample_counts for key, count in counts.items() if count >= needed}
+
+
 def collect_evidence(
     per_sample_counts: Sequence[Mapping[Tuple[int, str], int]],
     per_sample_quality: Sequence[Mapping[Tuple[int, str], Sequence[int]]],
     rule: EvidenceRule,
+    only: Optional[Set[Tuple[int, str]]] = None,
 ) -> Dict[Tuple[int, str], EvidenceSupport]:
+    """Each sequence's evidence, added up over the samples; with ``only``, of those sequences alone."""
     """Aggregate (global count, clean reads, supporting samples, max sample count) per key."""
     quality_index = QUALITY_THRESHOLDS.index(rule.discovery_min_quality)
     floor = rule.min_supporting_freq
@@ -3436,6 +3548,8 @@ def collect_evidence(
             for (marker_index, _), count in counts.items():
                 locus_totals[marker_index] += count
         for key, count in counts.items():
+            if only is not None and key not in only:
+                continue
             entry = evidence[key]
             entry[0] += count
             if floor > 0.0 and count < floor * locus_totals[key[0]]:
@@ -3448,6 +3562,8 @@ def collect_evidence(
             if count > entry[3]:
                 entry[3] = count
         for key, values in quality.items():
+            if only is not None and key not in only:
+                continue
             if len(values) > quality_index:
                 evidence[key][1] += values[quality_index]
     return {key: EvidenceSupport(entry[0], entry[1], entry[2], entry[3]) for key, entry in evidence.items()}
@@ -3533,6 +3649,7 @@ def supported_sequences(
         [result.counts for result in sample_results],
         [result.quality_support for result in sample_results],
         rule,
+        only=_could_pass([result.counts for result in sample_results], rule),
     )
     protected: Dict[int, set[str]] = {
         locus.index: {locus.ref_tag, locus.alt_tag} for locus in loci
@@ -3621,12 +3738,11 @@ def apply_partial_reads(
     summary = Counter()
     updated = []
     for result in sample_results:
-        counts: Dict[Tuple[int, str], int] = defaultdict(int, result.counts)
-        quality_support: Dict[Tuple[int, str], List[int]] = defaultdict(
-            lambda: [0] * len(QUALITY_THRESHOLDS)
-        )
-        for key, values in result.quality_support.items():
-            quality_support[key] = list(values)
+        # The sample's own tables stand until a partial read lands in them: most
+        # samples have none, and copying every sequence of every sample is the
+        # larger part of this stage's time and memory.
+        counts = result.counts
+        quality_support = result.quality_support
         qc = Counter(result.qc)
         for key, count in result.partial_counts.items():
             destination_sequence, status = mappings[key]
@@ -3635,17 +3751,18 @@ def apply_partial_reads(
             if destination_sequence is None:
                 continue
             destination = (key[0], destination_sequence)
-            counts[destination] += count
-            for quality_index_, value in enumerate(result.partial_quality_support.get(key, ())):
-                quality_support[destination][quality_index_] += value
-        updated.append(
-            dataclasses.replace(
-                result,
-                counts=dict(counts),
-                quality_support={key: tuple(values) for key, values in quality_support.items()},
-                qc=dict(qc),
-            )
-        )
+            if counts is result.counts:
+                counts = dict(counts)
+            counts[destination] = counts.get(destination, 0) + count
+            added = result.partial_quality_support.get(key, ())
+            if added:
+                if quality_support is result.quality_support:
+                    quality_support = dict(quality_support)
+                tally = list(quality_support.get(destination) or [0] * len(QUALITY_THRESHOLDS))
+                for quality_index_, value in enumerate(added):
+                    tally[quality_index_] += value
+                quality_support[destination] = tuple(tally)
+        updated.append(dataclasses.replace(result, counts=counts, quality_support=quality_support, qc=dict(qc)))
     return updated, dict(summary)
 
 
@@ -3781,8 +3898,13 @@ def finalize_counts(
     rule: EvidenceRule,
     gap_band: int = GAP_BAND_DEFAULT,
     jobs: int = 1,
+    release: bool = False,
 ) -> List[SampleResult]:
     """Stage 5: denoise counts while preserving every evidence-passing sequence.
+
+    With ``release`` the list given is emptied as the samples are denoised
+    (each entry becomes ``None``): the caller hands its results over and
+    keeps only what is returned.
 
     Protection is decided first, from pre-denoise evidence, so a real
     low-abundance allele cannot be absorbed by an abundant neighbor before it
@@ -3812,6 +3934,10 @@ def finalize_counts(
     protected = supported_sequences(sample_results, loci, rule)
     _stage("evidence protection")
     parallel_samples = jobs > 1 and len(sample_results) > 1
+    # A sample as read holds every sequence, read errors included, and is several
+    # times its denoised size.  With ``release`` each one is let go as soon as its
+    # denoised form is back, so the two never stand side by side for the cohort.
+    sample_denoised: List[SampleResult] = []
     if parallel_samples:
         # Each sample's pass depends only on its own counts and the shared
         # protected set, so the samples are denoised across the workers;
@@ -3820,23 +3946,26 @@ def finalize_counts(
             max_workers=jobs, initializer=_finalize_init,
             initargs=(protected, denoise.sample_distance, denoise.alpha),
         ) as executor:
-            sample_denoised = list(executor.map(_denoise_sample_worker, sample_results))
+            for index, denoised in enumerate(executor.map(_denoise_sample_worker, sample_results)):
+                sample_denoised.append(denoised)
+                if release:
+                    sample_results[index] = None
     else:
-        sample_denoised = [
-            _denoise_sample_result(
-                result,
-                protected,
-                max_distance=denoise.sample_distance,
-                alpha=denoise.alpha,
+        for index in range(len(sample_results)):
+            sample_denoised.append(
+                _denoise_sample_result(
+                    sample_results[index], protected, max_distance=denoise.sample_distance, alpha=denoise.alpha
+                )
             )
-            for result in sample_results
-        ]
+            if release:
+                sample_results[index] = None
     _stage(f"per-sample denoise ({len(sample_results)} samples, jobs={jobs if parallel_samples else 1})")
     aggregate: Dict[int, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for result in sample_denoised:
         for (marker_index, sequence), count in result.counts.items():
             aggregate[marker_index][sequence] += count
-    pooled_after_tag, _ = pooled_continuations(sample_results) if denoise.global_distance > 0 else ({}, 0)
+    # Denoising leaves a sample's continuations as they were read.
+    pooled_after_tag, _ = pooled_continuations(sample_denoised) if denoise.global_distance > 0 else ({}, 0)
     moves: Dict[int, Dict[str, str]] = {}
     if jobs > 1 and len(aggregate) > 1:
         # The pooled pass is independent per locus (its aggregate, the
@@ -6084,15 +6213,20 @@ def _assign_samples(
     settings: AssignmentSettings,
     cache_dir: Optional[str],
     jobs: int,
+    keep_quality: bool = True,
 ) -> List[SampleResult]:
     """Stage 2: per-sample read processing — the only FASTQ-touching, expensive
-    stage — parallel across samples and skipped entirely on cache hits."""
+    stage — parallel across samples and skipped entirely on cache hits.
+
+    ``keep_quality`` is False when no evidence route reads the per-sequence
+    quality tallies: the results then come back without them
+    (_process_sample_worker)."""
     primer_index = PrimerIndex(loci)
     cache_fingerprint = _cache_fingerprint(loci, settings.cache_arguments())[:16]
     worker_arguments = []
     for sample in samples:
         cache_path = Path(cache_dir) / f"{sample.sample_id}.{cache_fingerprint}.json.gz" if cache_dir else None
-        worker_arguments.append((sample, loci, primer_index, settings, cache_path))
+        worker_arguments.append((sample, loci, primer_index, settings, cache_path, keep_quality))
     print(f"Processing {len(samples)} samples across {len(loci)} loci with {jobs} worker(s)...", file=sys.stderr)
     if jobs == 1:
         results = []
@@ -6254,12 +6388,12 @@ def run_generate(args: argparse.Namespace) -> int:
     _report_tile_families(loci, families, args.tile_groups)
     settings = _assignment_settings(args, families)
     _warn_about_evidence_routes(rule, len(samples))
-    results = _assign_samples(samples, loci, settings, args.cache_dir, args.jobs)
+    results = _assign_samples(samples, loci, settings, args.cache_dir, args.jobs, keep_quality=rule.quality_route_enabled)
     # Stage 3: optional partial-read salvage; stages 4-5: evidence and denoising
     # with evidence-passing sequences protected from absorption.
     results, partial_summary = apply_partial_reads(results, loci, mode=args.partial_read_mode, rule=rule)
     denoise = DenoiseSettings(args.denoise_distance, args.global_denoise_distance, args.denoise_alpha)
-    results = finalize_counts(results, loci, denoise, rule, gap_band=settings.gap_band, jobs=args.jobs)
+    results = finalize_counts(results, loci, denoise, rule, gap_band=settings.gap_band, jobs=args.jobs, release=True)
     # Stage 6: evidence-gated emission with forced canonical rows.
     output = Path(args.output)
     output_summary = write_madc(output, loci, results, rule, _output_options(args, samples, output), settings.gap_band)

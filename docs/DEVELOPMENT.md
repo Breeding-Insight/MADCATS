@@ -2125,9 +2125,8 @@ continuation of those nine has 40% to 59%. In seven of them it is far ahead of t
 reads against 7): read errors scatter the rest. The pooled denoiser reads rows with the same
 continuations as the table.
 
-With 8 jobs the pecan cohort (376 samples) takes 1,384 s, sweetpotato (80) 381 s and alfalfa (356)
-466 s. Counting continuations from a tag's first read, without the three-read rule, took 1,929 s
-on pecan.
+Counting continuations from a tag's first read, without the three-read rule, added 39% to the
+pecan cohort's run time (1,929 s against 1,384 s when it was measured).
 
 **Ties between the Ref and Alt readings.** When the Alt tag needs fewer separate gaps for the same
 number of edits, 0.03% to 0.10% of rows change category (0.002% to 0.04% of reads), all of them to
@@ -2167,6 +2166,27 @@ group on the three cohorts.
 marker. A marker that leads its group has an empty `LocusGroup` cell and now counts as declared.
 On the grapevine panel `auto` had linked `12_996164__t192` with `13_13607473` that way; their
 shared window is chromosome 12 sequence.
+
+**Run time and memory.** With 8 jobs the pecan cohort (376 samples) takes 657 s, alfalfa (356)
+262 s and sweetpotato (80) 204 s. 0.13.0 took 1,249 s, 409 s and 343 s. The main process peaks at
+7.0 GB, 3.8 GB and 1.75 GB (peak memory footprint, which counts compressed pages).
+
+The read pass is about four fifths of a run, and three things dominate it. Each is done the cheap
+way that gives the same answer. A tag with an N is compared with a sequence in the stretches
+between its N's. The gapped prescreen makes a design tag's bit masks once, stops at the first of
+its two passes that settles the question, and skips the Alt tag when the Ref tag's bound is
+already too far. The primer search is taken up from its state after 12 bases, which reads of one
+amplicon share.
+
+Most of a run's memory is sequences seen once or twice: 82% of the sequences of an alfalfa sample
+have one read. Partial reads are added without copying a sample's tables. Evidence is tallied
+only for sequences that reach a route's read count in some sample, because no other sequence can
+pass. A sample as read is let go once it is denoised. The per-sequence quality tallies are
+counted and cached, and they stay in the worker unless the quality route is on.
+
+Each shortcut gives the answer of the plain computation (`tests/test_same_answers.py`), and the
+three cohorts' tables, variants sidecars and QC files are the same byte for byte with the
+shortcuts as without.
 
 ## Downstream fixed allele IDs
 
@@ -2263,7 +2283,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 248 unit and end-to-end tests across nine files:
+The suite contains 260 unit and end-to-end tests across ten files:
 
 - `test_madcats.py` (93): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (23), `test_read_continuation.py` (27), and `test_reading_ties.py` (15):
@@ -2273,6 +2293,8 @@ The suite contains 248 unit and end-to-end tests across nine files:
   real `mappy` aligner are skipped when `mappy` is not installed)
 - `test_tiled_markers.py` (4): tiled markers across `generate` and `filter-paralogs` (1 `mappy`
   test is skipped when `mappy` is not installed)
+- `test_same_answers.py` (12): each shortcut that saves time or memory in `generate` beside the
+  plain computation it stands in for
 - `test_example.py` (5): bundled `examples/madcats-demo` project against simulated truth
 - `test_docs.py` (1): synchronization between `docs/src/commands/` tables and the CLI parser
 

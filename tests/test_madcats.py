@@ -9,6 +9,7 @@ import random
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import madcats as mp
 
@@ -2212,7 +2213,7 @@ class ReviewFixTests(unittest.TestCase):
             seq = "ACGT" * 10
             r1.write_text(f"@read1/1\n{seq}\n+\n{'I' * 40}\n")
             r2.write_text(f"@read2/2\n{mp.reverse_complement(seq)}\n+\n{'I' * 40}\n")
-            task = (str(r1), str(r2), str(Path(tmp) / "a.fastq.gz"), "a", 15, 0.1, "drop")
+            task = (str(r1), str(r2), str(Path(tmp) / "a.fastq.gz"), "a", 15, 0.1, "drop", mp.GZIP_LEVEL_DEFAULT)
             with self.assertRaises(mp.MadcError):
                 mp._merge_pairs_sample(task)
             r2.write_text(f"@read1/2\n{mp.reverse_complement(seq)}\n+\n{'I' * 40}\n")
@@ -2574,3 +2575,93 @@ class TileFamilyTests(unittest.TestCase):
             self.assertEqual(qc["sample_qc"][0]["reads_ambiguous"], 22)
             # The families are part of the cache key: two runs, two cache entries.
             self.assertEqual(len(list((root / "cache").glob("s1.*.json.gz"))), 2)
+
+
+class GzipLevelTests(unittest.TestCase):
+    """``merge-pairs --gzip-level`` and ``generate --cache-gzip-level`` change file sizes, never contents."""
+
+    def quiet(self, arguments):
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return mp.main(arguments)
+
+    def test_merge_pairs_level_changes_the_file_size_not_the_reads(self):
+        rng = random.Random(11)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw = root / "raw"
+            raw.mkdir()
+            with (raw / "a_R1.fastq").open("w") as r1, (raw / "a_R2.fastq").open("w") as r2:
+                for number in range(400):
+                    fragment = "".join(rng.choice("ACGT") for _ in range(120))
+                    mate1, mate2 = fragment[:100], mp.reverse_complement(fragment[20:])
+                    r1.write(f"@read{number}/1\n{mate1}\n+\n{'I' * 100}\n")
+                    r2.write(f"@read{number}/2\n{mate2}\n+\n{'I' * 100}\n")
+            merged, size = {}, {}
+            for name, level in (("default", ()), ("fast", ("--gzip-level", "1")), ("small", ("--gzip-level", "9"))):
+                out = root / name
+                self.assertEqual(self.quiet(["merge-pairs", "--fastq-dir", str(raw), "--r1-suffix", "_R1.fastq",
+                                             "--r2-suffix", "_R2.fastq", "--jobs", "1", "--out-dir", str(out), *level]), 0)
+                with gzip.open(out / "a.fastq.gz", "rt") as handle:
+                    merged[name] = handle.read()
+                size[name] = (out / "a.fastq.gz").stat().st_size
+        self.assertEqual(merged["default"].count("\n"), 4 * 400)
+        self.assertEqual(merged["fast"], merged["default"])
+        self.assertEqual(merged["small"], merged["default"])
+        self.assertLess(size["small"], size["fast"])
+
+    def test_cache_level_changes_the_cache_size_not_the_results(self):
+        rng = random.Random(12)
+        ref = "".join(rng.choice("ACGT") for _ in range(30))
+        alt = ref[:15] + ("A" if ref[15] != "A" else "C") + ref[16:]
+        locus = mp.Locus(0, "m1", ref[:8], "", ref[15], alt[15], 15, ref, alt)
+        reads = [ref] * 40 + [alt] * 30
+        for _ in range(300):  # many distinct tags, so the cache has something to compress
+            position = rng.randrange(8, 30)
+            reads.append(ref[:position] + rng.choice("ACGT") + ref[position + 1:])
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fastq_dir = root / "fastq"
+            fastq_dir.mkdir()
+            for sample in ("s1", "s2"):
+                with (fastq_dir / f"{sample}.fastq").open("w") as handle:
+                    for number, sequence in enumerate(reads):
+                        handle.write(f"@{sample}_{number}\n{sequence}\n+\n{'I' * len(sequence)}\n")
+            tags = root / "tags.csv"
+            mp.write_reference_tags(tags, [locus])
+
+            def generate(name, cache, *level):
+                output = root / f"{name}.csv"
+                self.assertEqual(self.quiet(["generate", "--fastq-dir", str(fastq_dir), "--reference-tags", str(tags),
+                                             "--tag-length", "30", "--jobs", "1", "--cache-dir", str(root / cache),
+                                             "--output", str(output), *level]), 0)
+                return output.read_bytes()
+
+            def payloads(cache):
+                found = {}
+                for path in sorted((root / cache).glob("*.json.gz")):
+                    with gzip.open(path, "rt") as handle:
+                        found[path.name] = json.load(handle)
+                return found
+
+            def stored(cache):
+                return sum(path.stat().st_size for path in (root / cache).glob("*.json.gz"))
+
+            table = generate("default", "cache_default")
+            self.assertEqual(generate("fast", "cache_fast", "--cache-gzip-level", "1"), table)
+            self.assertEqual(generate("small", "cache_small", "--cache-gzip-level", "9"), table)
+            self.assertEqual(len(payloads("cache_default")), 2)
+            self.assertEqual(payloads("cache_fast"), payloads("cache_default"))
+            self.assertEqual(payloads("cache_small"), payloads("cache_default"))
+            self.assertLess(stored("cache_small"), stored("cache_fast"))
+            # The level is not part of the cache key: a run at another level reuses the caches as they are.
+            with mock.patch.object(mp, "_write_cache", side_effect=AssertionError("the cache was not used")):
+                self.assertEqual(generate("again", "cache_fast", "--cache-gzip-level", "9"), table)
+
+    def test_levels_outside_one_to_nine_are_rejected(self):
+        parser = mp.build_parser()
+        merge = ["merge-pairs", "--fastq-dir", "raw", "--out-dir", "merged"]
+        self.assertEqual(parser.parse_args(merge).gzip_level, mp.GZIP_LEVEL_DEFAULT)
+        self.assertEqual(parser.parse_args(merge + ["--gzip-level", "3"]).gzip_level, 3)
+        for bad in ("0", "10", "fast"):
+            with self.subTest(level=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parser.parse_args(merge + ["--gzip-level", bad])

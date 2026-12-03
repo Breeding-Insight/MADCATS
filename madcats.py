@@ -2195,11 +2195,14 @@ def merge_read_pair(seq1, qual1, seq2, qual2, min_overlap, max_mismatch_rate):
             qual1[:lo1] + core_qual + qual2[hi1 - shift:])
 
 
+MERGED_GZIP_LEVEL = 6  # merge-pairs output: level 9 nearly doubles the run time to make the files about 4% smaller
+
+
 def _merge_pairs_sample(task):
     """Merge one sample's pair of FASTQ files (worker for run_merge_pairs)."""
     r1_path, r2_path, out_path, sample, min_overlap, max_mismatch_rate, unmerged = task
     stats: Counter = Counter()
-    with gzip.open(out_path, "wt") as out:
+    with gzip.open(out_path, "wt", compresslevel=MERGED_GZIP_LEVEL) as out:
         number = 0
         for mate1, mate2 in itertools.zip_longest(
             fastq_records_named(Path(r1_path)), fastq_records_named(Path(r2_path))

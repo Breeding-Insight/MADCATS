@@ -6897,8 +6897,8 @@ def _add_merge_pairs_command(subparsers) -> None:
     merge.add_argument(
         "--gzip-level", type=compression_level, default=GZIP_LEVEL_DEFAULT, metavar="1-9",
         help=(
-            "gzip compression level of the merged FASTQs, from 1 (fastest) to 9 (smallest files). 
-            "(default: {GZIP_LEVEL_DEFAULT})"
+            "gzip compression level of the merged FASTQs, from 1 (fastest) to 9 (smallest files). "
+            f"(default: {GZIP_LEVEL_DEFAULT})"
         ),
     )
     _add_jobs_argument(merge)

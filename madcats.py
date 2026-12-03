@@ -247,6 +247,7 @@ LEADING_ANCHOR_MISMATCHES_DEFAULT = 0  # --leading-anchor-mismatches: substituti
 LEADING_ANCHOR_MISMATCH_MIN_LENGTH = 12  # shortest anchor that may be matched with a substitution (fewer bases match junk by chance)
 DENOISE_LOOKUP_THRESHOLD = 2 # denoiser: look up single-substitution neighbours once centroids exceed this many per tag base
 GAP_OPEN_SCALE = 1 << 10     # annotation alignments weigh one edit this much more than one gap opening
+GZIP_LEVEL_DEFAULT = 6       # --gzip-level, --cache-gzip-level: level 9 takes nearly three times as long for files 5% smaller
 
 
 class MadcError(RuntimeError):
@@ -2195,14 +2196,11 @@ def merge_read_pair(seq1, qual1, seq2, qual2, min_overlap, max_mismatch_rate):
             qual1[:lo1] + core_qual + qual2[hi1 - shift:])
 
 
-MERGED_GZIP_LEVEL = 6  # merge-pairs output: level 9 nearly doubles the run time to make the files about 4% smaller
-
-
 def _merge_pairs_sample(task):
     """Merge one sample's pair of FASTQ files (worker for run_merge_pairs)."""
-    r1_path, r2_path, out_path, sample, min_overlap, max_mismatch_rate, unmerged = task
+    r1_path, r2_path, out_path, sample, min_overlap, max_mismatch_rate, unmerged, gzip_level = task
     stats: Counter = Counter()
-    with gzip.open(out_path, "wt", compresslevel=MERGED_GZIP_LEVEL) as out:
+    with gzip.open(out_path, "wt", compresslevel=gzip_level) as out:
         number = 0
         for mate1, mate2 in itertools.zip_longest(
             fastq_records_named(Path(r1_path)), fastq_records_named(Path(r2_path))
@@ -2636,7 +2634,9 @@ def _load_cache(path: Path, sample: Sample, source_stat: os.stat_result) -> Opti
         return None
 
 
-def _write_cache(path: Path, result: SampleResult, source_stat: os.stat_result) -> None:
+def _write_cache(
+    path: Path, result: SampleResult, source_stat: os.stat_result, gzip_level: int = GZIP_LEVEL_DEFAULT
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
     payload: Dict[str, object] = {
@@ -2665,7 +2665,7 @@ def _write_cache(path: Path, result: SampleResult, source_stat: os.stat_result) 
             [marker, sequence, *entries]
             for (marker, sequence), entries in result.continuation_residuals.items()
         ]
-    with gzip.open(temporary, "wt") as handle:
+    with gzip.open(temporary, "wt", compresslevel=gzip_level) as handle:
         json.dump(payload, handle, separators=(",", ":"))
     temporary.replace(path)
 
@@ -3074,6 +3074,7 @@ def process_sample(
     primer_index: PrimerIndex,
     settings: AssignmentSettings,
     cache_path: Optional[Path] = None,
+    cache_gzip_level: int = GZIP_LEVEL_DEFAULT,
 ) -> SampleResult:
     """Stage 2: stream one sample's FASTQ into exact per-sequence tag counts.
 
@@ -3238,7 +3239,7 @@ def process_sample(
         continuation_residuals=continuation_residuals,
     )
     if cache_path is not None:
-        _write_cache(cache_path, result, source_stat)
+        _write_cache(cache_path, result, source_stat, cache_gzip_level)
     return result
 
 
@@ -5258,7 +5259,7 @@ def run_merge_pairs(args: argparse.Namespace) -> int:
             raise MadcError(f"Missing mate file for {sample}: {r2_path.name}")
         tasks.append(
             (str(r1_path), str(r2_path), str(out_dir / f"{sample}.fastq.gz"),
-             sample, args.min_overlap, args.max_mismatch_rate, args.unmerged)
+             sample, args.min_overlap, args.max_mismatch_rate, args.unmerged, args.gzip_level)
         )
     totals: Counter = Counter()
     if args.jobs == 1:
@@ -6087,6 +6088,7 @@ def _assign_samples(
     settings: AssignmentSettings,
     cache_dir: Optional[str],
     jobs: int,
+    cache_gzip_level: int = GZIP_LEVEL_DEFAULT,
 ) -> List[SampleResult]:
     """Stage 2: per-sample read processing — the only FASTQ-touching, expensive
     stage — parallel across samples and skipped entirely on cache hits."""
@@ -6095,7 +6097,7 @@ def _assign_samples(
     worker_arguments = []
     for sample in samples:
         cache_path = Path(cache_dir) / f"{sample.sample_id}.{cache_fingerprint}.json.gz" if cache_dir else None
-        worker_arguments.append((sample, loci, primer_index, settings, cache_path))
+        worker_arguments.append((sample, loci, primer_index, settings, cache_path, cache_gzip_level))
     print(f"Processing {len(samples)} samples across {len(loci)} loci with {jobs} worker(s)...", file=sys.stderr)
     if jobs == 1:
         results = []
@@ -6257,7 +6259,7 @@ def run_generate(args: argparse.Namespace) -> int:
     _report_tile_families(loci, families, args.tile_groups)
     settings = _assignment_settings(args, families)
     _warn_about_evidence_routes(rule, len(samples))
-    results = _assign_samples(samples, loci, settings, args.cache_dir, args.jobs)
+    results = _assign_samples(samples, loci, settings, args.cache_dir, args.jobs, args.cache_gzip_level)
     # Stage 3: optional partial-read salvage; stages 4-5: evidence and denoising
     # with evidence-passing sequences protected from absorption.
     results, partial_summary = apply_partial_reads(results, loci, mode=args.partial_read_mode, rule=rule)
@@ -6723,6 +6725,13 @@ def nonnegative_int(value: str) -> int:
     return parsed
 
 
+def compression_level(value: str) -> int:
+    parsed = int(value)
+    if not 1 <= parsed <= 9:
+        raise argparse.ArgumentTypeError("must be from 1 to 9")
+    return parsed
+
+
 def probability(value: str) -> float:
     parsed = float(value)
     if not 0 < parsed <= 1:
@@ -6883,6 +6892,13 @@ def _add_merge_pairs_command(subparsers) -> None:
         help=(
             "handling of unmerged pairs: r1 keeps R1, pool keeps both mates as separate single-end reads "
             "(for dual-anchored designs whose mates cover opposite locus halves), and drop discards the pair (default: r1)"
+        ),
+    )
+    merge.add_argument(
+        "--gzip-level", type=compression_level, default=GZIP_LEVEL_DEFAULT, metavar="1-9",
+        help=(
+            "gzip compression level of the merged FASTQs, from 1 (fastest) to 9 (smallest files). The level "
+            f"changes the run time and the file size, not the merged reads (default: {GZIP_LEVEL_DEFAULT})"
         ),
     )
     _add_jobs_argument(merge)
@@ -7167,6 +7183,14 @@ def _add_generate_command(subparsers) -> None:
             "folder for reusable per-sample assignment caches so reruns skip the read pass. A cache is reused "
             "only when the panel, tile families, --tag-length, --min-identity, --leading-anchor (and its "
             "mismatches), --primer-mismatches, --gapped-rescue, --max-indel-length, and --min-partial-length match"
+        ),
+    )
+    assignment.add_argument(
+        "--cache-gzip-level", type=compression_level, default=GZIP_LEVEL_DEFAULT, metavar="1-9",
+        help=(
+            "gzip compression level of the caches written to --cache-dir, from 1 (fastest) to 9 (smallest files). "
+            "The level changes the run time and the cache size, not the results, and generate reuses a cache "
+            f"written at any level (default: {GZIP_LEVEL_DEFAULT})"
         ),
     )
     _add_jobs_argument(assignment)

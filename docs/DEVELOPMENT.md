@@ -2248,6 +2248,16 @@ are per-sample and windows stay frozen, but feed all samples to a
 single `generate`. The per-sample cache (`--cache-dir`) makes
 re-running one large invocation cheap after the first pass.
 
+**gzip level.** `merge-pairs` writes its merged FASTQs at gzip level 6 (`--gzip-level`), and
+`generate` writes its caches at level 6 (`--cache-gzip-level`). Python's default is level 9. On the
+96 delta smelt GT-seq samples (14.4 million pairs, 8 jobs), `merge-pairs` took 210 s at level 9
+and 122 s at level 6, and the merged files were 3.9% larger at level 6. Writing one sample's cache
+took 1.9 s to 3.3 s at level 9 and 0.7 s to 1.2 s at level 6 on the alfalfa, sweetpotato and pecan
+cohorts, and the caches were 5% to 6% larger at level 6. The alfalfa cohort (356 samples, 8 jobs)
+ran in 422 s with its caches at level 9 and in 363 s at level 6, and peak memory was the same
+(9.4 GB). The level changes no merged read, cache content or MADC row, so it is not part of the
+cache key.
+
 FASTQ input to `generate` is one primer-started single-end file per
 sample, while `normalize-reads` accepts any read that contains a panel
 window. Paired-end data enters through one of the two 0.9.0 routes,
@@ -2263,9 +2273,9 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 248 unit and end-to-end tests across nine files:
+The suite contains 251 unit and end-to-end tests across nine files:
 
-- `test_madcats.py` (93): core `generate` pipeline and intake subcommands
+- `test_madcats.py` (96): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (23), `test_read_continuation.py` (27), and `test_reading_ties.py` (15):
   row alignment, unresolved-end handling, read continuation, and Ref/Alt tie-breaking
 - `test_remove_primers.py` (31): `--remove-primers` trimming, merging, and collision guards

@@ -33,6 +33,11 @@ Notable changes by version. Measurements behind each change are in the
   `--leading-anchor-mismatches 1` accepts an anchor with one substitution (the default `0` requires
   an exact match, as in 0.13.0). `infer-design --leading-anchor` now cuts raw reads in its fuzzy
   pass as well.
+- **gzip level (`merge-pairs --gzip-level`, `generate --cache-gzip-level`, default 6).**
+  `merge-pairs` now writes its merged FASTQs at gzip level 6 instead of 9, and `generate` does the
+  same for the caches in `--cache-dir`. Both steps run faster, and the files are 4% to 6% larger.
+  The level does not change the merged reads or the MADC, and the two options set it from 1
+  (fastest) to 9 (smallest files).
 - **Vendor count overflow.** `validate` and `filter-paralogs` warn when a MADC contains negative
   read counts, which appear when a vendor table stores counts above 127 in a signed byte. MADCATS
   uses the stored counts without modifying them.

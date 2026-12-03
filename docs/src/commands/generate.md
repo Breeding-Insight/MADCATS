@@ -74,6 +74,7 @@ See the [Evidence Model](../reference/evidence-model.md) for a detailed descript
 | `--partial-read-mode {on,off}` | `on` | Credit reads shorter than `--tag-length` to a single evidence-passing full-length allele whose prefix they match, provided the read is longer than any prefix shared by two alleles at that locus. `off` discards partial reads |
 | `--min-partial-length <INT>` | tag length − 9 | Minimum length for a partial read to be salvaged |
 | `--cache-dir <DIR>` | none | Directory for reusable per-sample assignment caches |
+| `--cache-gzip-level <INT>` | 6 | gzip compression level of the caches written to `--cache-dir`, from 1 (fastest) to 9 (smallest files). The level changes the run time and the cache size, not the results, and `generate` reuses a cache written at any level |
 | `--jobs <INT>` | up to 4 | Number of samples processed in parallel (also parallelizes denoising) |
 
 ## Evidence (stage 4)

@@ -78,6 +78,8 @@ annotation and primer removal read the same `row_decision`, so those stages alwa
 - The per-sample cache (`--cache-dir`) is keyed by the panel definition and all read-assignment
   parameters, so downstream evidence or denoising changes do not invalidate it. Bump
   `CACHE_FORMAT_VERSION` whenever the serialized cache layout or raw-read processing logic changes.
+  The gzip level (`--cache-gzip-level`) is not part of the key, because a cache holds the same
+  content at every level.
   Each cache entry also stores downstream read-continuation summaries (`keeps_continuation`) used to
   settle unresolved ends during classification.
 

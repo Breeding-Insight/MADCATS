@@ -166,7 +166,9 @@ import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Mapping, MutableMapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import (
+    Dict, Iterable, Iterator, List, Mapping, MutableMapping, MutableSequence, NamedTuple, Optional, Sequence, Set, Tuple,
+)
 
 
 # ============================================================================
@@ -646,10 +648,11 @@ def gapped_prescreen(read: str, ref: str, band: int, enough: Optional[int] = Non
     value returned is then at or under ``enough`` but may be above the bound.
     """
     n, m = len(read), len(ref)
-    read_consumed = min(_myers_prefix_distances(read, ref, design_is_pattern=False)[max(0, m - band):])
-    if enough is not None and read_consumed <= enough:
-        return read_consumed
-    return min(read_consumed, min(_myers_prefix_distances(ref, read, design_is_pattern=True)[max(0, n - band):]))
+    # The pass with the design tag as the pattern goes first: its bit masks are made once per tag.
+    ref_consumed = min(_myers_prefix_distances(ref, read, design_is_pattern=True)[max(0, n - band):])
+    if enough is not None and ref_consumed <= enough:
+        return ref_consumed
+    return min(ref_consumed, min(_myers_prefix_distances(read, ref, design_is_pattern=False)[max(0, m - band):]))
 
 
 def _gapped_dp(read: str, ref: str, band: int):
@@ -2328,7 +2331,11 @@ class PrimerIndex:
             if len(self._heads) >= PRIMER_MATCH_MEMO:
                 self._heads.clear()
             states, found = self._search([(0, 0)], set(), head, max_mismatches)
-            known = self._heads[(head, max_mismatches)] = (tuple(states), frozenset(found))
+            known = (tuple(states), frozenset(found))
+            if states or found:
+                # A head that leads to no primer is not kept.  Reads that match no primer share few
+                # heads, so keeping theirs would fill the store and save little.
+                self._heads[(head, max_mismatches)] = known
         states, found = known
         if not states or len(start) <= len(head):
             return sorted(found)
@@ -2924,7 +2931,8 @@ def _n_tag_fits(stretches: Sequence[str], sequence: str) -> bool:
 
     The same answer as ``compatible_mismatches(tag, sequence, 0) == 0`` for a
     tag whose only ambiguity code is N: an N fits any base, and every other
-    base must be equal.
+    base must be equal.  The tag and the sequence must have one length, which
+    the caller checks.
     """
     start = 0
     for stretch in stretches:
@@ -3541,8 +3549,8 @@ def collect_evidence(
     rule: EvidenceRule,
     only: Optional[Set[Tuple[int, str]]] = None,
 ) -> Dict[Tuple[int, str], EvidenceSupport]:
-    """Each sequence's evidence, added up over the samples; with ``only``, of those sequences alone."""
-    """Aggregate (global count, clean reads, supporting samples, max sample count) per key."""
+    """Each sequence's evidence (global count, clean reads, supporting samples, max sample count),
+    added up over the samples; with ``only``, of those sequences alone."""
     quality_index = QUALITY_THRESHOLDS.index(rule.discovery_min_quality)
     floor = rule.min_supporting_freq
     evidence: Dict[Tuple[int, str], List[int]] = defaultdict(lambda: [0, 0, 0, 0])
@@ -3896,7 +3904,7 @@ def _pooled_worker(item: Tuple[int, Dict[str, int]]) -> Tuple[int, Dict[str, str
 
 
 def finalize_counts(
-    sample_results: Sequence[SampleResult],
+    sample_results: MutableSequence[SampleResult],
     loci: Sequence[Locus],
     denoise: DenoiseSettings,
     rule: EvidenceRule,

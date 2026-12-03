@@ -5,7 +5,8 @@ Each test sets a shortcut beside the computation it stands in for, on made-up ca
 - an N tag compared with a sequence in stretches (``_n_tag_fits``), beside the base-by-base comparison;
 - the gapped prescreen that stops at the first pass that settles the question, beside the full bound;
 - ``_gapped_edits`` skipping the Alt tag when the Ref tag's bound is too far, beside both tags in full;
-- ``PrimerIndex.match`` taking its search up from a stored state, beside a search from the first base;
+- ``PrimerIndex.match`` taking its search up from a stored state, beside a search from the first base
+  and beside a primer-by-primer comparison;
 - protection decided from the sequences that could pass (``_could_pass``), beside every sequence's evidence;
 - partial reads added without copying a sample's tables, beside the tables built anew;
 - ``finalize_counts`` letting the samples go as it denoises them, beside keeping them;
@@ -18,6 +19,7 @@ import sys
 import unittest
 from collections import Counter, defaultdict
 from pathlib import Path
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
@@ -123,21 +125,51 @@ class PrescreenTests(unittest.TestCase):
             return best
 
         believed = 0
-        for rng, read, ref in self.cases(6, 1500):
-            target = rng.randrange(25, len(ref) - 2)
+        skipped = Counter()     # Alt tags skipped, by how many bases the two tags are apart
+        for rng, read, ref in self.cases(6, 3000):
+            target = rng.randrange(25, len(ref) - 6)
             if ref[target] not in "ACGT":
                 continue
             locus = marker(0, ref, target, rng.choice([b for b in "ACGT" if b != ref[target]]))
+            design = rng.choice(("one base", "several bases", "deletion"))
+            if design == "several bases":
+                alt = list(locus.alt_tag)
+                for at in rng.sample(range(target + 1, len(ref)), 5):
+                    alt[at] = rng.choice([b for b in "ACGT" if b != alt[at]])
+                locus = dataclasses.replace(locus, alt_tag="".join(alt))
+            elif design == "deletion":
+                locus = dataclasses.replace(locus, alt_tag=ref[:target] + ref[target + 3:] + random_bases(rng, 3))
+            if rng.random() < 0.5:      # a read of the Alt haplotype: far from the Ref tag, near the Alt tag
+                read = mutated(rng, locus.alt_tag.translate(str.maketrans("RYSWKM", "ACCAGA")), rng.randrange(1, 4))
+            apart = mp._tags_apart(locus.ref_tag, locus.alt_tag)
             for budget in (4, len(ref) // 5):
                 got = mp._gapped_edits(read, locus, budget, BAND)
-                self.assertEqual(got, plain(read, locus, budget), (read, ref, budget))
+                self.assertEqual(got, plain(read, locus, budget), (read, locus.ref_tag, locus.alt_tag, budget))
                 believed += got is not None
-        self.assertGreater(believed, 200)
+                if mp.gapped_prescreen(read, locus.ref_tag, BAND) - apart > budget:
+                    skipped["one base" if apart == 1 else "more"] += 1
+        self.assertGreater(believed, 400)
+        self.assertGreater(skipped["one base"], 50)
+        self.assertGreater(skipped["more"], 50)
+
+    def test_the_alt_tag_is_read_when_the_two_tags_are_several_bases_apart(self):
+        # Six edits from the Ref tag is over a budget of four, but the tags are six bases apart:
+        # the Alt tag may still fit, so it must not be skipped.
+        ref = "ACGTTGCAAGCTTGACCGATAGGCTTACGGATCAGTTCGAC"
+        alt = list(ref)
+        for at in (20, 24, 28, 32, 35, 38):
+            alt[at] = "A" if alt[at] != "A" else "C"
+        alt = "".join(alt)
+        locus = dataclasses.replace(marker(0, ref, 20, alt[20]), alt_tag=alt)
+        read = alt[:10] + alt[11:] + "T"       # the Alt haplotype with one base deleted
+        self.assertEqual(mp._tags_apart(ref, alt), 6)
+        self.assertGreater(mp.gapped_prescreen(read, ref, BAND), 4 + 1)
+        self.assertEqual(mp._gapped_edits(read, locus, 4, BAND), mp.gapped_stats(read, alt, BAND)[0])
+        self.assertLessEqual(mp._gapped_edits(read, locus, 4, BAND), 2)
 
 
 class PrimerMatchTests(unittest.TestCase):
-    def test_a_search_taken_up_from_a_stored_state_finds_what_a_fresh_one_finds(self):
-        rng = random.Random(3)
+    def panel(self, rng):
         loci = []
         stem = random_bases(rng, 14)
         for index in range(60):
@@ -148,20 +180,78 @@ class PrimerMatchTests(unittest.TestCase):
             loci.append(mp.Locus(index, f"m{index}", primer, "", tag[45], "A" if tag[45] != "A" else "C", 45, tag,
                                  tag[:45] + ("A" if tag[45] != "A" else "C") + tag[46:]))
         loci.append(dataclasses.replace(loci[0], index=60, marker="nested", left_primer=loci[0].left_primer[:9]))
-        index = mp.PrimerIndex(loci)
-        found = 0
-        for _ in range(4000):
+        return loci
+
+    def reads(self, rng, loci, count):
+        for _ in range(count):
             read = loci[rng.randrange(len(loci))].ref_tag
             if rng.random() < 0.5:
                 read = mutated(rng, read, rng.randrange(1, 3), "ACGTN")
             if rng.random() < 0.2:
                 read = read[: rng.randrange(1, 30)]      # shorter than a primer, or than the stored head
+            yield read
+
+    def test_a_search_taken_up_from_a_stored_state_finds_what_a_fresh_one_finds(self):
+        rng = random.Random(3)
+        loci = self.panel(rng)
+        index = mp.PrimerIndex(loci)
+        found = 0
+        for read in self.reads(rng, loci, 4000):
             for budget in (0, 1):
                 fresh = mp.PrimerIndex(loci).match(read, budget)
                 self.assertEqual(index.match(read, budget), fresh, (read, budget))
                 found += bool(fresh)
         self.assertGreater(found, 2000)
         self.assertEqual(index.match("", 1), [])
+
+    def test_the_search_finds_the_primers_a_primer_by_primer_comparison_finds(self):
+        def one_by_one(read, loci, budget):
+            start = read[: max(len(locus.left_primer) for locus in loci)]
+            found = []
+            for locus in loci:
+                primer = locus.left_primer
+                if len(primer) > len(start):
+                    continue
+                apart = sum(
+                    1 for expected, base in zip(primer, start)
+                    if base != expected and base not in mp.IUPAC_BASES.get(expected, ())
+                )
+                if apart <= budget:
+                    found.append(locus.index)
+            return sorted(found)
+
+        rng = random.Random(8)
+        loci = self.panel(rng)
+        index = mp.PrimerIndex(loci)
+        found = 0
+        for read in list(self.reads(rng, loci, 3000)) + [random_bases(rng, 60) for _ in range(500)]:
+            for budget in (0, 1):
+                expected = one_by_one(read, loci, budget)
+                self.assertEqual(sorted(index.match(read, budget)), expected, (read, budget))
+                found += bool(expected)
+        self.assertGreater(found, 1500)
+
+    def test_a_head_that_leads_to_no_primer_is_not_kept(self):
+        rng = random.Random(9)
+        loci = self.panel(rng)
+        index = mp.PrimerIndex(loci)
+        met = sum(bool(index.match(random_bases(rng, 60), 1)) for _ in range(2000))
+        self.assertLess(met, 200)                       # a random read seldom starts with one of 60 primers
+        self.assertLess(len(index._heads), 200)         # and the 2,000 heads are not all kept
+        self.assertTrue(all(states or found for states, found in index._heads.values()))
+        self.assertTrue(all(index.match(locus.ref_tag, 1) for locus in loci))
+
+    def test_an_emptied_store_changes_no_answer(self):
+        rng = random.Random(10)
+        loci = self.panel(rng)
+        reads = list(self.reads(rng, loci, 1500))
+        roomy = mp.PrimerIndex(loci)
+        expected = [roomy.match(read, 1) for read in reads]
+        with mock.patch.object(mp, "PRIMER_MATCH_MEMO", 5):
+            cramped = mp.PrimerIndex(loci)
+            self.assertEqual([cramped.match(read, 1) for read in reads], expected)
+            self.assertLessEqual(len(cramped._heads), 5)
+        self.assertGreater(len(roomy._heads), 5)
 
 
 class EvidenceTests(unittest.TestCase):
@@ -286,6 +376,17 @@ class ReleaseTests(unittest.TestCase):
         self.assertEqual([(r.counts, r.quality_support, r.qc) for r in released], [(r.counts, r.quality_support, r.qc) for r in kept])
         self.assertEqual(released[0].counts[(0, locus.ref_tag)], 82)     # the error's reads went to the Ref row
 
+    def test_letting_the_samples_go_across_worker_processes_gives_the_same_samples(self):
+        rule = mp.EvidenceRule(1, 20, 0, 10, 2, 30, 0.0)
+        denoise = mp.DenoiseSettings(1, 1, 2.0)
+        locus, results = self.cohort()
+        kept = mp.finalize_counts(results, [locus], denoise, rule, BAND)
+        handed_over = list(results)
+        released = mp.finalize_counts(handed_over, [locus], denoise, rule, BAND, jobs=2, release=True)
+        self.assertEqual(handed_over, [None] * 4)
+        self.assertEqual([(r.sample.sample_id, r.counts, r.quality_support, r.qc) for r in released],
+                         [(r.sample.sample_id, r.counts, r.quality_support, r.qc) for r in kept])
+
 
 class QualityTallyTests(unittest.TestCase):
     def test_a_result_without_tallies_is_the_same_result_otherwise(self):
@@ -306,6 +407,15 @@ class QualityTallyTests(unittest.TestCase):
             with_tallies, without = (
                 mp._assign_samples([sample], [locus], settings, None, 1, keep_quality=keep)[0] for keep in (True, False)
             )
+            # A cache written by a run that reads no tallies serves a later run that does.
+            cache = str(Path(directory) / "cache")
+            written = mp._assign_samples([sample], [locus], settings, cache, 1, keep_quality=False)[0]
+            reused = mp._assign_samples([sample], [locus], settings, cache, 1, keep_quality=True)[0]
+        self.assertEqual((written.cache_hit, reused.cache_hit), (False, True))
+        self.assertEqual((written.quality_support, written.partial_quality_support), ({}, {}))
+        self.assertEqual((reused.quality_support, reused.partial_quality_support),
+                         (with_tallies.quality_support, with_tallies.partial_quality_support))
+        self.assertEqual((reused.counts, reused.partial_counts), (with_tallies.counts, with_tallies.partial_counts))
         self.assertEqual(with_tallies.quality_support[(0, ref)], (12, 12, 12, 12))
         self.assertEqual(with_tallies.partial_quality_support[(0, ref[:33])], (3, 3, 3, 3))
         self.assertEqual((without.quality_support, without.partial_quality_support), ({}, {}))

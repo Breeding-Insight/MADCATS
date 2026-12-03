@@ -2167,16 +2167,25 @@ marker. A marker that leads its group has an empty `LocusGroup` cell and now cou
 On the grapevine panel `auto` had linked `12_996164__t192` with `13_13607473` that way; their
 shared window is chromosome 12 sequence.
 
-**Run time and memory.** With 8 jobs the pecan cohort (376 samples) takes 657 s, alfalfa (356)
-262 s and sweetpotato (80) 204 s. 0.13.0 took 1,249 s, 409 s and 343 s. The main process peaks at
-7.0 GB, 3.8 GB and 1.75 GB (peak memory footprint, which counts compressed pages).
+**Run time and memory.** With 8 jobs, and run back to back with 0.13.0, the sweetpotato cohort
+(80 samples) takes 189 s against 323 s, and the alfalfa cohort (356) takes 221 s against 417 s.
+The pecan cohort (376) took 657 s against 1,249 s. Those two pecan runs were not back to back, and
+the 657 s is from before the caches moved to gzip level 6. The main process peaks at 7.0 GB on
+pecan, 4.1 GB on alfalfa and 1.8 GB on sweetpotato, against 12.5 GB, 9.4 GB and 2.9 GB with 0.13.0
+(peak memory footprint, which counts compressed pages).
+
+Each worker holds one sample at a time. Its read pass peaks at 136 MB to 293 MB on one sample of
+these cohorts (peak resident size). That is 2% to 9% more than without the shortcuts, because the
+primer search keeps a store of 5 MB to 13 MB.
 
 The read pass is about four fifths of a run, and three things dominate it. Each is done the cheap
 way that gives the same answer. A tag with an N is compared with a sequence in the stretches
-between its N's. The gapped prescreen makes a design tag's bit masks once, stops at the first of
-its two passes that settles the question, and skips the Alt tag when the Ref tag's bound is
-already too far. The primer search is taken up from its state after 12 bases, which reads of one
-amplicon share.
+between its N's. The gapped prescreen makes a design tag's bit masks once, runs that tag's pass
+first, stops at the first of its two passes that settles the question, and skips the Alt tag when
+the Ref tag's bound is already too far. The primer search is taken up from its state after 12
+bases, which reads of one amplicon share. A start that leads to no primer is not kept. Reads that
+match no primer share few starts, and keeping theirs added about 100 MB to a worker on a sample of
+random reads.
 
 Most of a run's memory is sequences seen once or twice: 82% of the sequences of an alfalfa sample
 have one read. Partial reads are added without copying a sample's tables. Evidence is tallied
@@ -2184,9 +2193,10 @@ only for sequences that reach a route's read count in some sample, because no ot
 pass. A sample as read is let go once it is denoised. The per-sequence quality tallies are
 counted and cached, and they stay in the worker unless the quality route is on.
 
-Each shortcut gives the answer of the plain computation (`tests/test_same_answers.py`), and the
-three cohorts' tables, variants sidecars and QC files are the same byte for byte with the
-shortcuts as without.
+Each shortcut gives the answer of the plain computation (`tests/test_same_answers.py`). With the
+shortcuts, the three cohorts' tables and variants sidecars are the same byte for byte as without,
+the cache contents are the same, and the QC files are the same apart from the time stamp and the
+output paths.
 
 ## Downstream fixed allele IDs
 
@@ -2293,7 +2303,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 263 unit and end-to-end tests across ten files:
+The suite contains 268 unit and end-to-end tests across ten files:
 
 - `test_madcats.py` (96): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (23), `test_read_continuation.py` (27), and `test_reading_ties.py` (15):
@@ -2303,7 +2313,7 @@ The suite contains 263 unit and end-to-end tests across ten files:
   real `mappy` aligner are skipped when `mappy` is not installed)
 - `test_tiled_markers.py` (4): tiled markers across `generate` and `filter-paralogs` (1 `mappy`
   test is skipped when `mappy` is not installed)
-- `test_same_answers.py` (12): each shortcut that saves time or memory in `generate` beside the
+- `test_same_answers.py` (17): each shortcut that saves time or memory in `generate` beside the
   plain computation it stands in for
 - `test_example.py` (5): bundled `examples/madcats-demo` project against simulated truth
 - `test_docs.py` (1): synchronization between `docs/src/commands/` tables and the CLI parser

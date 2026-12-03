@@ -6897,8 +6897,8 @@ def _add_merge_pairs_command(subparsers) -> None:
     merge.add_argument(
         "--gzip-level", type=compression_level, default=GZIP_LEVEL_DEFAULT, metavar="1-9",
         help=(
-            "gzip compression level of the merged FASTQs, from 1 (fastest) to 9 (smallest files). The level "
-            f"changes the run time and the file size, not the merged reads (default: {GZIP_LEVEL_DEFAULT})"
+            "gzip compression level of the merged FASTQs, from 1 (fastest) to 9 (smallest files). 
+            "(default: {GZIP_LEVEL_DEFAULT})"
         ),
     )
     _add_jobs_argument(merge)
@@ -7189,8 +7189,7 @@ def _add_generate_command(subparsers) -> None:
         "--cache-gzip-level", type=compression_level, default=GZIP_LEVEL_DEFAULT, metavar="1-9",
         help=(
             "gzip compression level of the caches written to --cache-dir, from 1 (fastest) to 9 (smallest files). "
-            "The level changes the run time and the cache size, not the results, and generate reuses a cache "
-            f"written at any level (default: {GZIP_LEVEL_DEFAULT})"
+            "Generate reuses a cache written at any level (default: {GZIP_LEVEL_DEFAULT})"
         ),
     )
     _add_jobs_argument(assignment)

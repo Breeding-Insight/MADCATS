@@ -37,9 +37,13 @@ genome to identify where it originates:
    |-------|---------|----------------|
    | `on_target` | The marker's target site scores strictly higher than any off-target site | kept |
    | `paralog` | An off-target site scores strictly higher, or the haplotype aligns only off-target | dropped (`--paralogs`) |
-   | `ambiguous` | The target site ties with an off-target site, or the marker's Ref tag is unresolved multi-copy | dropped (`--ambiguous`) |
+   | `ambiguous` | The target site ties with an off-target site, or the haplotype scores best at a marker whose Ref tag is unresolved multi-copy | dropped (`--ambiguous`) |
    | `unmapped` | Does not align anywhere in the reference genome | kept |
    | `unplaced` | The marker itself could not be placed on the genome | kept |
+
+   On a multi-copy marker, `filter-paralogs` still labels a haplotype `paralog` when a site outside
+   the marker's equal-best sites scores higher, and `unmapped` when the haplotype does not align.
+   For this reason, `--ambiguous keep` does not keep every row of a multi-copy marker.
 
 4. **Write the filtered MADC.** Canonical Ref and Alt rows are never dropped so downstream dosage
    callers always receive both designed alleles. Any canonical row whose label would otherwise have
@@ -55,9 +59,9 @@ vendor MADC, whereas on paralog-free panels the filter removes very few reads.
 MADCs (`Code_version`, `AlleleID`, `CloneID`, `AlleleSequence`, followed by sample columns with IDs
 such as `|Ref_0001`), so you can run it either before or after HapApp.
 
-Alignment scores follow minimap2's short-read scoring (match +2, mismatch −8, gap open −12, gap
-extension −2, ambiguous base −1) and are recomputed directly from each alignment so score ties are
-exact.
+Alignment scores follow minimap2's short-read scoring: match +2, mismatch −8, and ambiguous base
+−1. A gap of `L` bp costs the smaller of `12 + 2L` and `24 + L`, so a 20 bp deletion costs 44.
+`filter-paralogs` recomputes each score directly from the alignment so score ties are exact.
 
 ## Required Arguments
 
@@ -134,8 +138,8 @@ to those tools.
 
 The filter sums read totals as stored. If the input has negative counts, the command warns and
 `count_overflow` records how many cells and markers carry them. A negative count with a maximum of
-127 points to signed 8-bit overflow in a vendor file. See the
-[FAQ](../reference/faq.md#my-vendor-madc-has-negative-read-counts).
+127 points to signed 8-bit overflow. See the
+[FAQ](../reference/faq.md#my-madc-has-negative-read-counts).
 
 When the input carries a MADCATS provenance cell (`generate --dart-preamble`), the filter appends
 its settings to it.
@@ -153,8 +157,10 @@ its settings to it.
 | `OffTargetSites` | Distinct sites elsewhere at that score, among the 8 sites kept for a haplotype |
 | `OffTargetHit` | The best site elsewhere, 1-based, such as `Chr4:61708465-61708545(+)` |
 
-A perfect 81-base match scores 162 and each mismatch costs 10, so `TargetScore` and
-`OffTargetScore` show how many mismatches separate a haplotype from each copy.
+A perfect 81 bp match scores 162, and each mismatch lowers the score by 10. When a haplotype
+aligns over its full length without gaps or ambiguous bases, `TargetScore` and `OffTargetScore`
+show how many mismatches separate it from each copy. Gaps, ambiguous bases, and partial alignments
+change the score by different amounts, so this conversion does not apply to them.
 
 ### Markers sidecar
 
@@ -196,8 +202,9 @@ Because CloneID coordinates belong to the design assembly, pass `--clone-positio
 aligning to a different assembly. Otherwise, matching chromosome names will cause `filter-paralogs`
 to look up old coordinates on the new genome and misplace markers. Under `ignore`, a marker whose
 Ref tag fails to align is labeled `unplaced` (keeping all rows), and a Ref tag with multiple
-equal-best hits stays multi-copy (labeling its rows `ambiguous`). Keep the default `use` on the
-design assembly, where CloneID coordinates resolved 11 of 2,987 markers on the lettuce vendor MADC.
+equal-best hits stays multi-copy (labeling the rows that score best at those hits `ambiguous`).
+Keep the default `use` on the design assembly, where CloneID coordinates resolved 11 of 2,987
+markers on the lettuce vendor MADC.
 
 Each genome needs its own index:
 

@@ -1645,11 +1645,13 @@ bwa-mem labels came from aligning the same haplotypes with `bwa mem -T 20`
   het proxy of 6.93%, against 7.02%. The rest of the gap to bwa is minimap2
   finding fewer distant copies of highly diverged vendor haplotypes.
 
-Count overflow. The lettuce vendor MADC stores counts in a signed byte, so
-90,913 cells across 1,108 markers are negative (minimum −128) and the
-largest count is 127. Counts of 128–255 appear as count − 256
-(adding 256 matches MADCATS's counts for the same cells), and counts of 256
-or more wrap silently. `read_madc` (and so `validate`) and `filter-paralogs`
+Count overflow. The counts of the lettuce vendor MADC passed through a signed
+byte before the file was shared, so 90,913 cells across 1,108 markers are
+negative (minimum −128) and the largest count is 127. The file does not show
+which step did it, and none of six other vendor MADCs (alfalfa, red clover,
+blackberry, sweetpotato, pecan) has a negative count. Counts of 128–255
+appear as count − 256 (adding 256 matches MADCATS's counts for the same
+cells), and larger counts wrap again. `read_madc` (and so `validate`) and `filter-paralogs`
 now warn and record `count_overflow` in their reports. They never correct
 the counts, since the wrapped ones are indistinguishable from real small
 counts. The figures in the table above use the counts as stored.

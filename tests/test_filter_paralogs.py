@@ -543,7 +543,7 @@ class FilterTests(unittest.TestCase):
 
 
 class CountOverflowTests(unittest.TestCase):
-    """Vendor MADCs that stored counts in a signed byte: 128-255 come out negative."""
+    """MADCs whose counts passed through a signed byte: 128-255 come out negative."""
 
     def test_signature_is_reported(self):
         check = mp.CountOverflowCheck()

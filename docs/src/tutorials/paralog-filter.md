@@ -125,9 +125,10 @@ madcats filter-paralogs --madc project_MADC.csv --genome-index ref/genome.sr.mmi
 
 In flag mode, each row records its label in the `GenomeLabel` column (replacing the `PICRef`
 position). The `OUTPUT.genome_labels.csv` sidecar reports each row's alignment score at its marker
-site alongside its best score elsewhere in the genome. A perfect 81 bp match scores 162, and each
-mismatch subtracts 10 points. For example, a row with `TargetScore` 132 and `OffTargetScore` 162
-differs from the target site by three mismatches while matching an off-target locus exactly.
+site alongside its best score elsewhere in the genome. A perfect 81 bp match scores 162. When a row
+aligns over its full length without gaps or ambiguous bases, each mismatch subtracts 10 points. For
+example, a row with `TargetScore` 132 and `OffTargetScore` 162 differs from the target site by
+three mismatches while matching an off-target locus exactly.
 
 Passing `--ambiguous keep` retains ambiguous rows without adding a label column. By default,
 ambiguous rows are dropped because keeping them increased false heterozygous calls in inbred lettuce

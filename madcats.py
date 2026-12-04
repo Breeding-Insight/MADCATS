@@ -4931,9 +4931,9 @@ def madc_read_counts(cells: Sequence[str], path: Path) -> List[int]:
 class CountOverflowCheck:
     """Signed 8-bit overflow in a MADC's counts.
 
-    Some vendor MADCs store counts in a signed byte: counts of 128-255 come
-    out as count - 256 (negative) and counts of 256 or more wrap to small
-    positives with no trace.  A negative read count is impossible, so any is
+    Counts that passed through a signed byte keep only their value modulo
+    256: counts of 128-255 come out as count - 256 (negative), and larger
+    counts wrap again with no trace.  A negative read count is impossible, so any is
     reported, and a maximum of exactly 127 beside negatives points to overflow.
     Adding 256 to the negatives would recover only the 128-255 band, so the
     counts are reported, never corrected.
@@ -4976,7 +4976,7 @@ class CountOverflowCheck:
                 ", and its largest count is exactly 127: the counts look like signed 8-bit overflow, where "
                 "128-255 are stored as count - 256 and counts of 256 or more wrap silently"
             )
-        return message + ". Counts are used as stored; regenerate them from the FASTQs or ask the vendor."
+        return message + ". Counts are used as stored; regenerate them from the FASTQs or ask whoever supplied the file."
 
 
 def read_madc(path: Path):

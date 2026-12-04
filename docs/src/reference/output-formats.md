@@ -76,7 +76,16 @@ Each `position:REF>ALT` token specifies replacing `REF` with `ALT` starting at t
 position. `clip=k` removes the final `k` Ref bases, `overhang=k` appends the row's final `k` bases,
 and `unresolved=k` removes the final `k` Ref bases before appending the remaining observed suffix.
 Because no two tokens overlap on the same Ref base, applying them sequentially reconstructs the
-exact printed row sequence from the Ref tag.
+exact printed row sequence from the Ref tag. The exception is a Ref tag that contains an IUPAC
+code. `generate` writes no token when the row carries a base that the code allows (an `A` at an
+`R`), so the reconstructed sequence keeps the code at that position. Read the exact base from
+`AlleleSequence`.
+
+`generate` writes indel tokens only with `--gapped-rescue on` (the default). With
+`--gapped-rescue off`, `generate` compares every row with the Ref tag base by base from the start.
+It then reports an indel as a run of substitutions and records a length difference as `clip` or
+`overhang` (see [Classification](evidence-model.md#classification)). The rest of this section
+describes the default.
 
 For designed indel markers, `generate` annotates all rows against the Ref tag using gapped alignment
 and counts any unresolved suffix in Ref coordinates. A designed indel does not resolve a separate
@@ -89,12 +98,13 @@ token should not infer calls directly from the raw sequence.
 
 With `--remove-primers on`, coordinates are measured on the trimmed Ref sequence, with position 1 at
 the first base after the left primer. `generate` still decides whether to use a gapped alignment on
-the full untrimmed tag, and any trimmed row whose length differs from the trimmed Ref row is always
-aligned with gaps. When both the Ref row and a given row are cut at their right primer, they are
-compared end to end so trailing differences are represented as indels rather than `clip` or
-`overhang`. All other trimmed rows represent fixed-length windows and retain `clip` and `overhang`.
-If a row's trimmed length differs from the Ref row by more than `--max-indel-length`, it is compared
-base by base from the start with the remainder recorded as `clip` or `overhang`.
+the full untrimmed tag. It also uses a gapped alignment for a trimmed row whose length differs from
+the trimmed Ref row by up to `--max-indel-length`. When `generate` cuts both the Ref row and a given
+row at their right primer, it compares them end to end within the same limit, so trailing
+differences appear as indels rather than `clip` or `overhang`. All other trimmed rows represent
+fixed-length windows and retain `clip` and `overhang`. If a row's trimmed length differs from the
+Ref row by more than `--max-indel-length`, `generate` compares it base by base from the start and
+records the remainder as `clip` or `overhang`.
 
 A trimmed row preserves the `unresolved=k` suffix from its full-tag alignment (recounted in trimmed
 Ref coordinates), omitting the token only if the entire unresolved stretch lay inside the removed

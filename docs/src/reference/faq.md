@@ -21,15 +21,11 @@ None beyond Python 3.9+, and the standalone binaries require no Python installat
 the optional, experimental [`filter-paralogs`](../commands/filter-paralogs.md) command requires
 `mappy`, installed via `pip install 'madcats[genome]'`.
 
-### My vendor MADC has negative read counts
+### My MADC has negative read counts
 
-Some vendor MADCs store counts in a signed 8-bit field. Counts of 128–255 appear as the count minus
-256 (so −128 to −1), and counts of 256 or more wrap silently to small positive numbers. The lettuce
-3K delivery has 90,913 negative cells across 1,108 markers, and its largest count is 127.
-Adding 256 to the negatives recovers the 128–255 band, but nothing tells the wrapped larger counts
-from real small ones. `validate` and `filter-paralogs` warn and record this in their reports
-but use the counts as stored. Regenerate the table from the FASTQs with `madcats generate`, or ask
-the vendor for a corrected file.
+A MADC should not contain negative read counts. `validate` and `filter-paralogs` warn when they
+find one, and they use the counts as stored. If your file has negative counts, ask whoever
+supplied it for a corrected copy, or regenerate the table from the FASTQs with `madcats generate`.
 
 ## Running
 

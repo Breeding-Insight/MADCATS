@@ -38,11 +38,9 @@ Notable changes by version. Measurements behind each change are in the
   same for the caches in `--cache-dir`. Both steps run faster, and the files are 4% to 6% larger.
   The level does not change the merged reads or the MADC, and the two options set it from 1
   (fastest) to 9 (smallest files).
-- **Vendor count overflow.** `validate` and `filter-paralogs` warn when a MADC contains negative
-  read counts, which appear when a vendor table stores counts above 127 in a signed byte. MADCATS
-  uses the stored counts without modifying them.
 - **Other changes.** MADC readers accept a header whose first column is not `AlleleID`, as in
-  HapApp's fixed-allele-ID output. The cache format is now 0.8.0, so existing caches rebuild once.
+  HapApp's fixed-allele-ID output. `validate` and `filter-paralogs` warn when a MADC contains
+  negative read counts. The cache format is now 0.8.0, so existing caches rebuild once.
   `generate` also runs faster: three DArTag cohorts took 41% to 47% less time than with 0.13.0.
   This release also revises the CLI help text across subcommands.
 

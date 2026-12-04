@@ -11,26 +11,31 @@ madcats generate --fastq-dir <DIR> --primers <FILE> --probe-design <FILE> --outp
 
 ## Description
 
-Every workflow ends with `generate`. It runs in seven stages, and the option tables below are
-grouped by stage:
+Every MADCATS workflow finishes with `generate`. It runs in seven sequential stages matching the
+option groups below:
 
-1. Load the panel from a reference-tag CSV (or build it from DArT design files) and find one FASTQ
-   per sample.
-2. Assign each read to a marker by its left-primer/anchor prefix, keep the fixed-length tag, and
-   accept it if it reaches `--min-identity` to the marker's Ref or Alt tag. Reads that fail for
-   every marker get one more try with a gapped alignment under the same edit limit, so undesigned
-   indels are counted. Reads shorter than the tag are added to a full-length allele whose start
-   they match. Results are cached per sample.
+1. Load the panel definition from a reference-tag CSV (or construct it from DArT primer and
+   probe-design files) and discover one FASTQ file per sample.
+2. Assign each read to its target locus using its left-primer or anchor prefix, extract the
+   fixed-length tag, and accept reads meeting `--min-identity` against the marker's canonical Ref or
+   Alt tag. Reads that fail the substitution-only check for all candidate markers receive one banded
+   gapped alignment under the same edit limit so undesigned indels are recovered. When a read
+   matches multiple tiled markers from the same amplicon, MADCATS credits it to each matching tile
+   and drops other ties as ambiguous. Reads shorter than the tag length are credited to a
+   full-length allele whose prefix they match unambiguously. For longer reads, MADCATS retains the
+   downstream bases following each tag for Stage 6 and caches per-sample results.
 3. Count exact tag sequences per sample.
-4. Apply the evidence rules. Canonical Ref and Alt rows are always written; any other sequence is
-   reported only if it passes an evidence route.
-5. Denoise. Within each sample, rare sequences one edit away from a much more common one are merged
-   into it. A pooled pass then merges sequences that failed the evidence rules into a parent that
-   carries the same target allele.
-6. Classify each row as Ref, Alt, RefMatch, AltMatch or Other, and annotate it.
-7. Write the MADC, the QC/provenance JSON and the variants sidecar.
+4. Evaluate the evidence rules. Canonical Ref and Alt rows are always reported, while novel
+   sequences are reported only if they pass at least one enabled evidence route.
+5. Denoise counts. Within each sample, rare sequences within one substitution of a much more
+   abundant parent are absorbed into that parent. A pooled pass then merges evidence-failing
+   sequences into a protected or canonical parent carrying the same target allele.
+6. Classify each row as Ref, Alt, RefMatch, AltMatch, or Other and annotate its variants against the
+   Ref tag. If a row's target falls in an unresolved end, MADCATS re-evaluates it using the
+   downstream bases that extend past the tag.
+7. Write the MADC table, the QC/provenance JSON, and the variants sidecar CSV.
 
-The [Evidence Model](../reference/evidence-model.md) explains stages 2–6 in detail.
+See the [Evidence Model](../reference/evidence-model.md) for a detailed description of stages 2–6.
 
 > **Process a cohort in one invocation.** The reproducibility route counts supporting samples
 > within the run, so splitting a cohort into batches weakens discovery. `--cache-dir` makes
@@ -42,7 +47,7 @@ The [Evidence Model](../reference/evidence-model.md) explains stages 2–6 in de
 |----------|-------------|
 | `--fastq-dir <DIR>` | Folder containing one FASTQ(.gz) per sample |
 | `--output <FILE>` | MADC CSV to write |
-| `--reference-tags <FILE>` | Reference-tag CSV, **or** |
+| `--reference-tags <FILE>` | Reference-tag CSV, or |
 | `--primers <FILE>` + `--probe-design <FILE>` | DArT design files |
 
 ## Panel and Samples (stage 1)
@@ -52,52 +57,147 @@ The [Evidence Model](../reference/evidence-model.md) explains stages 2–6 in de
 | `--fastq-glob <GLOB>` | `*` | FASTQ filename glob within `--fastq-dir` |
 | `--target-metadata <FILE>...` | `targets_*.csv` in the FASTQ folder | Target-manifest CSV(s) for sample metadata |
 | `--sample-name-field <FIELD>` | targetid / FASTQ stem | Unique metadata field used for sample columns |
-| `--sample-lookup <FILE>` | none | Two-column CSV/TSV mapping FASTQ-derived ids to sample names. Every run sample must be mapped |
+| `--sample-lookup <FILE>` | none | Two-column CSV/TSV mapping FASTQ-derived ids to sample names. Every run sample needs an entry |
 | `--tag-length <INT>` | 81 | Tag length |
 
 ## Read Assignment (stage 2)
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--min-identity <FLOAT>` | 0.80 | Minimum substitution-only identity to a Ref or Alt tag; a gapped alignment uses the same edit limit |
-| `--leading-anchor <SEQ\|auto>` | none | Constant sequence before the amplicon in raw deliveries (DArT: `GATGGATCCAGTGC`). Each read is cut where the anchor ends (it must end within 40 bases beyond its own length). `auto` detects it from the first FASTQ |
-| `--primer-mismatches {0,1}` | 1 | Mismatches allowed while assigning a primer/anchor. With `0`, reads from Match haplotypes whose distinguishing SNP falls inside the anchor are lost |
-| `--gapped-rescue {on,off}` | `on` | Give reads that fail substitution-only identity one gapped alignment, so undesigned indels are counted |
-| `--max-indel-length <INT>` | 10 | Widest gap (alignment band) a gapped alignment may use |
-| `--partial-read-mode {on,off}` | `on` | Add a read shorter than the tag to the one full-length allele (already passing the evidence rules) whose start it matches, only when it is longer than every prefix shared between that locus's alleles. `off` drops such reads |
-| `--min-partial-length <INT>` | tag length − 9 | Minimum length of a credited partial read |
-| `--cache-dir <DIR>` | none | Reusable per-sample count cache |
-| `--jobs <INT>` | up to 4 | Samples processed in parallel (also parallelizes denoising) |
+| `--min-identity <FLOAT>` | 0.80 | Minimum substitution-only identity to the marker's Ref or Alt tag. Gapped rescue alignments use the same edit limit |
+| `--leading-anchor <SEQ\|auto>` | none | Constant sequence preceding the amplicon in raw deliveries (for DArT, `GATGGATCCAGTGC`). MADCATS cuts each read immediately after the anchor, which must end within 40 bp beyond the anchor's length. `auto` detects the prefix from up to 24 FASTQ files (with only one or two files, the detected prefix may include sample barcode bases and MADCATS prints a warning) |
+| `--leading-anchor-mismatches {0,1}` | 0 | Substitutions allowed in the leading anchor. `0` requires an exact match (matching 0.13.0). With `1`, reads without an exact anchor match are cut after their unique one-substitution match and tallied as `reads_leading_anchor_mismatch`. Anchors shorter than 12 bp always require an exact match |
+| `--primer-mismatches {0,1}` | 1 | Mismatches allowed when matching a read's start to a left primer or assignment anchor. Setting `0` drops reads from Match haplotypes that carry a SNP inside the primer or anchor |
+| `--gapped-rescue {on,off}` | `on` | Rescue indel reads via gapped alignment and classify targets and `Variants` through accepted gaps. With `off`, indel rows are read at fixed offsets and may receive the wrong category (see [Classification](../reference/evidence-model.md#classification)) |
+| `--max-indel-length <INT>` | 10 | Maximum gap length (alignment band width) allowed during gapped alignment |
+| `--tile-groups {auto,declared,off}` | `auto` | Credit reads matching multiple tiled markers from the same amplicon to each matching tile instead of dropping them as ambiguous ties. `auto` links declared `LocusGroup` tiles and detects undeclared tiles, `declared` links only declared groups, and `off` disables tile linking (see [Tiled Markers](../getting-started/input-formats.md#tiled-markers)) |
+| `--partial-read-mode {on,off}` | `on` | Credit reads shorter than `--tag-length` to a single evidence-passing full-length allele whose prefix they match, provided the read is longer than any prefix shared by two alleles at that locus. `off` discards partial reads |
+| `--min-partial-length <INT>` | tag length − 9 | Minimum length for a partial read to be salvaged |
+| `--cache-dir <DIR>` | none | Directory for reusable per-sample assignment caches |
+| `--cache-gzip-level <INT>` | 6 | gzip compression level of the caches written to `--cache-dir`, from 1 (fastest) to 9 (smallest files). The level changes the run time and the cache size, not the results, and `generate` reuses a cache written at any level |
+| `--jobs <INT>` | up to 4 | Number of samples processed in parallel (also parallelizes denoising) |
 
 ## Evidence (stage 4)
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--min-global-count <INT>` | 1 | Minimum project-wide reads for a de novo allele |
-| `--reproducible-min-reads <INT>` | 10 | Reproducibility route: reads required per supporting sample |
-| `--reproducible-min-samples <INT>` | 2 | Reproducibility route: supporting samples required; `0` disables the route |
-| `--depth-min-reads <INT>` | 30 | Depth route: reads within one sample that establish an allele on their own; `0` disables |
-| `--quality-min-clean-reads <INT>` | 0 | Quality route: project-wide clean reads that establish an allele; `0` (default) disables |
-| `--discovery-min-quality {10,20,30,40}` | 20 | Phred score every tag base must reach for a read to count as clean |
-| `--min-supporting-freq <FLOAT>` | 0 | Minimum share of a sample's locus reads before that sample can support the reproducibility or depth route |
+| `--min-global-count <INT>` | 1 | Minimum total reads across the project required for a novel allele |
+| `--reproducible-min-reads <INT>` | 10 | Minimum reads per supporting sample for the reproducibility route |
+| `--reproducible-min-samples <INT>` | 2 | Minimum supporting samples required by the reproducibility route (`0` disables the route) |
+| `--depth-min-reads <INT>` | 30 | Reads within a single sample sufficient to establish a novel allele via the depth route (`0` disables) |
+| `--quality-min-clean-reads <INT>` | 0 | Project-wide clean reads required to establish a novel allele via the quality route (`0` disables) |
+| `--discovery-min-quality {10,20,30,40}` | 20 | Minimum Phred score every tag base must meet for a read to count as clean |
+| `--min-supporting-freq <FLOAT>` | 0 | Minimum fraction of a sample's locus reads required before that sample supports a sequence via the reproducibility or depth route |
 
 ## Denoising (stage 5)
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--denoise-distance {0,1,2}` | 1 | Per-sample denoising: the most differing bases allowed between a rare sequence and its parent; `0` disables |
-| `--global-denoise-distance {0,1,2}` | 1 | Most differing bases allowed in the pooled same-allele merge; `0` disables |
-| `--denoise-alpha <FLOAT>` | 2.0 | UNOISE-style abundance-skew exponent |
+| `--denoise-distance {0,1,2}` | 1 | Maximum Hamming distance (in substitutions) between a rare sequence and its parent during per-sample denoising (`0` disables) |
+| `--global-denoise-distance {0,1,2}` | 1 | Maximum Hamming distance allowed during the pooled same-allele merge (`0` disables) |
+| `--denoise-alpha <FLOAT>` | 2.0 | UNOISE2 abundance-skew exponent |
 
 ## Output (stages 6–7)
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--qc-output <FILE>` | `OUTPUT.qc.json` | QC/provenance JSON |
-| `--annotations {on,off}` | `on` | Repurpose `PICSnp` as `Variants` and `AvgPIC` as `MarkerType`, and write `OUTPUT.variants.csv`. `off` keeps the exact vendor header |
-| `--number-match-ids` | off | Append stable per-file serials to Match IDs |
-| `--dart-preamble` | off | Prepend the vendor-style seven-row starred preamble that HapApp expects |
-| `--preamble-project <STR>` | output name before its first dot | Label for the first preamble row |
+| `--qc-output <FILE>` | `OUTPUT.qc.json` | Path for the QC/provenance JSON report |
+| `--annotations {on,off}` | `on` | Repurpose `PICSnp` as `Variants` and `AvgPIC` as `MarkerType`, and write `OUTPUT.variants.csv`. `off` restores the exact vendor header and omits the sidecar |
+| `--remove-primers {on,off}` | `off` | Trim primer sequences from emitted rows and sum counts for rows that become identical (requires `--annotations on`, see [Removing Primers](#removing-primers)) |
+| `--number-match-ids` | off | Append stable per-file serial numbers to Match and Other `AlleleID`s |
+| `--dart-preamble` | off | Prepend the seven vendor-style starred preamble rows expected by HapApp |
+| `--preamble-project <STR>` | output name before its first dot | Project or service label written in the first preamble row |
+
+## Removing Primers
+
+By default, each row's `AlleleSequence` contains the full tag as sequenced, starting with the left
+primer. When the amplicon is shorter than the tag length plus the right primer, the tag also ends
+with leading bases of the right primer. Because primer bases come from the assay oligos rather than
+biological variation in the sample, `--remove-primers on` removes them before writing the table:
+
+- **Left primer.** MADCATS strips the exact length of `LeftPrimerSequence` from the start of every
+  row. Because read assignment does not allow indels inside the left primer, this boundary is exact.
+- **Right primer.** `generate` infers the right-primer start position directly from the panel
+  definition. On platforms with a uniform amplicon length (such as DArTag), tags that reach the
+  right primer share a consistent amplicon length. Because an upstream indel shifts where the right
+  primer begins, MADCATS cuts each row where its alignment to the Ref tag reaches the right primer,
+  so trimmed rows at the same marker can differ in length.
+- **Merged rows.** Rows within the same allele group that become identical after primer removal are
+  merged into a single row with summed read counts. Most merged pairs differed only within a primer
+  region.
+- **Annotations.** `ClusterConsensusSequence`, `Variants`, `MarkerType`, and the variants sidecar
+  all reflect the trimmed sequences, with 1-based positions starting at the first base after the
+  left primer.
+
+Primer removal applies only when writing the output table. Read assignment, counting, denoising,
+and allele classification still run on the full tags exactly as with `--remove-primers off`. No
+reads are gained or lost, and no reads move between target allele groups.
+
+Important considerations before enabling `--remove-primers on`:
+
+- **The panel must contain physical primer sequences.** In panels built by `infer-design`,
+  `normalize-reads`, or from a vendor MADC, `LeftPrimerSequence` is an assignment anchor whose
+  length may differ from the physical primer. Enabling primer removal on those panels strips the
+  anchor instead, so use `--remove-primers on` only with panels built from a physical primer file
+  (`design`, or `generate --primers --probe-design`).
+- **The right primer is trimmed only where detected.** The QC JSON reports the inferred amplicon
+  length and per-marker outcomes under `primer_removal`. If a panel lacks a uniform amplicon length
+  or its tags end before the right primer, rows lose their right primer only when a short product
+  brings either the full right primer or at least its first 10 bp into the tag.
+- **Right-primer cuts are estimates.** Evaluated against full-length reads on pecan and sweetpotato
+  DArTag cohorts, 99.4% and 99.2% of reads belonged to rows cut at the exact primer boundary. Rare
+  misplaced cuts are usually caused by an indel within ~5 bp of the right primer, which appears as
+  substitutions in a fixed-length tag.
+- **Protective retention rules.** A row keeps its right primer whenever trimming would remove the
+  base used to classify its target allele (even if that base overlaps the primer) or leave fewer
+  than 10 bp. Rows with an unread target have no target base to protect and are trimmed wherever
+  their right primer is found. The QC JSON tracks these counts, and `rows_right_primer_removed`
+  includes canonical Ref and Alt rows even at markers with zero reads.
+- **Rows from different allele groups are never merged.** If trimming the right primer would make
+  rows from different allele groups (Ref/RefMatch, Alt/AltMatch, or Other) identical, non-canonical
+  colliding rows retain their right primer and remain separate so reads never move between target
+  alleles. The QC JSON records these events under `rows_right_primer_kept_collision`, while
+  canonical Ref and Alt rows are still trimmed.
+- **Rows that keep their right primer are reported.** The table does not mark these rows, so
+  `generate` prints how many rows kept their right primer, and for which reason, when it finishes.
+  The QC JSON lists each row under `primer_removal.rows_right_primer_kept` with its marker,
+  `AlleleID`, sequence as written, and reason (`target`, `short`, or `collision`). On the pecan,
+  alfalfa, and sweetpotato DArTag cohorts, fewer than 0.2% of rows kept their right primer.
+- **Trimmed tables are incompatible with untrimmed allele databases.** Any tool that matches full
+  `AlleleSequence` strings requires the same primer setting on both sides (including `validate`
+  against a vendor MADC). In particular, HapApp matches whole sequences against its allele database:
+  passing a primer-trimmed table to a database built from untrimmed tables causes HapApp to assign
+  brand-new fixed IDs for every allele while carrying over untrimmed Ref and Alt sequences. Keep one
+  consistent setting across all projects that share a HapApp database.
+- **Requires `--annotations on`.** Because `Variants` records how each trimmed row was aligned and
+  classified, `generate` stops with an error if `--remove-primers on` is combined with
+  `--annotations off`. Downstream steps that drop annotation columns (such as HapApp's
+  fixed-allele-ID table) discard that record, so retain the original MADC and its variants sidecar.
+- **Downstream variable-length compatibility.** `BIGr::madc2vcf_targets` and `BIGr::madc2vcf_all`
+  successfully processed a primer-trimmed pecan table in HapApp's fixed-allele-ID format, whereas
+  `BIGr::madc2vcf_multi` did not produce a VCF because polyRAD truncates every row at a marker to
+  the shortest row's length. `filter-paralogs` has not yet been evaluated on primer-trimmed tables,
+  where shorter sequences are harder to place uniquely on a reference genome.
+
+## Output Differences From 0.13.0
+
+Running with `--tile-groups off` restores the 0.13.0 read-assignment behavior. However, three
+classification and annotation improvements are always active in 0.14.0:
+
+- **Unresolved ends and read continuation.** Rows whose trailing bases have a cheaper but unverified
+  gapped alignment are now marked `unresolved` (and classified as `Other` if the target falls in the
+  unresolved region), unless downstream bases past the tag settle the alignment. This affects
+  2.2–3.2% of rows across the four benchmark cohorts (see
+  [Classification](../reference/evidence-model.md#classification)). Because pooled denoising groups
+  rows by target allele category, a small number of adjacent rows can also shift counts slightly.
+- **Fewer-gap tie-breaking.** When gapped alignments to the Ref and Alt tags have identical edit
+  distances, MADCATS now selects the alignment with fewer separate gaps. This reclassifies
+  0.03–0.10% of rows from `RefMatch` or `Other` to `AltMatch`.
+- **Alt-derived variant annotations.** Rows classified from the Alt tag alignment now report their
+  `Variants` directly from that alignment (in Ref tag coordinates) so the category and variant
+  annotations always agree on the target base.
+
+The provenance header and QC JSON metadata fields also reflect the 0.14.0 format.
 
 ## Examples
 
@@ -144,19 +244,22 @@ madcats generate ... --reproducible-min-reads 20
 
 ### Exhaustive discovery
 
-Setting every route's threshold to 0 emits every sequence with at least `--min-global-count` reads:
+With every route disabled, `generate` writes every sequence with at least `--min-global-count`
+reads:
 
 ```bash
-madcats generate ... --reproducible-min-reads 0 --depth-min-reads 0 --quality-min-clean-reads 0
+madcats generate ... --reproducible-min-samples 0 --depth-min-reads 0 --quality-min-clean-reads 0
 ```
 
 ## Output
 
 | File | Contents |
 |------|----------|
-| `OUTPUT` | MADC table; see [Output Formats](../reference/output-formats.md) |
+| `OUTPUT` | MADC table, described in [Output Formats](../reference/output-formats.md) |
 | `OUTPUT.qc.json` | Parameters, provenance, per-sample read accounting |
 | `OUTPUT.variants.csv` | One variant event per line (`--annotations on`) |
+
+With `--remove-primers on`, all three describe the rows without their primers.
 
 `OUTPUT.qc.json` and `OUTPUT.variants.csv` append to the full output name, so `--output MADC.csv`
 writes `MADC.csv.qc.json` and `MADC.csv.variants.csv`.

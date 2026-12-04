@@ -3,68 +3,111 @@
 Notable changes by version. Measurements behind each change are in the
 [development record](https://github.com/Breeding-Insight/MADCATS/blob/main/docs/DEVELOPMENT.md) on GitHub.
 
+## 0.14.0
+
+- **New optional command `filter-paralogs` (experimental).** It drops or flags MADC rows that a
+  reference genome places at another locus, for panels where co-amplified paralogs inflate
+  heterozygosity. It requires the `mappy` aligner (`pip install 'madcats[genome]'`), and its
+  options and outputs may change. See [`filter-paralogs`](../commands/filter-paralogs.md).
+- **`generate --remove-primers on` (default `off`).** MADCATS writes each row without its primers
+  and sums the counts of rows that become identical. A row keeps its right primer when the cut
+  would remove its target base, leave fewer than 10 bp, or merge it with a row of another allele
+  group, and the QC JSON lists those rows. See
+  [Removing Primers](../commands/generate.md#removing-primers).
+- **Unresolved ends.** When a gapped alignment leaves fewer than 12 bp after its last gap, there
+  are too few trailing bases to distinguish an indel from substitutions. `generate` now marks
+  these rows `unresolved` (`unresolved=k` in `Variants`) and classifies them as `Other` when the
+  target falls in the unresolved region. When reads extend at least 12 bp past the tag, MADCATS
+  uses those downstream bases to resolve the alignment where possible. Default tables differ
+  slightly from 0.13.0. See [Classification](../reference/evidence-model.md#classification).
+- **Ref and Alt alignment ties.** When gapped alignments to the Ref and Alt tags need the same
+  number of edits, `generate` now selects the alignment with fewer gaps, classifying Alt haplotypes
+  with an indel adjacent to the target as `AltMatch`. MADCATS also derives `Variants` from the same
+  alignment used for classification, and it writes an indel at base 1 or directly after a
+  substituted base without an anchor base (`1:.>GG`).
+- **Tiled markers (`--tile-groups auto|declared|off`, default `auto`).** When a read matches
+  multiple tiled markers on the same amplicon, `generate` now credits it to each matching tile
+  instead of dropping it as an ambiguous tie. `--tile-groups off` restores the 0.13.0 read
+  assignment. See [Tiled Markers](../getting-started/input-formats.md#tiled-markers).
+- **Leading anchor.** `--leading-anchor auto` now handles inline barcodes of different lengths.
+  `--leading-anchor-mismatches 1` accepts an anchor with one substitution (the default `0` requires
+  an exact match, as in 0.13.0). `infer-design --leading-anchor` now cuts raw reads in its fuzzy
+  pass as well.
+- **gzip level (`merge-pairs --gzip-level`, `generate --cache-gzip-level`, default 6).**
+  `merge-pairs` now writes its merged FASTQs at gzip level 6 instead of 9, and `generate` does the
+  same for the caches in `--cache-dir`. Both steps run faster, and the files are 4% to 6% larger.
+  The level does not change the merged reads or the MADC, and the two options set it from 1
+  (fastest) to 9 (smallest files).
+- **Other changes.** MADC readers accept a header whose first column is not `AlleleID`, as in
+  HapApp's fixed-allele-ID output. `validate` and `filter-paralogs` warn when a MADC contains
+  negative read counts. The cache format is now 0.8.0, so existing caches rebuild once.
+  `generate` also runs faster: three DArTag cohorts took 41% to 47% less time than with 0.13.0.
+  This release also revises the CLI help text across subcommands.
+
 ## 0.13.0
 
-- Removed the `madc_pipeline` compatibility module. Import `madcats` instead; the bundled
+- Removed the `madc_pipeline` compatibility module. Import `madcats` instead, as the bundled
   scripts already do.
-- `--partial-read-mode` takes `on`/`off` like the other switches; the old value `assign` still
+- `--partial-read-mode` takes `on`/`off` like the other switches, and the old value `assign` still
   works as `on`, with a warning.
-- Clearer command-line help: every command has a description, every option has help text, and
-  the program is named `madcats` in usage lines.
-- The development record (`docs/DEVELOPMENT.md`) is no longer published on the docs site; it
-  stays in the repository.
+- Command-line help is clearer. Every command has a description, every option has help text, and
+  usage lines name the program `madcats`.
+- The docs site no longer publishes the development record (`docs/DEVELOPMENT.md`), which stays in
+  the repository.
 - A small simulated example project, with its true haplotypes and genotypes, is included in
   `examples/madcats-demo` and attached to each release as `madcats-demo.tar.gz`.
 - The test suite checks that the command reference pages match each command's `--help`.
 
 ## 0.12.1
 
-- Packaged for PyPI: `pip install madcats` installs a `madcats` command.
-- Standalone binaries for Linux and macOS are built for each release.
-- New documentation site; the former README is now the development record, `docs/DEVELOPMENT.md`.
+- Packaged for PyPI, so `pip install madcats` installs a `madcats` command.
+- Each release comes with standalone binaries for Linux and macOS.
+- New documentation site. The former README is now the development record, `docs/DEVELOPMENT.md`.
 - Licensed under GPL-3.0-or-later.
-- `generate`'s finalisation (per-sample denoising and the pooled pass) runs across the `--jobs`
+- `generate`'s finalization (per-sample denoising and the pooled pass) runs across the `--jobs`
   workers. The selection is identical to the sequential passes. On a 44-run rhAmpSeq family the
   pooled pass alone had taken 1,123 s in one process.
 
 ## 0.12.0
 
-- Raw DArT deliveries: `generate` and `infer-design` take `--leading-anchor SEQ|auto`. Reads are
-  cut where the common sequence ends; runs on an undeclared constant prefix stop and name it.
-- Design route: a reconstructed tag must contain the bracketed variant, so primer occurrences
+- For raw DArT deliveries, `generate` and `infer-design` take `--leading-anchor SEQ|auto`. They
+  cut reads where the common sequence ends, and runs on an undeclared constant prefix stop and name
+  it.
+- On the design route, a reconstructed tag must contain the bracketed variant, so primer occurrences
   in duplicated flanks are no longer candidates.
-- Denoiser scaling: at distance 1, parents are found by enumerating single-substitution
-  neighbours once centroids outnumber them, fixing quadratic time at highly paralogous loci.
+- The denoiser scales better. At distance 1, it finds parents by enumerating single-substitution
+  neighbors once centroids outnumber them, fixing quadratic time at highly paralogous loci.
   Output is identical.
 
 ## 0.11.0
 
-- Partial reads (`--partial-read-mode assign`, now `on`; default): reads shorter than the tag are
-  added to an allele that already passed the evidence rules and whose start they match, only when
-  this cannot change an allele ratio.
+- With partial reads (`--partial-read-mode assign`, now `on`, the default), reads shorter than the
+  tag count toward an allele that already passed the evidence rules and whose start they match,
+  only when this cannot change an allele ratio.
   `--min-partial-length` defaults to tag length − 9. The experimental `extend` mode was removed.
-- One reading per row: classification and annotation share `row_reading`, so they cannot
+- Classification and annotation share one reading per row (`row_reading`), so they cannot
   disagree.
-- Freeze health: `normalize-reads --reuse-tags` scores frozen windows against the new run's reads.
+- For freeze health, `normalize-reads --reuse-tags` scores frozen windows against the new run's
+  reads.
 - `window-scan --scan-draws` reports recommendation stability across seeded sample subsets.
 
 ## 0.10.0
 
-- Undesigned indel recovery: reads that fail substitution-only identity get one gapped
+- For undesigned indel recovery, reads that fail substitution-only identity get one gapped
   alignment under the same edit limit (`--gapped-rescue`, `--max-indel-length`), with substitution
   and gap limits that keep paralogs out and a bit-vector prescreen for speed.
 - Target base read through the gapped alignment when that reading is cheaper and verified.
-- Annotations (`--annotations on`, default): `Variants` and `MarkerType` columns and the
+- Annotations (`--annotations on`, default) add `Variants` and `MarkerType` columns and the
   `OUTPUT.variants.csv` sidecar.
-- The pooled denoising pass merges only into a same-allele parent; N-bearing tags are credited or
-  dropped, never emitted.
+- The pooled denoising pass merges only into a same-allele parent, and credits or drops N-bearing
+  tags, never emitting them.
 - `window-scan` gains `--scan-seed` and `--generate-args`.
 - Cache format 0.5.0 (caches rebuild once).
 
 ## 0.9.0
 
-- Paired-end intake: the `merge-pairs` command, and pooled mates for dual-anchored designs.
-- Multi-window tiling: the `LocusGroup` column, `--group-routing nearest|covered`, and the
+- Paired-end intake, with the `merge-pairs` command and pooled mates for dual-anchored designs.
+- Multi-window tiling, with the `LocusGroup` column, `--group-routing nearest|covered`, and the
   check that tiles excise distinct windows.
 - The `window-scan` command.
 - `--primer-mismatches` default changed from 0 to 1.
@@ -90,12 +133,12 @@ Notable changes by version. Measurements behind each change are in the
 
 ## 0.7.0
 
-- Indel markers and degenerate (IUPAC) primers: one general window rule for SNPs, insertions,
-  deletions and homopolymer shifts; tags built as primer overlay plus genomic suffix.
+- Indel markers and degenerate (IUPAC) primers, with one general window rule for SNPs, insertions,
+  deletions and homopolymer shifts, and tags built as primer overlay plus genomic suffix.
 
 ## 0.5.0
 
-- Evidence model redesign: reproducibility (primary), depth and optional quality routes,
+- Evidence model redesign, with reproducibility (primary), depth and optional quality routes,
   combined by OR. Flags renamed so old commands stop with an error:
   - `--min-quality-support` → `--quality-min-clean-reads` (route now off by default)
   - `--novel-min-reads-per-sample` / `--novel-min-samples` → `--reproducible-min-reads` /
@@ -107,6 +150,6 @@ Notable changes by version. Measurements behind each change are in the
 ## Earlier
 
 - `infer-design` for panels without a primer file.
-- 0.3.x–0.4.x: quality-gated discovery and the exploratory audits that motivated 0.5.0.
+- 0.3.x–0.4.x brought quality-gated discovery and the exploratory audits that motivated 0.5.0.
 - The tool was renamed from `madc_pipeline` to MADCATS, with `madc_pipeline.py` kept as a
   compatibility shim until 0.13.0.

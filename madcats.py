@@ -7,9 +7,13 @@ and VCF-ready output.  The name also reflects the tool's origins as a
 FASTQ-to-MADC workflow, where MADC denotes the Missing Allele Discovery
 Counts format.
 
-The implementation intentionally uses only the Python standard library.
+The implementation intentionally uses only the Python standard library.  The
+one exception is optional: ``filter-paralogs``, in its own module
+``madcats_paralogs.py``, imports the ``mappy`` aligner on first use
+(``pip install madcats[genome]``).
 
-Seven subcommands cover the read models the pipeline understands:
+Seven subcommands cover the read models the pipeline understands, and an eighth
+cleans a finished table:
 
 - ``design`` reconstructs each marker's canonical Ref/Alt tags from vendor
   primer + probe-design files.  This is the primer-started, single-end model
@@ -47,6 +51,14 @@ Seven subcommands cover the read models the pipeline understands:
   panel routes above into the MADC table, via the stages listed below.
 - ``validate`` compares a generated MADC against a reference MADC row-by-row
   and cell-by-cell, reporting precision/recall by allele category.
+- ``filter-paralogs`` (optional; needs ``mappy``; in ``madcats_paralogs.py``)
+  cleans a MADC from ``generate``, a vendor delivery or HapApp with a
+  reference genome.  Each marker is placed by aligning its Ref tag, every
+  haplotype is aligned, and rows whose best genome hit lies at another locus
+  (paralogs) or ties between loci (ambiguous) are dropped or flagged.  It is
+  meant for panels where co-amplified paralogous copies inflate
+  heterozygosity when counts are summed per SNP; canonical rows are never
+  dropped.
 
 Pipeline stages (the ``generate`` command; see ``run_generate``):
 
@@ -60,7 +72,10 @@ Pipeline stages (the ``generate`` command; see ``run_generate``):
    length tag, and accept it within the substitution-only identity envelope
    of the locus's Ref/Alt tags — or, when every candidate rejects it, under
    one gapped reading within the same edit budget, so undesigned indel
-   haplotypes are counted rather than dropped (``select_marker``).  Tags
+   haplotypes are counted rather than dropped (``select_markers``).  Tiles
+   are the one exception to one read per locus: they read the same tag
+   window of one amplicon (``tile_families``), so a read that fits several
+   tiles is credited to each, and the extra credits are counted apart.  Tags
    carrying an N are credited to the one N-free sequence they fit or
    dropped; they never become rows.  Counting exact observed sequences —
    never consensus-corrected ones — is what makes the output auditable
@@ -89,6 +104,9 @@ Pipeline stages (the ``generate`` command; see ``run_generate``):
    Ref and Alt rows — even at zero reads — because downstream dosage tools
    need the biallelic axis present unconditionally.  Novel rows must pass
    the evidence rule; excluded reads are tallied, never silently dropped.
+   ``--remove-primers on`` acts here and nowhere earlier: the rows are
+   chosen and classified on the full tags, then written without their
+   primers, and rows that become identical are added together.
 7. QC/provenance.  A JSON sidecar records inputs, parameters, panel
    fingerprints, per-sample QC, and a full read-accounting ledger from raw
    records through emitted rows, so any run can be audited and reproduced.
@@ -100,19 +118,23 @@ section opens with a banner comment:
 1. Sequence and file utilities (IUPAC matching, mismatch counts, CSV/FASTQ
    helpers).
 2. Alignment engine: the Myers prescreen, the banded DP, and
-   ``accepted_gapped_reading``/``row_reading`` — the one gapped reading a
-   row may be given.
+   ``accepted_gapped_reading``/``row_decision`` — the one gapped reading a
+   row may be given, where a row stops being read because its end has
+   two explanations, and how the bases after the tag settle such an end.
 3. Panel definition: design-file reconstruction, reference-tag tables, and
    primer-free inference.
 4. Platform intake: pair merging, window location and freezing, tiling and
    routing, window-scan.
-5. Per-sample read assignment: ``PrimerIndex``, ``select_marker``,
-   ``process_sample`` and its cache.
+5. Per-sample read assignment: ``PrimerIndex``, ``tile_families``,
+   ``select_markers``, ``process_sample`` and its cache; the bases after
+   a tag (``keeps_continuation``, ``pooled_continuations``).
 6. Evidence, denoising and partial-read salvage: ``EvidenceRule``,
    ``collect_evidence``, ``finalize_counts``, ``apply_partial_reads``.
 7. Classification and annotation: ``classify_sequence``, ``variant_events``,
-   ``marker_type_label``.
+   ``marker_type_label``; then primer removal (``--remove-primers``):
+   ``amplicon_geometry``, ``right_primer_cut``, ``trim_locus_rows``.
 8. MADC input/output and QC: ``read_madc``, ``write_madc``, ``validate_madc``.
+   The genome paralog filter is in ``madcats_paralogs.py``.
 9. Commands and command line: one ``run_*`` per subcommand, ``build_parser``.
 
 Vocabulary.  *tag*: the fixed-length sequence a read is measured as (intake
@@ -144,7 +166,9 @@ import sys
 import time
 from collections import Counter, defaultdict
 from pathlib import Path
-from typing import Dict, Iterable, Iterator, List, Mapping, MutableMapping, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import (
+    Dict, Iterable, Iterator, List, Mapping, MutableMapping, MutableSequence, NamedTuple, Optional, Sequence, Set, Tuple,
+)
 
 
 # ============================================================================
@@ -152,14 +176,14 @@ from typing import Dict, Iterable, Iterator, List, Mapping, MutableMapping, Name
 # ============================================================================
 
 
-__version__ = "0.13.0"
+__version__ = "0.14.0"
 
 # Increment only when the serialized per-sample cache or raw-read processing
 # changes. Output-row filtering does not invalidate reusable FASTQ counts.
 # 0.4.0: fuzzy primer matches resolve across all matched depths by tag
 # identity instead of preferring the deepest primer, so caches built with
 # --primer-mismatches 1 (or prefix-nested panels) must be regenerated.
-CACHE_FORMAT_VERSION = "0.5.0"
+CACHE_FORMAT_VERSION = "0.8.0"
 TAG_LENGTH_DEFAULT = 81
 QUALITY_THRESHOLDS = (10, 20, 30, 40)
 
@@ -213,10 +237,19 @@ GAP_BAND_DEFAULT = 10        # --max-indel-length: the widest gap a gapped readi
 GAP_MAX_SUBSTITUTIONS = 6    # composition guard: an indel haplotype is its canonical plus gaps and FEW substitutions
 GAP_MAX_EVENTS = 6           # ... in few separate gap events; a co-amplified paralog needs many substitutions
 GAP_VERIFIED_SUFFIX = 12     # bases that must follow the last gap before a gapped reading may re-read the target
+CONTINUATION_BASES = 40      # read continuation: bases after the tag kept from a read
+CONTINUATIONS_KEPT = 3       # ... commonest continuations kept per tag and sample, each at every length it arrives in
+CONTINUATION_REACHED_BY = 0.9  # ... a tag's are cut to the longest length this share of its reads reach
+CONTINUATION_MIN_READS = 3   # ... a tag's commonest continuation counts with this many reads (kept once a sample has as many of the tag)
+CONTINUATION_MIN_SHARE = 0.6 # ... and this share of the tag's reads that reach that length
+CONTINUATION_MAX_MISMATCHES = 2  # ... a longer window settles a row only if it reads the added bases this cleanly
 PARTIAL_TAIL_DEFAULT = 9     # --min-partial-length defaults to --tag-length minus this: at most 9 unobserved tail bases
 LEADING_ANCHOR_SEARCH = 40   # --leading-anchor: the anchor must end within this many bases beyond its own length
+LEADING_ANCHOR_MISMATCHES_DEFAULT = 0  # --leading-anchor-mismatches: substitutions tolerated in the anchor
+LEADING_ANCHOR_MISMATCH_MIN_LENGTH = 12  # shortest anchor that may be matched with a substitution (fewer bases match junk by chance)
 DENOISE_LOOKUP_THRESHOLD = 2 # denoiser: look up single-substitution neighbours once centroids exceed this many per tag base
 GAP_OPEN_SCALE = 1 << 10     # annotation alignments weigh one edit this much more than one gap opening
+GZIP_LEVEL_DEFAULT = 6       # --gzip-level, --cache-gzip-level: level 9 takes nearly three times as long for files 5% smaller
 
 
 class MadcError(RuntimeError):
@@ -237,8 +270,9 @@ class Locus:
     # Markers sharing a locus_group are windows (tiles) of one physical
     # locus: normalize-reads locates reads to the group and routes them
     # among the member windows (--group-routing: one tile per read, or
-    # every fully covered tile).  Empty = the marker is its own group
-    # (the universal pre-0.9 case).
+    # every fully covered tile), and generate credits a read to every
+    # member that reads the same tag window (tile_families).  Empty = the
+    # marker is its own group (the universal pre-0.9 case).
     locus_group: str = ""
 
     @property
@@ -263,6 +297,11 @@ class SampleResult:
     partial_quality_support: Dict[Tuple[int, str], Tuple[int, ...]]
     qc: Dict[str, int]
     cache_hit: bool = False
+    # (marker index, tag) -> [(bases after the tag, reads)], commonest first (keeps_continuation)
+    continuations: Dict[Tuple[int, str], List[Tuple[str, int]]] = dataclasses.field(default_factory=dict)
+    # Reads outside the top CONTINUATIONS_KEPT prefix-collapsed families:
+    # (marker index, tag) -> [(shared_prefix_with_kept_or_empty, read_length, reads)]
+    continuation_residuals: Dict[Tuple[int, str], List[Tuple[str, int, int]]] = dataclasses.field(default_factory=dict)
 
 
 class EvidenceSupport(NamedTuple):
@@ -281,6 +320,7 @@ class GappedReading(NamedTuple):
     counts describe it; ``last_gap_end`` is the read index just after the
     last gap; ``ref_to_read`` maps aligned reference indices to read indices
     (reference bases inside a deletion, or past the aligned end, are absent).
+    ``template`` is the canonical tag the reading was made against.
     """
 
     edits: int
@@ -292,6 +332,20 @@ class GappedReading(NamedTuple):
     end_ref: int
     last_gap_end: int
     ref_to_read: Dict[int, int]
+    template: str = ""
+
+
+class RowDecision(NamedTuple):
+    """How a row is read against its marker (row_decision).
+
+    ``reading`` is the accepted gapped reading, or None when the row is read
+    at the fixed offsets.  ``unresolved`` is None when the whole row is
+    read, or ``(ref_index, row_index)``: the Ref-tag position and the base
+    of the row from which, to their ends, the row is not read at all.
+    """
+
+    reading: Optional[GappedReading]
+    unresolved: Optional[Tuple[int, int]]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -309,9 +363,11 @@ class AssignmentSettings:
     partial_min_length: int
     gap_band: int                   # --max-indel-length, or 0 with --gapped-rescue off
     leading_anchor: str = ""        # --leading-anchor: constant sequence preceding the amplicon in raw deliveries
+    tile_families: Tuple[Tuple[int, ...], ...] = ()  # --tile-groups: marker indices credited together (tile_families)
+    leading_anchor_mismatches: int = 0  # --leading-anchor-mismatches: substitutions tolerated when no exact anchor is found
 
     def cache_arguments(self) -> Dict[str, object]:
-        return {
+        arguments: Dict[str, object] = {
             "tag_length": self.tag_length,
             "max_offtarget_mismatches": self.max_offtarget_mismatches,
             "gap_band": self.gap_band,
@@ -320,6 +376,21 @@ class AssignmentSettings:
             "leading_anchor": self.leading_anchor,
             "quality_thresholds": QUALITY_THRESHOLDS,
         }
+        # Keyed only when present: a panel without tiles is read exactly as
+        # before tile crediting existed, so its caches stay valid, while any
+        # tile family (and any change to the families) gives a new fingerprint.
+        if self.tile_families:
+            arguments["tile_families"] = [list(family) for family in self.tile_families]
+        # Likewise keyed only when it changes the read pass: exact-anchor and
+        # anchor-free runs keep the fingerprints (and caches) they had before,
+        # and so do anchors too short to be matched with a substitution.
+        if (
+            self.leading_anchor
+            and self.leading_anchor_mismatches
+            and len(self.leading_anchor) >= LEADING_ANCHOR_MISMATCH_MIN_LENGTH
+        ):
+            arguments["leading_anchor_mismatches"] = self.leading_anchor_mismatches
+        return arguments
 
 
 @dataclasses.dataclass(frozen=True)
@@ -333,12 +404,13 @@ class DenoiseSettings:
 
 @dataclasses.dataclass(frozen=True)
 class OutputOptions:
-    """How ``write_madc`` lays the table out; nothing here changes a count."""
+    """How ``write_madc`` lays the table out; nothing here adds or removes a read."""
 
     number_match_ids: bool = False
     preamble: Optional[Sequence[Sequence[str]]] = None
     annotations: bool = True
     variants_path: Optional[Path] = None
+    remove_primers: bool = False   # rows that become identical are then one row with their reads added
 
 
 # ============================================================================
@@ -500,6 +572,16 @@ def pearson_from_sums(n: int, sx: float, sy: float, sxx: float, syy: float, sxy:
 # ============================================================================
 
 
+@functools.lru_cache(maxsize=16384)
+def _design_pattern_masks(pattern: str) -> Dict[str, int]:
+    """Per observed base, the positions of a design template that it matches (the template is the Myers pattern)."""
+    masks: Dict[str, int] = {}
+    for i, design in enumerate(pattern):
+        for observed in IUPAC_BASES.get(design, frozenset(design)) | {design}:
+            masks[observed] = masks.get(observed, 0) | (1 << i)
+    return masks
+
+
 def _myers_prefix_distances(pattern: str, text: str, design_is_pattern: bool) -> List[int]:
     """Global edit distance of ``pattern`` against every prefix of ``text``.
 
@@ -517,32 +599,26 @@ def _myers_prefix_distances(pattern: str, text: str, design_is_pattern: bool) ->
     m = len(pattern)
     if m == 0:
         return list(range(len(text) + 1))
-    peq: Dict[str, int] = {}
     if design_is_pattern:
-        for i, design in enumerate(pattern):
-            for observed in IUPAC_BASES.get(design, frozenset(design)) | {design}:
-                peq[observed] = peq.get(observed, 0) | (1 << i)
+        eqs = _design_pattern_masks(pattern)
     else:
+        peq: Dict[str, int] = {}
         for i, observed in enumerate(pattern):
             peq[observed] = peq.get(observed, 0) | (1 << i)
-    eq_cache: Dict[str, int] = {}
-
-    def eq_for(design: str) -> int:
         # text is the design: every read position whose base lies in the code's set
-        got = eq_cache.get(design)
-        if got is None:
+        eqs = {}
+        for design in set(text):
             got = 0
             for observed in IUPAC_BASES.get(design, frozenset(design)) | {design}:
                 got |= peq.get(observed, 0)
-            eq_cache[design] = got
-        return got
-
+            eqs[design] = got
+    get_eq = eqs.get
     mask = (1 << m) - 1
     high = 1 << (m - 1)
     pv, mv, score = mask, 0, m
     out = [m]
     for base in text:
-        eq = peq.get(base, 0) if design_is_pattern else eq_for(base)
+        eq = get_eq(base, 0)
         xv = eq | mv
         xh = (((eq & pv) + pv) ^ pv) | eq
         ph = mv | (~(xh | pv) & mask)
@@ -559,18 +635,24 @@ def _myers_prefix_distances(pattern: str, text: str, design_is_pattern: bool) ->
     return out
 
 
-def gapped_prescreen(read: str, ref: str, band: int) -> int:
+def gapped_prescreen(read: str, ref: str, band: int, enough: Optional[int] = None) -> int:
     """Lower bound on the start-anchored, end-free gapped edit distance.
 
     The end may overhang by up to ``band`` bases on either side (a read
     tail past the reference is a deletion's signature; a reference tail
     past the read an insertion's).  Unbanded, so never above the banded
     distance: a value over the budget proves the banded alignment is too.
+
+    A caller that only asks whether the bound is at most ``enough`` can say
+    so: the first of the two passes that shows it ends the search, and the
+    value returned is then at or under ``enough`` but may be above the bound.
     """
     n, m = len(read), len(ref)
-    read_consumed = _myers_prefix_distances(read, ref, design_is_pattern=False)
-    ref_consumed = _myers_prefix_distances(ref, read, design_is_pattern=True)
-    return min(min(read_consumed[max(0, m - band):]), min(ref_consumed[max(0, n - band):]))
+    # The pass with the design tag as the pattern goes first: its bit masks are made once per tag.
+    ref_consumed = min(_myers_prefix_distances(ref, read, design_is_pattern=True)[max(0, n - band):])
+    if enough is not None and ref_consumed <= enough:
+        return ref_consumed
+    return min(ref_consumed, min(_myers_prefix_distances(read, ref, design_is_pattern=False)[max(0, m - band):]))
 
 
 def _gapped_dp(read: str, ref: str, band: int):
@@ -647,7 +729,7 @@ def gapped_stats(read: str, ref: str, band: int):
 
 
 @functools.lru_cache(maxsize=4096)
-def gapped_alignment(read: str, ref: str, band: int):
+def gapped_alignment(read: str, ref: str, band: int, whole: bool = False):
     """The alignment the annotations describe: ``(ops, end_read, end_ref, edits)``.
 
     Same start-anchored, end-free band and the same minimum edit count as
@@ -662,10 +744,13 @@ def gapped_alignment(read: str, ref: str, band: int):
     deleted before read index ``i``).  ``end_read`` and ``end_ref`` are the
     aligned lengths: read bases from ``end_read`` on overhang the reference
     (a deletion pulled downstream sequence into the window) and reference
-    bases from ``end_ref`` on were pushed out of it by an insertion.  Cached
-    because a row is described more than once per run.
+    bases from ``end_ref`` on were pushed out of it by an insertion.  With
+    ``whole`` both sequences are aligned to their last base instead (two
+    sequences of different lengths that end at the same place, such as rows
+    cut at their right primer); their lengths may differ by at most ``band``.
+    Cached because a row is described more than once per run.
     """
-    return _three_state_alignment(read, ref, band, open_penalty=1, sub_penalty=0)
+    return _three_state_alignment(read, ref, band, open_penalty=1, sub_penalty=0, whole=whole)
 
 
 @functools.lru_cache(maxsize=4096)
@@ -683,9 +768,10 @@ def fewest_substitution_alignment(read: str, ref: str, band: int):
     return _three_state_alignment(read, ref, band, open_penalty=0, sub_penalty=1)
 
 
-def _three_state_alignment(read: str, ref: str, band: int, open_penalty: int, sub_penalty: int):
+def _three_state_alignment(read: str, ref: str, band: int, open_penalty: int, sub_penalty: int, whole: bool = False):
     """Start-anchored, end-free banded alignment minimising ``edits * GAP_OPEN_SCALE``
-    plus ``open_penalty`` per gap opening and ``sub_penalty`` per substitution."""
+    plus ``open_penalty`` per gap opening and ``sub_penalty`` per substitution.
+    ``whole`` anchors the end as well: both sequences are used to their last base."""
     n, m = len(read), len(ref)
     INF = 1 << 60
     scale = GAP_OPEN_SCALE
@@ -709,8 +795,9 @@ def _three_state_alignment(read: str, ref: str, band: int, open_penalty: int, su
             match_row[j] = diagonal + (sub_cost if base not in ref_sets[j - 1] else 0)
             insert_row[j] = min(match_up[j] + scale + open_penalty, insert_up[j] + scale, delete_up[j] + scale + open_penalty)
             delete_row[j] = min(match_row[j - 1] + scale + open_penalty, insert_row[j - 1] + scale + open_penalty, delete_row[j - 1] + scale)
-    ends = [(min(match_table[n][j], insert_table[n][j], delete_table[n][j]), n, j) for j in range(max(0, m - band), m + 1)]
-    ends += [(min(match_table[i][m], insert_table[i][m], delete_table[i][m]), i, m) for i in range(max(0, n - band), n + 1)]
+    ends = [(min(match_table[n][j], insert_table[n][j], delete_table[n][j]), n, j) for j in range(m if whole else max(0, m - band), m + 1)]
+    if not whole:
+        ends += [(min(match_table[i][m], insert_table[i][m], delete_table[i][m]), i, m) for i in range(max(0, n - band), n + 1)]
     cost, i, j = min(ends)
     end_read, end_ref = i, j
     state = min((match_table[i][j], 0), (insert_table[i][j], 1), (delete_table[i][j], 2))[1]
@@ -746,15 +833,32 @@ def accepted_gapped_reading(
     substitution-only reading (``substitutions``, the caller's bound; by
     default the mismatch count against ``template``), well composed
     (``gapped_explanation_ok``) and verified by at least GAP_VERIFIED_SUFFIX
-    bases after its last gap.  A reading that fails any test is not a
-    reading of the row at all: the row is then classified at the fixed
-    offset and described as substitutions, by both consumers alike.
+    bases after its last gap.  A reading that is no cheaper or badly
+    composed is not a reading of the row at all: the row is then classified
+    at the fixed offset and described as substitutions, by both consumers
+    alike.  One that only lacks the verifying bases is not taken either,
+    but it leaves the row's end unresolved (row_decision).
     """
+    reading = _unverified_gapped_reading(sequence, template, gap_band, substitutions)
+    return reading if reading is not None and _gap_verified(reading, sequence) else None
+
+
+def _gap_verified(reading: GappedReading, sequence: str) -> bool:
+    """At least GAP_VERIFIED_SUFFIX bases of the row follow the reading's last gap."""
+    return reading.last_gap_end <= len(sequence) - GAP_VERIFIED_SUFFIX
+
+
+def _unverified_gapped_reading(
+    sequence: str, template: str, gap_band: int, substitutions: Optional[int] = None
+) -> Optional[GappedReading]:
+    """accepted_gapped_reading before its last test: the fewest-openings
+    alignment when it is strictly cheaper than substitutions and well
+    composed, whether or not enough bases follow its last gap to verify it."""
     if gap_band <= 0 or len(template) != len(sequence):
         return None
     if substitutions is None:
         substitutions = tag_mismatches(sequence, template)
-    if substitutions <= 1 or gapped_prescreen(sequence, template, gap_band) >= substitutions:
+    if substitutions <= 1 or gapped_prescreen(sequence, template, gap_band, substitutions - 1) >= substitutions:
         return None
     ops, end_read, end_ref, edits = gapped_alignment(sequence, template, gap_band)
     if edits >= substitutions:
@@ -774,10 +878,7 @@ def accepted_gapped_reading(
         previous = kind
     if not gapped_explanation_ok(guard_subs, guard_bases, guard_events):
         return None
-    reading = _reading_from_ops(sequence, template, ops, end_read, end_ref, edits)
-    if reading.last_gap_end > len(sequence) - GAP_VERIFIED_SUFFIX:
-        return None
-    return reading
+    return _reading_from_ops(sequence, template, ops, end_read, end_ref, edits)
 
 
 def _reading_from_ops(sequence: str, template: str, ops, end_read: int, end_ref: int, edits: int) -> GappedReading:
@@ -795,25 +896,317 @@ def _reading_from_ops(sequence: str, template: str, ops, end_read: int, end_ref:
             gap_events += previous != kind
             last_gap_end = max(last_gap_end, i + 1 if kind == "I" else i)
         previous = kind
-    return GappedReading(edits, substitutions, gap_bases, gap_events, ops, end_read, end_ref, last_gap_end, ref_to_read)
+    return GappedReading(edits, substitutions, gap_bases, gap_events, ops, end_read, end_ref, last_gap_end, ref_to_read, template)
 
 
-def row_reading(locus: Locus, sequence: str, gap_band: int) -> Optional[GappedReading]:
+def _reading_cost(reading: GappedReading) -> Tuple[int, int]:
+    """How the two canonicals' readings of one row are ranked: fewest edits,
+    then fewest gap openings.
+
+    A row can fit the Ref tag and the Alt tag in the same number of edits:
+    six inserted bases as one insertion beside the Alt base, or split in two
+    around a Ref base.  The reading with fewer separate gaps is the one
+    taken, as gapped_alignment already takes it among the alignments to one
+    tag.  Readings equal in both leave the Ref tag's standing (it is tried
+    first)."""
+    return reading.edits, reading.gap_events
+
+
+def row_reading(
+    locus: Locus, sequence: str, gap_band: int, continuations: Optional[Mapping[str, str]] = None
+) -> Optional[GappedReading]:
     """The locus-level decision both consumers share: the accepted gapped reading
-    of ``sequence`` against whichever canonical explains it most cheaply, or
-    ``None``.  The bound a gapped reading must beat is the cheaper of the two
+    of ``sequence`` against whichever canonical explains it most cheaply
+    (_reading_cost), or ``None``.  The bound a gapped reading must beat is the cheaper of the two
     substitution-only readings, and the composition guard is applied against
     the canonical the row is read from, so a designed substitution never counts
     against an AltMatch row's indel reading."""
-    if gap_band <= 0:
+    return row_decision(locus, sequence, gap_band, continuations).reading
+
+
+def row_decision(
+    locus: Locus, sequence: str, gap_band: int, continuations: Optional[Mapping[str, str]] = None
+) -> RowDecision:
+    """How a row is read: its accepted gapped reading, and where it stops being read.
+
+    Over both canonicals there is the cheapest gapped reading that is
+    verified (row_reading: GAP_VERIFIED_SUFFIX bases follow its last gap)
+    and the cheapest one whether verified or not.  Cheapest is fewest
+    edits, then fewest gap openings (_reading_cost).  Where the two are the
+    same reading, or no gapped reading is cheaper than substitutions, the
+    whole row is read.  Where they differ, the row's end has two
+    explanations and too few bases to tell them apart: a gap there, or the
+    reading without it.  The row is then read up to the first Ref-tag
+    position at which the two explanations show a different base of the
+    row, and from there on it is unresolved.  Neither explanation is taken
+    for that stretch: a target in it classifies as Other, and the row's
+    Variants close with ``unresolved`` in place of substitutions or a gap.
+
+    A gap earlier in the row is kept when GAP_VERIFIED_SUFFIX bases after
+    it read with at most CONTINUATION_MAX_MISMATCHES mismatches
+    (_verified_prefix_reading).  The row is then unresolved only from the
+    later gap on, and a target before that gap is read through the kept one.
+
+    The first such position is found with each gap at the rightmost of its
+    equal placements (_right_align), so every base both explanations agree
+    on stays read.  The decision is made once here and shared by
+    classify_sequence, variant_events and the primer removal.
+
+    ``continuations`` maps a tag of this marker to the bases its reads
+    carry after it (pooled_continuations).  With them, a row whose target
+    lies in an unresolved end is decided again on a longer window
+    (_continued_decision).  That is asked before an earlier gap is kept, so
+    a row the longer window settles is read whole.  A row whose target the
+    tag reads without either step is never asked, so its category cannot
+    change.
+    """
+    if gap_band <= 0 or sequence in (locus.ref_tag, locus.alt_tag):
+        return RowDecision(None, None)
+    if continuations:
+        plain = _row_decision(locus.ref_tag, locus.alt_tag, sequence, gap_band, GAP_VERIFIED_SUFFIX, False)
+        if _target_unread(locus, plain):
+            settled = _continued_decision(locus, sequence, gap_band, continuations)
+            if settled is not None:
+                return settled
+    return _row_decision(locus.ref_tag, locus.alt_tag, sequence, gap_band, GAP_VERIFIED_SUFFIX)
+
+
+def _target_unread(locus: Locus, decision: RowDecision) -> bool:
+    """The marker's target lies in the end the decision leaves unresolved."""
+    return decision.unresolved is not None and locus.variant_pos >= decision.unresolved[0]
+
+
+def _continued_decision(
+    locus: Locus, sequence: str, gap_band: int, continuations: Mapping[str, str]
+) -> Optional[RowDecision]:
+    """The decision of a row whose target is unread, made on a longer window; None when that settles nothing.
+
+    The window is the row and the two canonical tags, each followed by the
+    bases its own reads carry after the tag (the Alt tag borrows the Ref
+    tag's when it has none).  It is the same decision on more bases
+    (_row_decision), with no new way to align.  Its answer is taken when
+    the window grows by at least GAP_VERIFIED_SUFFIX bases, its own end is
+    resolved, and it reads the added bases with at most
+    CONTINUATION_MAX_MISMATCHES substitutions.  The last test keeps out a
+    row that only fits the longer tags through many substitutions.
+
+    The answer is cut back to the tag (_cut_reading): the row is read as
+    far as its own bases go.  A target the longer window finds past the tag
+    is not in the row, and the row stays Other.
+    """
+    row_more = continuations.get(sequence)
+    ref_more = continuations.get(locus.ref_tag)
+    if not row_more or not ref_more:
         return None
-    substitutions = min(tag_mismatches(sequence, locus.ref_tag), tag_mismatches(sequence, locus.alt_tag))
-    best: Optional[GappedReading] = None
-    for template in (locus.ref_tag, locus.alt_tag):
-        accepted = accepted_gapped_reading(sequence, template, gap_band, substitutions)
-        if accepted is not None and (best is None or accepted.edits < best.edits):
-            best = accepted
-    return best
+    alt_more = continuations.get(locus.alt_tag) or ref_more
+    added = min(len(row_more), len(ref_more), len(alt_more))
+    if added < GAP_VERIFIED_SUFFIX:
+        return None
+    row = sequence + row_more[:added]
+    ref = locus.ref_tag + ref_more[:added]
+    alt = locus.alt_tag + alt_more[:added]
+    reading, unresolved = _row_decision(ref, alt, row, gap_band, GAP_VERIFIED_SUFFIX, False)
+    if unresolved is not None:
+        return None
+    length = len(sequence)
+    if reading is None:
+        mismatches = min(tag_mismatches(row[length:], template[length:]) for template in (ref, alt))
+    else:
+        mismatches = sum(
+            1 for kind, i, j in reading.ops
+            if kind == "M" and i >= length and not _design_matches(row[i], reading.template[j])
+        )
+    if mismatches > CONTINUATION_MAX_MISMATCHES:
+        return None
+    return RowDecision(None if reading is None else _cut_reading(reading, sequence), None)
+
+
+def _cut_reading(reading: GappedReading, sequence: str) -> GappedReading:
+    """A longer window's reading as the row itself shows it.
+
+    Kept are the alignment steps that use the row's own bases and the tag's
+    own positions.  The reading ends where an insertion pushes the tag's
+    bases past the row, or a deletion pulls in bases from past the tag, as
+    it does for a row read on its tag alone (gapped_alignment)."""
+    length = len(sequence)
+    template = reading.template[:length]
+    ops, end_read, end_ref = _cut_alignment(reading.ops, 0, length, length)
+    edits = sum(1 for kind, i, j in ops if kind != "M" or not _design_matches(sequence[i], template[j]))
+    return _reading_from_ops(sequence, template, ops, end_read, end_ref, edits)
+
+
+def _cut_alignment(ops, start: int, row_length: int, ref_length: int):
+    """The steps of an alignment among ``row_length`` row bases and ``ref_length`` template bases from
+    ``start`` on, counted from there: ``(ops, end_read, end_ref)`` as gapped_alignment gives them."""
+    kept = tuple(
+        (kind, i - start, j - start)
+        for kind, i, j in ops
+        if start <= i < start + row_length and start <= j < start + ref_length
+    )
+    end_read = sum(1 for kind, _, _ in kept if kind != "D")
+    end_ref = sum(1 for kind, _, _ in kept if kind != "I")
+    return kept, end_read, end_ref
+
+
+def _verified_prefix_reading(
+    sequence: str, reading: GappedReading, verified_suffix: int
+) -> Optional[GappedReading]:
+    """The verified early gaps of an unverified reading, kept when a later gap lacks verifying bases.
+
+    Walks gap runs from the end of ``reading.ops``: any run whose end lies
+    within ``verified_suffix`` bases of the end — or of the next unverified gap
+    run — is dropped, and the reading continues base-by-base from there.
+    Returns ``None`` when no verified gap remains, or when the remaining prefix
+    is not strictly cheaper than substitutions."""
+    ops = reading.ops
+    runs = []
+    k = 0
+    while k < len(ops):
+        kind = ops[k][0]
+        if kind == "M":
+            k += 1
+            continue
+        end = k
+        while end + 1 < len(ops) and ops[end + 1][0] == kind:
+            end += 1
+        read_start = ops[k][1]
+        read_end = ops[end][1] + 1 if kind == "I" else ops[end][1]
+        runs.append((k, read_start, read_end))
+        k = end + 1
+    boundary = len(sequence)
+    cut_op: Optional[int] = None
+    verified_runs = 0
+    for start_op, read_start, read_end in reversed(runs):
+        if read_end > boundary - verified_suffix:
+            boundary = read_start
+            cut_op = start_op
+        else:
+            verified_runs += 1
+    if cut_op is None or verified_runs == 0:
+        return None
+    template = reading.template
+    # Each kept gap must be followed by bases that read cleanly: a wrong alignment (an adapter,
+    # another locus, a deletion past the band) has gaps among substitutions.  The first gap that
+    # fails is where the reading stops; clean gaps before it are kept.
+    while True:
+        kept_runs, failed = 0, None
+        for start_op, read_start, read_end in runs:
+            if start_op >= cut_op:
+                break
+            run_end = start_op
+            while run_end + 1 < len(ops) and ops[run_end + 1][0] == ops[start_op][0]:
+                run_end += 1
+            after = [(i, j) for kind, i, j in ops[run_end + 1 : cut_op] if kind == "M"][:verified_suffix]
+            if len(after) < verified_suffix or sum(
+                not _design_matches(sequence[i], template[j]) for i, j in after
+            ) > CONTINUATION_MAX_MISMATCHES:
+                failed = start_op
+                break
+            kept_runs += 1
+        if failed is None:
+            break
+        cut_op = failed
+    if kept_runs == 0:
+        return None
+    prefix_ops = ops[:cut_op]
+    cur_i = prefix_ops[-1][1] + 1 if prefix_ops else 0
+    cur_j = prefix_ops[-1][2] + 1 if prefix_ops else 0
+    prefix_edits = sum(
+        1 for kind, i, j in prefix_ops if kind != "M" or not _design_matches(sequence[i], template[j])
+    )
+    shared = min(cur_i, cur_j)
+    if prefix_edits >= tag_mismatches(sequence[:shared], template[:shared]):
+        return None
+    tail_len = min(len(sequence) - cur_i, len(template) - cur_j)
+    full_ops = prefix_ops + tuple(("M", cur_i + step, cur_j + step) for step in range(tail_len))
+    end_read, end_ref = cur_i + tail_len, cur_j + tail_len
+    edits = sum(1 for kind, i, j in full_ops if kind != "M" or not _design_matches(sequence[i], template[j]))
+    return _reading_from_ops(sequence, template, full_ops, end_read, end_ref, edits)
+
+
+@functools.lru_cache(maxsize=65536)
+def _row_decision(
+    ref_tag: str, alt_tag: str, sequence: str, gap_band: int, verified_suffix: int, keep_prefix: bool = True
+) -> RowDecision:
+    """row_decision, cached per row (classification and annotation both ask)."""
+    substitutions = min(tag_mismatches(sequence, ref_tag), tag_mismatches(sequence, alt_tag))
+    verified = cheapest = None
+    verified_template = cheapest_template = ""
+    for template in (ref_tag, alt_tag):
+        reading = _unverified_gapped_reading(sequence, template, gap_band, substitutions)
+        if reading is None:
+            continue
+        cost = _reading_cost(reading)
+        if cheapest is None or cost < _reading_cost(cheapest):
+            cheapest, cheapest_template = reading, template
+        if reading.last_gap_end <= len(sequence) - verified_suffix and (verified is None or cost < _reading_cost(verified)):
+            verified, verified_template = reading, template
+    if cheapest is None or (verified is not None and verified.ops == cheapest.ops and verified_template == cheapest_template):
+        return RowDecision(verified, None)
+    # Keep verified early gaps when an unverified late gap prevented the whole
+    # alignment from passing the suffix check; also avoid comparing Ref-tag and
+    # Alt-tag positions across a designed indel where their coordinates differ.
+    cross_frame = (
+        verified is not None
+        and verified_template != cheapest_template
+        and any(kind in ("ins", "del") for kind, *_ in _designed_events(ref_tag, alt_tag, gap_band))
+    )
+    if keep_prefix and (verified is None or cross_frame):
+        prefix = _verified_prefix_reading(sequence, cheapest, verified_suffix)
+        verified = prefix
+        verified_template = cheapest_template if prefix is not None else ""
+    # Two explanations of the row's end.  Which base of the row stands at each
+    # Ref-tag position under each, gaps at their rightmost placement:
+    shown = {j: i for kind, i, j in _right_align(cheapest.ops, sequence, cheapest_template) if kind == "M"}
+    kept_ops = None if verified is None else _right_align(verified.ops, sequence, verified_template)
+    kept = None if kept_ops is None else {j: i for kind, i, j in kept_ops if kind == "M"}
+    first = next(
+        (j for j in range(len(sequence)) if (j if kept is None else kept.get(j)) != shown.get(j)), None
+    )
+    if first is None:
+        return RowDecision(verified, None)
+    # The row bases the agreed part uses: an insertion placed right before the
+    # first disputed position belongs to the dispute.
+    start = first if kept_ops is None else sum(1 for kind, _, j in kept_ops if kind != "D" and j < first)
+    return RowDecision(verified, (first, start))
+
+
+def _right_align(ops, read: str, ref: str):
+    """Shift every gap run right across matching bases: the mirror of _left_align.
+
+    Of the equal placements of a gap inside a repeat this is the one that
+    agrees with the reading without the gap for the longest, so it marks
+    where two readings of a row really part ways."""
+    ops = list(ops)
+    k = len(ops) - 1
+    while k >= 0:
+        kind = ops[k][0]
+        if kind == "M":
+            k -= 1
+            continue
+        a = k
+        while a - 1 >= 0 and ops[a - 1][0] == kind:
+            a -= 1
+        b = k
+        start = a
+        while b + 1 < len(ops) and ops[b + 1][0] == "M":
+            _, next_i, next_j = ops[b + 1]
+            if read[next_i] != ref[next_j]:
+                break
+            if kind == "I":
+                first_i = ops[a][1]
+                if read[next_i] != read[first_i]:
+                    break
+                ops[a : b + 2] = [("M", first_i, next_j)] + [("I", ops[t][1] + 1, next_j + 1) for t in range(a, b + 1)]
+            else:
+                first_j = ops[a][2]
+                if ref[next_j] != ref[first_j]:
+                    break
+                ops[a : b + 2] = [("M", next_i, first_j)] + [("D", next_i + 1, ops[t][2] + 1) for t in range(a, b + 1)]
+            a += 1
+            b += 1
+        k = start - 1
+    return ops
 
 
 def _left_align(ops, read: str, ref: str):
@@ -1062,6 +1455,7 @@ def build_panel(primer_csv: Path, probe_design: Path, tag_length: int) -> List[L
                 variant_pos=variant_pos,
                 ref_tag=ref_tag,
                 alt_tag=alt_tag,
+                locus_group=(designs[marker].get("LocusGroup") or "").strip(),
             )
         )
     return loci
@@ -1316,7 +1710,6 @@ def _infer_fuzzy_init(
         marker: enumerate_variant_windows(targets[marker], tag_length)
         for marker in unresolved
     }
-    _INFER_STATE["leading_anchor"] = leading_anchor
     seed_length = max(12, min(18, tag_length // 3))
     offsets = sorted({*range(0, tag_length - seed_length + 1, seed_length), tag_length - seed_length})
     seeds: Dict[str, set] = {}
@@ -1341,6 +1734,8 @@ def _infer_fuzzy_init(
             "offsets": offsets,
             "seed_length": seed_length,
             "sinks": tuple(sink_tags),
+            # Stored with the rest, after the clear, so the fuzzy pass cuts raw reads as the exact pass does.
+            "leading_anchor": leading_anchor,
         }
     )
 
@@ -1815,9 +2210,9 @@ def merge_read_pair(seq1, qual1, seq2, qual2, min_overlap, max_mismatch_rate):
 
 def _merge_pairs_sample(task):
     """Merge one sample's pair of FASTQ files (worker for run_merge_pairs)."""
-    r1_path, r2_path, out_path, sample, min_overlap, max_mismatch_rate, unmerged = task
+    r1_path, r2_path, out_path, sample, min_overlap, max_mismatch_rate, unmerged, gzip_level = task
     stats: Counter = Counter()
-    with gzip.open(out_path, "wt") as out:
+    with gzip.open(out_path, "wt", compresslevel=gzip_level) as out:
         number = 0
         for mate1, mate2 in itertools.zip_longest(
             fastq_records_named(Path(r1_path)), fastq_records_named(Path(r2_path))
@@ -1870,6 +2265,11 @@ def select_scan_subset(fastqs: Sequence[Path], count: int, seed: Optional[int]) 
 # ============================================================================
 
 
+PRIMER_MATCH_HEAD = 12        # leading bases after which PrimerIndex.match keeps the state of its search
+PRIMER_MATCH_MEMO = 200_000   # such states kept before the store is emptied
+_NO_BASES: frozenset = frozenset()
+
+
 class PrimerIndex:
     """Compact trie that reports all best primer-prefix matches."""
 
@@ -1878,6 +2278,7 @@ class PrimerIndex:
         self.terminals: List[List[int]] = [[]]
         self.max_length = 0
         self.has_degenerate = False
+        self._heads: Dict[Tuple[str, int], Tuple[tuple, frozenset]] = {}   # (first bases, budget) -> search so far
         for locus in loci:
             node = 0
             self.max_length = max(self.max_length, len(locus.left_primer))
@@ -1907,41 +2308,109 @@ class PrimerIndex:
         resolves multi-locus candidates by full-tag identity, which is the
         stronger signal.
         """
+        start = sequence[: self.max_length]
+        children, terminals = self.children, self.terminals
         if max_mismatches == 0 and not self.has_degenerate:
             node = 0
             matches: List[int] = []
-            for base in sequence[: self.max_length]:
-                child = self.children[node].get(base)
+            for base in start:
+                child = children[node].get(base)
                 if child is None:
                     break
                 node = child
-                if self.terminals[node]:
-                    matches.extend(self.terminals[node])
+                if terminals[node]:
+                    matches.extend(terminals[node])
             return matches
 
-        states = [(0, 0)]
-        candidates: set = set()
-        for base in sequence[: self.max_length]:
+        # The first bases cost the most: every primer of the panel is still in
+        # play there.  Reads of one amplicon share them, so the search is kept
+        # as it stands after PRIMER_MATCH_HEAD bases and taken up from there.
+        head = start[:PRIMER_MATCH_HEAD]
+        known = self._heads.get((head, max_mismatches))
+        if known is None:
+            if len(self._heads) >= PRIMER_MATCH_MEMO:
+                self._heads.clear()
+            states, found = self._search([(0, 0)], set(), head, max_mismatches)
+            known = (tuple(states), frozenset(found))
+            if states or found:
+                # A head that leads to no primer is not kept.  Reads that match no primer share few
+                # heads, so keeping theirs would fill the store and save little.
+                self._heads[(head, max_mismatches)] = known
+        states, found = known
+        if not states or len(start) <= len(head):
+            return sorted(found)
+        return sorted(self._search(states, set(found), start[len(head):], max_mismatches)[1])
+
+    def _search(self, states, candidates: set, bases: str, max_mismatches: int):
+        """Follow ``bases`` from ``states`` (node, mismatches so far): the states left and the candidates met."""
+        children, terminals = self.children, self.terminals
+        for base in bases:
             next_states: List[Tuple[int, int]] = []
             for node, mismatches in states:
-                for expected, child in self.children[node].items():
-                    accepted = expected == base or base in IUPAC_BASES.get(expected, frozenset())
-                    new_mismatches = mismatches + (0 if accepted else 1)
-                    if new_mismatches <= max_mismatches:
-                        next_states.append((child, new_mismatches))
-                        candidates.update(self.terminals[child])
-            if not next_states:
-                break
+                for expected, child in children[node].items():
+                    if expected != base and base not in IUPAC_BASES.get(expected, _NO_BASES):
+                        if mismatches >= max_mismatches:
+                            continue
+                        next_states.append((child, mismatches + 1))
+                    else:
+                        next_states.append((child, mismatches))
+                    if terminals[child]:
+                        candidates.update(terminals[child])
             states = next_states
-        return sorted(candidates)
+            if not states:
+                break
+        return states, candidates
+
+
+def locate_leading_anchor(sequence: str, anchor: str, max_mismatches: int = 0) -> Tuple[int, int]:
+    """Where the amplicon starts in a raw read: ``(cut, mismatches)``, or ``(-1, 0)``.
+
+    The anchor must end within LEADING_ANCHOR_SEARCH bases beyond its own
+    length.  Its first exact occurrence wins.  Only when there is none, and
+    ``max_mismatches`` is 1, may one placement within a single substitution
+    stand in — and only when it is the one such placement in the window, so a
+    read never gets a guessed cut.  The match counts substitutions only, but
+    an indel in the anchor's last base reads as one substitution there, and
+    the cut is then one base off.  Such a read starts a base early or late,
+    and the primer match that follows usually rejects it.  A
+    sequencing error in the anchor is upstream of the amplicon, so the reads
+    this recovers carry no allele bias.  An anchor shorter than
+    LEADING_ANCHOR_MISMATCH_MIN_LENGTH is always matched exactly, because
+    fewer bases match unrelated sequence by chance.  Candidates come from
+    the pigeonhole principle (with one substitution, one half of the anchor
+    still matches exactly), so the search stays in ``str.find``.
+    """
+    width = len(anchor)
+    search_end = width + LEADING_ANCHOR_SEARCH
+    start = sequence.find(anchor, 0, search_end)
+    if start >= 0:
+        return start + width, 0
+    if max_mismatches <= 0 or width < LEADING_ANCHOR_MISMATCH_MIN_LENGTH:
+        return -1, 0
+    last_start = min(search_end, len(sequence)) - width
+    if last_start < 0:
+        return -1, 0
+    half = width // 2
+    placements = set()
+    for offset, piece in ((0, anchor[:half]), (half, anchor[half:])):
+        end = last_start + offset + len(piece)
+        position = sequence.find(piece, offset, end)
+        while position >= 0:
+            candidate = position - offset
+            if candidate not in placements and tag_mismatches(sequence[candidate:candidate + width], anchor, stop_after=1) <= 1:
+                placements.add(candidate)
+            position = sequence.find(piece, position + 1, end)
+    if len(placements) != 1:
+        return -1, 0
+    return placements.pop() + width, 1
 
 
 def fastq_records(path: Path, leading_anchor: str = "") -> Iterator[Tuple[str, str]]:
     """``(sequence, quality)`` records.  With ``leading_anchor`` (raw deliveries
     that keep the library's common sequence in front of the amplicon) each
-    read starts where the anchor ends, and reads without it are skipped;
-    callers that must count those reads cut for themselves (``process_sample``)."""
-    search_end = len(leading_anchor) + LEADING_ANCHOR_SEARCH
+    read starts where an exact copy of the anchor ends, and reads without one
+    are skipped.  ``process_sample`` cuts for itself: it counts the reads it
+    skips and may match the anchor with a substitution."""
     with open_text(path, "rt") as handle:
         record_number = 0
         while True:
@@ -1961,31 +2430,34 @@ def fastq_records(path: Path, leading_anchor: str = "") -> Iterator[Tuple[str, s
             if len(sequence) != len(quality):
                 raise MadcError(f"Sequence/quality length mismatch at FASTQ record {record_number} in {path}")
             if leading_anchor:
-                cut = sequence.find(leading_anchor, 0, search_end)
+                cut, _ = locate_leading_anchor(sequence, leading_anchor)
                 if cut < 0:
                     continue
-                cut += len(leading_anchor)
                 sequence, quality = sequence[cut:], quality[cut:]
             yield sequence, quality
 
 
 LEADING_ANCHOR_PREFIX = 15          # bases of a panel tag that identify where the amplicon starts in a read
-LEADING_ANCHOR_SAMPLE = 2000        # reads of the first FASTQ inspected by the raw-delivery check
+LEADING_ANCHOR_SAMPLE = 2000        # reads inspected by the raw-delivery check, split evenly over the sampled FASTQs
 LEADING_ANCHOR_MIN_LENGTH = 8       # a detected anchor must be at least this long
-LEADING_ANCHOR_FILES = 8            # FASTQs the check samples, so per-sample barcodes vary and only the shared part survives
+LEADING_ANCHOR_FILES = 24           # FASTQs the check samples: each has its own barcode, and the anchor is what they all share
+LEADING_ANCHOR_MIN_FILES = 3        # with fewer, barcode bases the files happen to share cannot be told from the anchor
 
 
 def detect_leading_anchor(fastqs: Sequence[Path], tag_prefixes: Set[str], sample_reads: int = LEADING_ANCHOR_SAMPLE) -> Dict[str, object]:
     """Do these FASTQs look like a raw delivery, with a constant sequence in
     front of every amplicon?  A read is *anchored* when a panel tag begins at
     its first base and *shifted* when a panel tag begins further in; the
-    bases before a shifted tag are barcode plus common sequence, and the
-    anchor is the suffix that at least 90% of those prefixes share.  Reads
-    are sampled from several files because an inline barcode is constant
-    within a sample and must not be mistaken for the common sequence."""
+    bases before a shifted tag are an inline barcode plus the common
+    sequence.  The barcode is constant within a file and differs between
+    files, in length too, so each file gives one prefix, the most common
+    among its shifted reads, and the anchor is the longest suffix those
+    prefixes share.  With a single file that is the whole prefix, barcode
+    included (``anchor_files`` says how many files defined the anchor)."""
     anchored = shifted = sampled = 0
-    prefixes: List[str] = []
     offsets: Counter = Counter()
+    file_prefixes: List[Tuple[str, int]] = []   # per file: its prefix, and the shifted reads behind it
+    file_offsets: List[int] = []
     search = LEADING_ANCHOR_PREFIX + LEADING_ANCHOR_SEARCH + 20
     # Spread the sample across the run: neighbouring files often share a
     # plate and part of their barcode, which must not be read as anchor.
@@ -1996,6 +2468,8 @@ def detect_leading_anchor(fastqs: Sequence[Path], tag_prefixes: Set[str], sample
     per_file = max(1, sample_reads // max(1, len(files)))
     for fastq in files:
         taken = 0
+        prefixes: Counter = Counter()
+        reads: List[str] = []
         for sequence, _quality in fastq_records(Path(fastq)):
             sampled += 1
             taken += 1
@@ -2005,42 +2479,59 @@ def detect_leading_anchor(fastqs: Sequence[Path], tag_prefixes: Set[str], sample
                 for offset in range(1, min(len(sequence) - LEADING_ANCHOR_PREFIX, search)):
                     if sequence[offset:offset + LEADING_ANCHOR_PREFIX] in tag_prefixes:
                         shifted += 1
-                        prefixes.append(sequence[:offset])
+                        prefixes[sequence[:offset]] += 1
+                        reads.append(sequence)
                         offsets[offset] += 1
                         break
             if taken >= per_file:
                 break
+        # The file's prefix is its most common one, seen at least twice.
+        # That sets aside sequencing errors, and a tag found a base or two
+        # early: a candidate window that happens to begin with the last
+        # bases of the anchor (chance 1 in 4 per base).
+        prefix, count = prefixes.most_common(1)[0] if prefixes else ("", 0)
+        if count < 2:
+            continue
+        file_offsets.append(len(prefix))
+        # A file that mixes barcodes has no prefix of its own: shorten the
+        # most common one until 90% of its shifted reads would be cut by it,
+        # which leaves what those barcodes share.
+        while prefix and sum(read.find(prefix, 0, len(prefix) + LEADING_ANCHOR_SEARCH) >= 0 for read in reads) < 0.9 * len(reads):
+            prefix = prefix[1:]
+        if len(prefix) >= LEADING_ANCHOR_MIN_LENGTH:
+            file_prefixes.append((prefix, len(reads)))
     anchor = ""
+    agreeing: List[str] = []
+    if file_prefixes:
+        # Files holding 90% of the shifted reads must end in the same bases,
+        # so one failed sample does not hide the anchor.  Among the files that
+        # do, every one must agree on each further base: a base that even one
+        # of them lacks is barcode, and an anchor that kept it would lose
+        # every read of the samples without it.
+        endings: Counter = Counter()
+        for prefix, reads_behind in file_prefixes:
+            endings[prefix[-LEADING_ANCHOR_MIN_LENGTH:]] += reads_behind
+        ending, support = endings.most_common(1)[0]
+        if support >= 0.9 * sum(endings.values()):
+            agreeing = [prefix for prefix, _reads_behind in file_prefixes if prefix.endswith(ending)]
+            anchor = os.path.commonprefix([prefix[::-1] for prefix in agreeing])[::-1]
     modal_offset = offsets.most_common(1)[0][0] if offsets else None
-    if prefixes:
-        # The amplicon starts at the modal offset; a tag found a base or two
-        # earlier is a candidate window that happens to begin with the same
-        # base as the prefix (chance 1 in 4 per base), so only prefixes of
-        # the modal length define the anchor.
-        modal_prefixes = [prefix for prefix in prefixes if len(prefix) == modal_offset]
-        length = 1
-        while modal_prefixes and length <= modal_offset:
-            suffix, count = Counter(prefix[-length:] for prefix in modal_prefixes).most_common(1)[0]
-            if count < 0.9 * len(modal_prefixes):
-                break
-            anchor = suffix
-            length += 1
-    if len(anchor) < LEADING_ANCHOR_MIN_LENGTH:
-        anchor = ""
     return {
         "fastqs": [str(fastq) for fastq in files],
         "reads_sampled": sampled,
         "anchored_rate": anchored / max(1, sampled),
         "shifted_rate": shifted / max(1, sampled),
         "offset": modal_offset,
+        "offsets": (min(file_offsets), max(file_offsets)) if file_offsets else None,
         "anchor": anchor,
+        "anchor_files": len(agreeing),
     }
 
 
 def resolve_leading_anchor(args: argparse.Namespace, fastqs: Sequence[Path], tag_prefixes: Set[str], command: str) -> str:
     """Settle ``--leading-anchor`` before any read pass: an explicit sequence
-    is used as given; ``auto`` detects it from the first FASTQ; with no
-    option the first FASTQ is still checked, and a run that would assign
+    is used as given; ``auto`` detects it from a sample of the FASTQs; with
+    no option the same sample is still checked, and a run that would assign
     almost nothing because the reads carry a constant prefix stops and names
     the anchor to use, rather than producing an empty table."""
     value = getattr(args, "leading_anchor", None)
@@ -2051,6 +2542,13 @@ def resolve_leading_anchor(args: argparse.Namespace, fastqs: Sequence[Path], tag
     report = detect_leading_anchor([Path(fastq) for fastq in fastqs], tag_prefixes)
     where = Path(fastqs[0]).name + (f" and {len(report['fastqs']) - 1} more" if len(report["fastqs"]) > 1 else "")
     looks_raw = report["shifted_rate"] >= 0.5 and report["anchored_rate"] < 0.05 and report["anchor"]
+    # Barcodes differ in length, so the tag starts at a range of offsets.
+    low, high = report["offsets"] or (report["offset"], report["offset"])
+    tag_start = f"tag start at offset {low}" + (f" to {high}" if high != low else "")
+    # From one or two files the anchor may keep barcode bases they share.
+    # It still cuts these files correctly, so it is used, and flagged.
+    few = report["anchor"] and report["anchor_files"] < LEADING_ANCHOR_MIN_FILES
+    files_behind = f"{report['anchor_files']} FASTQ{'s' if report['anchor_files'] != 1 else ''}"
     if value and value.lower() == "auto":
         if not report["anchor"] or report["shifted_rate"] < 0.5:
             raise MadcError(
@@ -2062,16 +2560,26 @@ def resolve_leading_anchor(args: argparse.Namespace, fastqs: Sequence[Path], tag
         args.leading_anchor_detected = True
         print(
             f"{command}: leading anchor {report['anchor']} detected in {where} "
-            f"(tag start at offset {report['offset']} in {report['shifted_rate']:.0%} of {report['reads_sampled']} reads)",
+            f"({tag_start}, in {report['shifted_rate']:.0%} of {report['reads_sampled']} reads)",
             file=sys.stderr,
         )
+        if few:
+            print(
+                f"warning: the leading anchor was detected from {files_behind}, too few to tell the common sequence "
+                "from the sample barcode in front of it; it fits these reads, but do not reuse it for other samples",
+                file=sys.stderr,
+            )
         return report["anchor"]
     if looks_raw:
+        caution = (
+            f"; with {files_behind} that prefix may include the sample barcode, so it fits these files only"
+            if few else ""
+        )
         raise MadcError(
-            f"{command}: {where} looks like a raw delivery: {report['shifted_rate']:.0%} of the first "
-            f"{report['reads_sampled']} reads carry a panel tag after a constant prefix ending in {report['anchor']} "
-            f"(tag start at offset {report['offset']}), and {report['anchored_rate']:.0%} start with one; rerun with "
-            f"--leading-anchor {report['anchor']} (or --leading-anchor auto)"
+            f"{command}: {where} looks like a raw delivery: {report['shifted_rate']:.0%} of "
+            f"{report['reads_sampled']} sampled reads carry a panel tag after a constant prefix ending in {report['anchor']} "
+            f"({tag_start}), and {report['anchored_rate']:.0%} start with one; rerun with "
+            f"--leading-anchor {report['anchor']} (or --leading-anchor auto){caution}"
         )
     return ""
 
@@ -2128,7 +2636,20 @@ def _load_cache(path: Path, sample: Sample, source_stat: os.stat_result) -> Opti
         # invalidates its cache without any content hashing on the hot path.
         if payload["source_size"] != source_stat.st_size or payload["source_mtime_ns"] != source_stat.st_mtime_ns:
             return None
-        counts = {(int(marker), sequence): int(count) for marker, sequence, count in payload["counts"]}
+        # A counts entry is [marker, tag, reads], followed by [bases, reads] for each continuation kept.
+        counts = {(int(marker), sequence): int(count) for marker, sequence, count, *_ in payload["counts"]}
+        continuations = {
+            (int(marker), sequence): [(bases, int(reads)) for bases, reads in kept]
+            for marker, sequence, _, *kept in payload["counts"]
+            if kept
+        }
+        continuation_residuals = {
+            (int(marker), sequence): [
+                (prefix, int(read_length), int(reads)) for prefix, read_length, reads in entries
+            ]
+            for marker, sequence, *entries in payload.get("continuation_residuals", ())
+            if entries
+        }
         quality_support = {
             (int(marker), sequence): tuple(int(value) for value in values)
             for marker, sequence, *values in payload["quality_support"]
@@ -2149,19 +2670,26 @@ def _load_cache(path: Path, sample: Sample, source_stat: os.stat_result) -> Opti
             partial_quality_support=partial_quality_support,
             qc=payload["qc"],
             cache_hit=True,
+            continuations=continuations,
+            continuation_residuals=continuation_residuals,
         )
     except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
         return None
 
 
-def _write_cache(path: Path, result: SampleResult, source_stat: os.stat_result) -> None:
+def _write_cache(
+    path: Path, result: SampleResult, source_stat: os.stat_result, gzip_level: int = GZIP_LEVEL_DEFAULT
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
-    payload = {
+    payload: Dict[str, object] = {
         "source_size": source_stat.st_size,
         "source_mtime_ns": source_stat.st_mtime_ns,
         "qc": result.qc,
-        "counts": [[marker, sequence, count] for (marker, sequence), count in result.counts.items()],
+        "counts": [
+            [marker, sequence, count, *result.continuations.get((marker, sequence), ())]
+            for (marker, sequence), count in result.counts.items()
+        ],
         "quality_support": [
             [marker, sequence, *values]
             for (marker, sequence), values in result.quality_support.items()
@@ -2175,18 +2703,147 @@ def _write_cache(path: Path, result: SampleResult, source_stat: os.stat_result) 
             for (marker, sequence), values in result.partial_quality_support.items()
         ],
     }
-    with gzip.open(temporary, "wt") as handle:
+    if result.continuation_residuals:
+        payload["continuation_residuals"] = [
+            [marker, sequence, *entries]
+            for (marker, sequence), entries in result.continuation_residuals.items()
+        ]
+    with gzip.open(temporary, "wt", compresslevel=gzip_level) as handle:
         json.dump(payload, handle, separators=(",", ":"))
     temporary.replace(path)
 
 
-def select_marker(
+def same_tag_window(a: Locus, b: Locus) -> bool:
+    """Do two markers read the same tag window of one amplicon?
+
+    True when their Ref tags have the same length and are IUPAC-compatible
+    at every position other than the two markers' own variant positions.  That
+    is what a DArTag tile looks like: tiles share a left primer (or one
+    primer extends the other), and each tile's tag carries the neighbouring
+    tiles' SNPs as ambiguity codes, so every read from the amplicon fits each
+    tile's tags equally well.  normalize-reads tiles excise different
+    windows of their locus and never pass.
+    """
+    if a.index == b.index or len(a.ref_tag) != len(b.ref_tag):
+        return False
+    exempt = (a.variant_pos, b.variant_pos)
+    return all(
+        position in exempt or bases_compatible(left, right)
+        for position, (left, right) in enumerate(zip(a.ref_tag, b.ref_tag))
+    )
+
+
+def _declared_locus_groups(loci: Sequence[Locus]) -> Dict[int, str]:
+    """Effective declared LocusGroup per marker index (empty string when undeclared).
+
+    ``write_reference_tags`` leaves ``LocusGroup`` blank when a group's leader
+    marker shares its name with the group (``Locus.group`` restores it).  A
+    marker is therefore declared in ``locus.group`` whenever its ``locus_group``
+    cell is set or another marker in the panel names ``locus.marker`` as its
+    ``locus_group``.
+    """
+    named = {locus.locus_group for locus in loci if locus.locus_group}
+    return {
+        locus.index: (locus.group if (locus.locus_group or locus.marker in named) else "")
+        for locus in loci
+    }
+
+
+def tile_families(loci: Sequence[Locus], mode: str = "auto") -> Tuple[Tuple[int, ...], ...]:
+    """Markers whose reads ``generate`` credits together (``--tile-groups``).
+
+    Two markers are linked when they read the same tag window
+    (``same_tag_window``) and one's primer matches the start of the other's
+    tag, so one read reaches both; a family is a connected set of links.
+    ``declared`` links only markers that share a ``LocusGroup``; ``auto``
+    also links undeclared markers, but never two
+    markers declared in different groups (including through an undeclared
+    bridge); ``off`` links none.  Families are sorted tuples of marker
+    indices, members of two or more only.
+    """
+    if mode == "off":
+        return ()
+    primer_index = PrimerIndex(loci)
+    declared_of = _declared_locus_groups(loci)
+
+    def build_components(allowed: Set[int], declared_only: bool) -> List[List[int]]:
+        parent = {index: index for index in allowed}
+
+        def root(index: int) -> int:
+            while parent[index] != index:
+                parent[index] = parent[parent[index]]
+                index = parent[index]
+            return index
+
+        for index in sorted(allowed):
+            locus = loci[index]
+            left_group = declared_of[index]
+            for other in primer_index.match(locus.ref_tag):
+                if other not in parent:
+                    continue
+                right_group = declared_of[other]
+                same_declared = bool(left_group) and left_group == right_group
+                conflicting = bool(left_group and right_group) and not same_declared
+                if not (same_declared or (not declared_only and not conflicting)):
+                    continue
+                if same_tag_window(locus, loci[other]):
+                    parent[root(other)] = root(index)
+        grouped: Dict[int, List[int]] = defaultdict(list)
+        for index in sorted(allowed):
+            grouped[root(index)].append(index)
+        return [group for group in grouped.values() if len(group) > 1]
+
+    components = build_components(set(range(len(loci))), declared_only=(mode == "declared"))
+    if mode == "auto":
+        resolved: List[List[int]] = []
+        for group in components:
+            groups_present = {declared_of[index] for index in group if declared_of[index]}
+            if len(groups_present) <= 1:
+                resolved.append(group)
+            else:
+                # An undeclared marker bridged two declared groups: keep only declared links.
+                resolved.extend(build_components(set(group), declared_only=True))
+        components = resolved
+    return tuple(sorted(tuple(group) for group in components))
+
+
+@functools.lru_cache(maxsize=16384)
+def _tags_apart(ref_tag: str, alt_tag: str) -> int:
+    """Positions at which two tags of one length hold another character."""
+    return sum(1 for a, b in zip(ref_tag, alt_tag) if a != b)
+
+
+def _gapped_edits(tag: str, locus: Locus, max_mismatches: int, gap_band: int) -> Optional[int]:
+    """Fewest edits of an accepted gapped reading of ``tag`` against the locus's
+    Ref or Alt tag, or ``None`` when neither reading is believed."""
+    best: Optional[int] = None
+    ref_bound: Optional[int] = None
+    for template in (locus.ref_tag, locus.alt_tag):
+        if len(template) != len(tag):
+            continue
+        if ref_bound is not None and ref_bound - _tags_apart(locus.ref_tag, locus.alt_tag) > max_mismatches:
+            continue   # each base the two tags differ at moves the bound by one at most, so the Alt tag's is over the budget too
+        bound = gapped_prescreen(tag, template, gap_band, max_mismatches)
+        if ref_bound is None:
+            ref_bound = bound
+        if bound > max_mismatches:
+            continue
+        edits, substitutions, gap_bases, gap_events, _, _ = gapped_stats(tag, template, gap_band)
+        if edits > max_mismatches or not gapped_explanation_ok(substitutions, gap_bases, gap_events):
+            continue
+        if best is None or edits < best:
+            best = edits
+    return best
+
+
+def select_markers(
     tag: str,
     candidates: Sequence[int],
     loci: Sequence[Locus],
     max_mismatches: int,
     gap_band: int = 0,
-) -> Tuple[Optional[int], str]:
+    family_of: Optional[Mapping[int, Tuple[int, ...]]] = None,
+) -> Tuple[Tuple[int, ...], str]:
     """Resolve primer candidates by identity to the available tag prefix.
 
     Substitution-only identity decides first and is never overturned.  When
@@ -2199,7 +2856,16 @@ def select_marker(
     (few substitutions, few gap events); a co-amplified paralog reaches the
     budget through many substitutions and stays off-target.  A cheap exact
     lower bound (``gapped_prescreen``) skips the alignment for hopeless tags.
+
+    The best-fitting marker takes the read alone, and a tie is dropped as
+    ambiguous.  The exception is a tie in which every marker belongs to one
+    tile family (``family_of``, from ``tile_families``).  Tiles read one
+    amplicon, so the read is then credited to every family member it fits
+    within the budget (substitution-only, or by one gapped reading), as
+    running each tile in a panel of its own would.  A tie that crosses
+    families stays ambiguous.
     """
+    family_of = family_of or {}
     scored = []
     for marker_index in candidates:
         locus = loci[marker_index]
@@ -2212,34 +2878,69 @@ def select_marker(
             )
         scored.append((distance, marker_index))
     scored.sort()
+
+    def credited(ranked: Sequence[Tuple[int, int]]) -> Optional[Tuple[int, ...]]:
+        best_distance, best_marker = ranked[0]
+        family = family_of.get(best_marker, (best_marker,))
+        if any(distance == best_distance and marker not in family for distance, marker in ranked):
+            return None
+        if len(family) == 1:
+            return (best_marker,)
+        members = [marker for distance, marker in ranked if marker in family and distance <= max_mismatches]
+        if gap_band > 0:
+            fitted = set(members)
+            members += [
+                marker for _, marker in ranked
+                if marker in family and marker not in fitted
+                and _gapped_edits(tag, loci[marker], max_mismatches, gap_band) is not None
+            ]
+        return tuple(sorted(members))
+
     if scored and scored[0][0] <= max_mismatches:
-        if len(scored) > 1 and scored[0][0] == scored[1][0]:
-            return None, "ambiguous"
-        return scored[0][1], "assigned"
+        markers = credited(scored)
+        return (markers, "assigned") if markers else ((), "ambiguous")
     if gap_band <= 0 or not scored:
-        return None, "offtarget"
+        return (), "offtarget"
     gapped = []
     for marker_index in candidates:
-        locus = loci[marker_index]
-        best: Optional[int] = None
-        for template in (locus.ref_tag, locus.alt_tag):
-            if len(template) != len(tag):
-                continue
-            if gapped_prescreen(tag, template, gap_band) > max_mismatches:
-                continue
-            edits, substitutions, gap_bases, gap_events, _, _ = gapped_stats(tag, template, gap_band)
-            if edits > max_mismatches or not gapped_explanation_ok(substitutions, gap_bases, gap_events):
-                continue
-            if best is None or edits < best:
-                best = edits
-        if best is not None:
-            gapped.append((best, marker_index))
+        edits = _gapped_edits(tag, loci[marker_index], max_mismatches, gap_band)
+        if edits is not None:
+            gapped.append((edits, marker_index))
     gapped.sort()
     if not gapped:
-        return None, "offtarget"
-    if len(gapped) > 1 and gapped[0][0] == gapped[1][0]:
-        return None, "ambiguous"
-    return gapped[0][1], "assigned_gapped"
+        return (), "offtarget"
+    markers = credited(gapped)
+    return (markers, "assigned_gapped") if markers else ((), "ambiguous")
+
+
+def select_marker(
+    tag: str,
+    candidates: Sequence[int],
+    loci: Sequence[Locus],
+    max_mismatches: int,
+    gap_band: int = 0,
+) -> Tuple[Optional[int], str]:
+    """``select_markers`` without tile families: the one marker a read goes to, or
+    ``None`` with the reason it went nowhere."""
+    markers, status = select_markers(tag, candidates, loci, max_mismatches, gap_band)
+    return (markers[0] if markers else None), status
+
+
+def _n_tag_fits(stretches: Sequence[str], sequence: str) -> bool:
+    """Whether a tag fits a sequence of A, C, G and T only, given the tag's stretches between its N's.
+
+    The same answer as ``compatible_mismatches(tag, sequence, 0) == 0`` for a
+    tag whose only ambiguity code is N: an N fits any base, and every other
+    base must be equal.  The tag and the sequence must have one length, which
+    the caller checks.
+    """
+    start = 0
+    for stretch in stretches:
+        end = start + len(stretch)
+        if stretch != sequence[start:end]:
+            return False
+        start = end + 1
+    return True
 
 
 def resolve_n_tags(
@@ -2268,12 +2969,24 @@ def resolve_n_tags(
     for marker_index, sequence in counts:
         if "N" not in sequence:
             concrete_by_marker[marker_index].append(sequence)
+    # Per marker, the sequences an N tag may go to: those of A, C, G and T only, which
+    # _n_tag_fits compares in stretches, and any other N-free ones, compared base by base.
+    pools: Dict[int, Tuple[List[str], List[str]]] = {}
     for marker_index, tag in n_keys:
-        locus = loci[marker_index]
-        pool = set(concrete_by_marker[marker_index]) | {
-            tag_ for tag_ in (locus.ref_tag, locus.alt_tag) if _CONCRETE.issuperset(tag_)
-        }
-        matches = [s for s in pool if len(s) == len(tag) and compatible_mismatches(tag, s, 0) == 0]
+        if marker_index not in pools:
+            locus = loci[marker_index]
+            pool = set(concrete_by_marker[marker_index]) | {
+                tag_ for tag_ in (locus.ref_tag, locus.alt_tag) if _CONCRETE.issuperset(tag_)
+            }
+            plain = [s for s in pool if _CONCRETE.issuperset(s)]
+            pools[marker_index] = (plain, [s for s in pool if not _CONCRETE.issuperset(s)])
+        plain, coded = pools[marker_index]
+        stretches = tag.split("N")
+        if all(_CONCRETE.issuperset(stretch) for stretch in stretches):
+            matches = [s for s in plain if len(s) == len(tag) and _n_tag_fits(stretches, s)]
+        else:   # the tag holds another ambiguity code as well
+            matches = [s for s in plain if len(s) == len(tag) and compatible_mismatches(tag, s, 0) == 0]
+        matches += [s for s in coded if len(s) == len(tag) and compatible_mismatches(tag, s, 0) == 0]
         count = counts.pop((marker_index, tag))
         support = quality_support.pop((marker_index, tag), None)
         if len(matches) == 1:
@@ -2300,12 +3013,152 @@ def add_quality_support(
             support[key][quality_index] += 1
 
 
+def keeps_continuation(locus: Locus, tag: str, gap_band: int) -> bool:
+    """Whether the read pass keeps the bases that follow ``tag`` in its reads.
+
+    Only row_decision uses them, and only for a row whose target lies in
+    an unresolved end.  It compares such a row with the two canonical tags,
+    so theirs are kept too."""
+    if gap_band <= 0:
+        return False
+    return tag in (locus.ref_tag, locus.alt_tag) or _target_unread(
+        locus, _row_decision(locus.ref_tag, locus.alt_tag, tag, gap_band, GAP_VERIFIED_SUFFIX, False)
+    )
+
+
+def _reached_length(reads_by_length: Counter) -> int:
+    """Longest continuation length reached by CONTINUATION_REACHED_BY of reads."""
+    all_reads = sum(reads_by_length.values())
+    if not all_reads:
+        return 0
+    reaching = 0
+    for candidate in sorted(reads_by_length, reverse=True):
+        reaching += reads_by_length[candidate]
+        if reaching >= CONTINUATION_REACHED_BY * all_reads:
+            return candidate
+    return 0
+
+
+def pooled_continuations(results: Sequence[SampleResult]) -> Tuple[Dict[int, Dict[str, str]], int]:
+    """What follows each tag across the cohort: ``({marker index: {tag: bases}}, length)``.
+
+    Reads end at different places, so one continuation arrives at several
+    lengths.  Each tag's continuations are cut to the longest length that
+    CONTINUATION_REACHED_BY of that tag's reads reach, so unrelated markers or
+    longer-read tags never drop a shorter-read tag's continuation; reads that
+    stop short of that length are left out.  A tag has a continuation when its
+    commonest sequence has CONTINUATION_MIN_READS reads and
+    CONTINUATION_MIN_SHARE of all continuation-bearing reads of that tag at
+    that length (including ``continuation_residuals``, which preserve both
+    read length and any shared prefix of at least GAP_VERIFIED_SUFFIX bases
+    with a kept continuation).  The returned ``length`` is the cohort-wide
+    length for QC reporting.
+    """
+    found: Dict[Tuple[int, str], Counter] = defaultdict(Counter)
+    residuals: Dict[Tuple[int, str], List[Tuple[str, int, int]]] = defaultdict(list)
+    lengths_by_key: Dict[Tuple[int, str], Counter] = defaultdict(Counter)
+    all_lengths: Counter = Counter()
+    for result in results:
+        for key, kept in result.continuations.items():
+            for bases, reads in kept:
+                found[key][bases] += reads
+                lengths_by_key[key][len(bases)] += reads
+                all_lengths[len(bases)] += reads
+        for key, entries in result.continuation_residuals.items():
+            for prefix, read_length, reads in entries:
+                residuals[key].append((prefix, read_length, reads))
+                lengths_by_key[key][read_length] += reads
+                all_lengths[read_length] += reads
+    pooled: Dict[int, Dict[str, str]] = defaultdict(dict)
+    for (marker_index, tag), counts in found.items():
+        key = (marker_index, tag)
+        tag_length = _reached_length(lengths_by_key[key])
+        if not tag_length:
+            continue
+        at_length: Counter = Counter()
+        total_at_length = 0
+        for bases, reads in counts.items():
+            if len(bases) >= tag_length:
+                total_at_length += reads
+                at_length[bases[:tag_length]] += reads
+        for prefix, read_length, reads in residuals.get(key, ()):
+            if read_length >= tag_length:
+                total_at_length += reads
+                if len(prefix) >= tag_length:
+                    at_length[prefix[:tag_length]] += reads
+        if not at_length:
+            continue
+        bases, reads = at_length.most_common(1)[0]
+        if reads >= CONTINUATION_MIN_READS and reads >= CONTINUATION_MIN_SHARE * total_at_length:
+            pooled[marker_index][tag] = bases
+    return dict(pooled), _reached_length(all_lengths)
+
+
+def _shared_prefix_length(a: str, b: str) -> int:
+    limit = min(len(a), len(b))
+    for index in range(limit):
+        if a[index] != b[index]:
+            return index
+    return limit
+
+
+def _compact_continuations(found: Counter) -> Tuple[List[Tuple[str, int]], List[Tuple[str, int, int]]]:
+    """Collapse prefix-compatible length variants into families, keep the top
+    CONTINUATIONS_KEPT families with all their exact lengths, and summarize
+    remaining sequences as ``(shared_prefix, read_length, reads)`` residuals.
+
+    Keeping all length variants of each kept family prevents one biological
+    sequence arriving at several read lengths from overflowing the cap.
+    Recording the longest shared prefix (>= GAP_VERIFIED_SUFFIX) for residual
+    reads ensures sequences that agree through the pooled length (e.g. noisy
+    3' poly-G tails past the read end) still count toward their sequence while
+    keeping exact denominators at every length.
+    """
+    families: List[List] = []   # [longest_representative, Counter({length: reads})]
+    for bases, reads in sorted(found.items(), key=lambda item: (-item[1], -len(item[0]), item[0])):
+        for family in families:
+            rep = family[0]
+            if rep.startswith(bases) or bases.startswith(rep):
+                if len(bases) > len(rep):
+                    family[0] = bases
+                family[1][len(bases)] += reads
+                break
+        else:
+            families.append([bases, Counter({len(bases): reads})])
+    families.sort(key=lambda fam: (-sum(fam[1].values()), -len(fam[0]), fam[0]))
+    kept_families = families[:CONTINUATIONS_KEPT]
+    reps = [rep for rep, _ in kept_families]
+    kept = [
+        (rep[:length], reads)
+        for rep, lengths in kept_families
+        for length, reads in sorted(lengths.items(), reverse=True)
+    ]
+    residual_counts: Counter = Counter()
+    for rep_other, lengths_other in families[CONTINUATIONS_KEPT:]:
+        best_prefix = ""
+        for rep in reps:
+            shared = _shared_prefix_length(rep_other, rep)
+            if shared >= GAP_VERIFIED_SUFFIX and shared > len(best_prefix):
+                best_prefix = rep[:shared]
+        for read_length, reads in lengths_other.items():
+            prefix = best_prefix[:read_length] if len(best_prefix) >= GAP_VERIFIED_SUFFIX else ""
+            if len(prefix) < GAP_VERIFIED_SUFFIX:
+                prefix = ""
+            residual_counts[(prefix, read_length)] += reads
+    residuals = [
+        (prefix, read_length, reads)
+        for (prefix, read_length), reads in sorted(residual_counts.items())
+    ]
+    return kept, residuals
+
+
 def process_sample(
     sample: Sample,
     loci: Sequence[Locus],
     primer_index: PrimerIndex,
     settings: AssignmentSettings,
     cache_path: Optional[Path] = None,
+    cache_gzip_level: int = GZIP_LEVEL_DEFAULT,
 ) -> SampleResult:
     """Stage 2: stream one sample's FASTQ into exact per-sequence tag counts.
 
@@ -2313,13 +3166,23 @@ def process_sample(
     accepted for exactly one locus when its tag lies within the identity
     envelope of that locus's Ref/Alt tags, or — when every candidate rejects
     it and ``settings.gap_band`` is positive — under one gapped reading within the
-    same edit budget (``select_marker``); ambiguous reads are dropped rather
-    than guessed.  Tags carrying an N are resolved at the end of the sample
+    same edit budget (``select_markers``); ambiguous reads are dropped rather
+    than guessed.  The one exception is a tile family
+    (``settings.tile_families``): a read that fits several tiles of one
+    amplicon is credited to each of them, ``reads_assigned`` still counts it
+    once, and the credits beyond the first are counted in
+    ``tile_extra_credits`` (``partial_tile_extra_credits`` for reads shorter
+    than the tag).  Tags carrying an N are resolved at the end of the sample
     (``resolve_n_tags``) and never counted as haplotypes of their own.
     Alongside each count, a per-threshold vector of
     whole-tag-clean read tallies is kept so quality thresholds can change
     later without touching the FASTQs again.  Reads shorter than the tag are
     collected separately for the optional partial-read stage.
+
+    A read longer than the tag also shows what follows it.  For the tags
+    row_decision can use that for (keeps_continuation), those continuations
+    are counted once the sample has CONTINUATION_MIN_READS reads of the tag,
+    the earlier ones included, so the order of the reads changes nothing.
     """
     fastq_path = Path(sample.fastq)
     source_stat = fastq_path.stat()
@@ -2340,18 +3203,25 @@ def process_sample(
     # Amplicon reads repeat heavily, so the (deterministic) assignment decision
     # is memoized per unique sequence once a primer candidate list was found;
     # primer-less reads fail the trie walk cheaply and are not worth storing.
-    full_decisions: Dict[str, Tuple[Optional[int], str]] = {}
-    partial_decisions: Dict[str, Tuple[Optional[int], str]] = {}
+    full_decisions: Dict[str, Tuple[Tuple[int, ...], str]] = {}
+    partial_decisions: Dict[str, Tuple[Tuple[int, ...], str]] = {}
+    continuations: Dict[Tuple[int, str], Counter] = defaultdict(Counter)
+    pending_continuations: Dict[str, List[str]] = {}  # first two continuations buffered per tag until read #3
+    keepers: Dict[str, Tuple[int, ...]] = {}   # per tag, the markers that keep its continuation
+    family_of = {member: family for family in settings.tile_families for member in family}
     for sequence, quality in fastq_records(fastq_path):
         qc["reads_total"] += 1
         if settings.leading_anchor:
             # Raw deliveries that keep the library's common sequence in front
             # of the amplicon: the read starts where that anchor ends.
-            cut = sequence.find(settings.leading_anchor, 0, len(settings.leading_anchor) + LEADING_ANCHOR_SEARCH)
+            cut, anchor_mismatches = locate_leading_anchor(
+                sequence, settings.leading_anchor, settings.leading_anchor_mismatches
+            )
             if cut < 0:
                 qc["reads_no_leading_anchor"] += 1
                 continue
-            cut += len(settings.leading_anchor)
+            if anchor_mismatches:
+                qc["reads_leading_anchor_mismatch"] += 1
             sequence, quality = sequence[cut:], quality[cut:]
         if len(sequence) < settings.tag_length:
             if settings.partial_min_length <= 0 or len(sequence) < settings.partial_min_length:
@@ -2366,21 +3236,19 @@ def process_sample(
                 partial_max_mismatches = math.floor(
                     settings.max_offtarget_mismatches * len(sequence) / settings.tag_length
                 )
-                marker_index, status = select_marker(
-                    sequence, candidates, loci, partial_max_mismatches
+                markers, status = select_markers(
+                    sequence, candidates, loci, partial_max_mismatches, family_of=family_of
                 )
-                decision = (
-                    marker_index,
-                    "reads_partial" if marker_index is not None else f"reads_partial_{status}",
-                )
+                decision = (markers, "reads_partial" if markers else f"reads_partial_{status}")
                 partial_decisions[sequence] = decision
-            marker_index, qc_key = decision
+            markers, qc_key = decision
             qc[qc_key] += 1
-            if marker_index is None:
-                continue
-            key = (marker_index, sequence)
-            partial_counts[key] += 1
-            add_quality_support(partial_quality_support, key, quality)
+            if len(markers) > 1:
+                qc["partial_tile_extra_credits"] += len(markers) - 1
+            for marker_index in markers:
+                key = (marker_index, sequence)
+                partial_counts[key] += 1
+                add_quality_support(partial_quality_support, key, quality)
             continue
         tag = sequence[:settings.tag_length]
         decision = full_decisions.get(tag)
@@ -2389,23 +3257,58 @@ def process_sample(
             if not candidates:
                 qc["reads_no_primer"] += 1
                 continue
-            marker_index, status = select_marker(tag, candidates, loci, settings.max_offtarget_mismatches, settings.gap_band)
-            decision = (marker_index, status)
+            decision = select_markers(
+                tag, candidates, loci, settings.max_offtarget_mismatches, settings.gap_band, family_of
+            )
             full_decisions[tag] = decision
-        marker_index, status = decision
-        if marker_index is None:
+        markers, status = decision
+        if not markers:
             qc[f"reads_{status}"] += 1
             continue
         qc["reads_assigned"] += 1
         if status == "assigned_gapped":
             qc["reads_assigned_gapped"] += 1
-        key = (marker_index, tag)
-        exact_counts[key] += 1
-        add_quality_support(exact_quality_support, key, quality[:settings.tag_length])
+        if len(markers) > 1:
+            qc["tile_extra_credits"] += len(markers) - 1
+        for marker_index in markers:
+            key = (marker_index, tag)
+            exact_counts[key] += 1
+            add_quality_support(exact_quality_support, key, quality[:settings.tag_length])
+        # Buffer a tag's first two continuations and decide whether to keep them only at read #3:
+        # singleton/doubleton error tags pay no alignment cost, while real tags keep all reads.
+        if settings.gap_band > 0:
+            continuation = sequence[settings.tag_length : settings.tag_length + CONTINUATION_BASES]
+            if len(continuation) >= GAP_VERIFIED_SUFFIX:
+                seen = exact_counts[(markers[0], tag)]
+                if seen < CONTINUATION_MIN_READS:
+                    pending_continuations.setdefault(tag, []).append(continuation)
+                else:
+                    if tag not in keepers:
+                        keepers[tag] = tuple(
+                            marker_index for marker_index in markers
+                            if keeps_continuation(loci[marker_index], tag, settings.gap_band)
+                        )
+                        buffered = pending_continuations.pop(tag, ())
+                        for marker_index in keepers[tag]:
+                            for earlier in buffered:
+                                continuations[(marker_index, tag)][earlier] += 1
+                    for marker_index in keepers[tag]:
+                        continuations[(marker_index, tag)][continuation] += 1
 
     resolve_n_tags(exact_counts, exact_quality_support, loci, qc)
     qc["unique_full_tags_raw"] = len(exact_counts)
     qc["unique_partial_tags_raw"] = len(partial_counts)
+    # A tag with an N is counted under the tag it resolves to and keeps no continuation.
+    kept_continuations: Dict[Tuple[int, str], List[Tuple[str, int]]] = {}
+    continuation_residuals: Dict[Tuple[int, str], List[Tuple[str, int, int]]] = {}
+    for key, found in continuations.items():
+        if key not in exact_counts:
+            continue
+        kept, residuals = _compact_continuations(found)
+        if kept:
+            kept_continuations[key] = kept
+        if residuals:
+            continuation_residuals[key] = residuals
     result = SampleResult(
         sample=sample,
         counts=dict(exact_counts),
@@ -2416,14 +3319,27 @@ def process_sample(
         },
         qc=dict(qc),
         cache_hit=False,
+        continuations=kept_continuations,
+        continuation_residuals=continuation_residuals,
     )
     if cache_path is not None:
-        _write_cache(cache_path, result, source_stat)
+        _write_cache(cache_path, result, source_stat, cache_gzip_level)
     return result
 
 
 def _process_sample_worker(arguments):
-    return process_sample(*arguments)
+    """One sample's read pass, as ``_assign_samples`` hands it out.
+
+    The last argument says whether the caller reads the quality tallies.
+    Only the quality route does.  They are counted and cached either way,
+    but a result that crosses back without them is about a third smaller,
+    and the cohort's results are what the run's memory is made of.
+    """
+    *process_arguments, keep_quality = arguments
+    result = process_sample(*process_arguments)
+    if keep_quality:
+        return result
+    return dataclasses.replace(result, quality_support={}, partial_quality_support={})
 
 
 def discover_fastqs(directory: Path, pattern: str) -> List[Path]:
@@ -2604,12 +3520,37 @@ class EvidenceRule:
         return False, "failed_evidence"
 
 
+def _could_pass(
+    per_sample_counts: Sequence[Mapping[Tuple[int, str], int]], rule: EvidenceRule
+) -> Optional[Set[Tuple[int, str]]]:
+    """The sequences that can pass ``rule`` at all, or ``None`` when any sequence can.
+
+    The reproducibility and depth routes each need one sample with a set
+    number of reads, so a sequence that reaches the smaller of the two
+    numbers in no sample passes neither.  Most sequences of a cohort are
+    read errors seen once, and their evidence need not be added up.  The
+    quality route, and a rule with no route, count reads across samples:
+    any sequence can pass those.
+    """
+    if rule.quality_route_enabled or not rule.any_route_enabled:
+        return None
+    needed = min(
+        ([rule.reproducible_min_reads] if rule.reproducibility_route_enabled else [])
+        + ([rule.depth_min_reads] if rule.depth_route_enabled else [])
+    )
+    if needed <= 1:
+        return None
+    return {key for counts in per_sample_counts for key, count in counts.items() if count >= needed}
+
+
 def collect_evidence(
     per_sample_counts: Sequence[Mapping[Tuple[int, str], int]],
     per_sample_quality: Sequence[Mapping[Tuple[int, str], Sequence[int]]],
     rule: EvidenceRule,
+    only: Optional[Set[Tuple[int, str]]] = None,
 ) -> Dict[Tuple[int, str], EvidenceSupport]:
-    """Aggregate (global count, clean reads, supporting samples, max sample count) per key."""
+    """Each sequence's evidence (global count, clean reads, supporting samples, max sample count),
+    added up over the samples; with ``only``, of those sequences alone."""
     quality_index = QUALITY_THRESHOLDS.index(rule.discovery_min_quality)
     floor = rule.min_supporting_freq
     evidence: Dict[Tuple[int, str], List[int]] = defaultdict(lambda: [0, 0, 0, 0])
@@ -2619,6 +3560,8 @@ def collect_evidence(
             for (marker_index, _), count in counts.items():
                 locus_totals[marker_index] += count
         for key, count in counts.items():
+            if only is not None and key not in only:
+                continue
             entry = evidence[key]
             entry[0] += count
             if floor > 0.0 and count < floor * locus_totals[key[0]]:
@@ -2631,6 +3574,8 @@ def collect_evidence(
             if count > entry[3]:
                 entry[3] = count
         for key, values in quality.items():
+            if only is not None and key not in only:
+                continue
             if len(values) > quality_index:
                 evidence[key][1] += values[quality_index]
     return {key: EvidenceSupport(entry[0], entry[1], entry[2], entry[3]) for key, entry in evidence.items()}
@@ -2716,6 +3661,7 @@ def supported_sequences(
         [result.counts for result in sample_results],
         [result.quality_support for result in sample_results],
         rule,
+        only=_could_pass([result.counts for result in sample_results], rule),
     )
     protected: Dict[int, set[str]] = {
         locus.index: {locus.ref_tag, locus.alt_tag} for locus in loci
@@ -2804,12 +3750,11 @@ def apply_partial_reads(
     summary = Counter()
     updated = []
     for result in sample_results:
-        counts: Dict[Tuple[int, str], int] = defaultdict(int, result.counts)
-        quality_support: Dict[Tuple[int, str], List[int]] = defaultdict(
-            lambda: [0] * len(QUALITY_THRESHOLDS)
-        )
-        for key, values in result.quality_support.items():
-            quality_support[key] = list(values)
+        # The sample's own tables stand until a partial read lands in them: most
+        # samples have none, and copying every sequence of every sample is the
+        # larger part of this stage's time and memory.
+        counts = result.counts
+        quality_support = result.quality_support
         qc = Counter(result.qc)
         for key, count in result.partial_counts.items():
             destination_sequence, status = mappings[key]
@@ -2818,17 +3763,18 @@ def apply_partial_reads(
             if destination_sequence is None:
                 continue
             destination = (key[0], destination_sequence)
-            counts[destination] += count
-            for quality_index_, value in enumerate(result.partial_quality_support.get(key, ())):
-                quality_support[destination][quality_index_] += value
-        updated.append(
-            dataclasses.replace(
-                result,
-                counts=dict(counts),
-                quality_support={key: tuple(values) for key, values in quality_support.items()},
-                qc=dict(qc),
-            )
-        )
+            if counts is result.counts:
+                counts = dict(counts)
+            counts[destination] = counts.get(destination, 0) + count
+            added = result.partial_quality_support.get(key, ())
+            if added:
+                if quality_support is result.quality_support:
+                    quality_support = dict(quality_support)
+                tally = list(quality_support.get(destination) or [0] * len(QUALITY_THRESHOLDS))
+                for quality_index_, value in enumerate(added):
+                    tally[quality_index_] += value
+                quality_support[destination] = tuple(tally)
+        updated.append(dataclasses.replace(result, counts=counts, quality_support=quality_support, qc=dict(qc)))
     return updated, dict(summary)
 
 
@@ -2900,6 +3846,7 @@ def _pooled_moves(
     max_distance: int,
     alpha: float,
     gap_band: int,
+    continuations: Optional[Mapping[str, str]] = None,
 ) -> Dict[str, str]:
     """One locus of the pooled pass: the project-wide skew names a parent for
     every evidence-failing sequence, and the move is kept only when the parent
@@ -2910,7 +3857,9 @@ def _pooled_moves(
 
     def group(sequence: str) -> str:
         if sequence not in groups:
-            groups[sequence] = ALLELE_GROUP.get(classify_sequence(locus, sequence, gap_band), "other")
+            groups[sequence] = ALLELE_GROUP.get(
+                classify_sequence(locus, sequence, gap_band, continuations), "other"
+            )
         return groups[sequence]
 
     return {
@@ -2924,31 +3873,50 @@ _POOLED_STATE: Dict[str, object] = {}
 
 
 def _pooled_init(
-    loci: Sequence[Locus], protected: Mapping[int, set[str]], max_distance: int, alpha: float, gap_band: int
+    loci: Sequence[Locus],
+    protected: Mapping[int, set[str]],
+    max_distance: int,
+    alpha: float,
+    gap_band: int,
+    continuations: Mapping[int, Mapping[str, str]],
 ) -> None:
     _POOLED_STATE.clear()
-    _POOLED_STATE.update(loci=loci, protected=protected, max_distance=max_distance, alpha=alpha, gap_band=gap_band)
+    _POOLED_STATE.update(
+        loci=loci,
+        protected=protected,
+        max_distance=max_distance,
+        alpha=alpha,
+        gap_band=gap_band,
+        continuations=continuations,
+    )
 
 
 def _pooled_worker(item: Tuple[int, Dict[str, int]]) -> Tuple[int, Dict[str, str]]:
     marker_index, sequence_counts = item
     loci = _POOLED_STATE["loci"]  # type: ignore[assignment]
     protected = _POOLED_STATE["protected"]  # type: ignore[assignment]
+    continuations = _POOLED_STATE["continuations"]  # type: ignore[assignment]
     return marker_index, _pooled_moves(
         loci[marker_index], sequence_counts, protected.get(marker_index, ()),  # type: ignore[index,attr-defined]
         _POOLED_STATE["max_distance"], _POOLED_STATE["alpha"], _POOLED_STATE["gap_band"],  # type: ignore[arg-type]
+        continuations.get(marker_index),  # type: ignore[attr-defined]
     )
 
 
 def finalize_counts(
-    sample_results: Sequence[SampleResult],
+    sample_results: MutableSequence[SampleResult],
     loci: Sequence[Locus],
     denoise: DenoiseSettings,
     rule: EvidenceRule,
     gap_band: int = GAP_BAND_DEFAULT,
     jobs: int = 1,
+    release: bool = False,
 ) -> List[SampleResult]:
     """Stage 5: denoise counts while preserving every evidence-passing sequence.
+
+    With ``release`` the list given is emptied as the samples are denoised
+    (each entry becomes ``None``): the caller hands its results over and
+    keeps only what is returned.
 
     Protection is decided first, from pre-denoise evidence, so a real
     low-abundance allele cannot be absorbed by an abundant neighbor before it
@@ -2978,6 +3946,10 @@ def finalize_counts(
     protected = supported_sequences(sample_results, loci, rule)
     _stage("evidence protection")
     parallel_samples = jobs > 1 and len(sample_results) > 1
+    # A sample as read holds every sequence, read errors included, and is several
+    # times its denoised size.  With ``release`` each one is let go as soon as its
+    # denoised form is back, so the two never stand side by side for the cohort.
+    sample_denoised: List[SampleResult] = []
     if parallel_samples:
         # Each sample's pass depends only on its own counts and the shared
         # protected set, so the samples are denoised across the workers;
@@ -2986,22 +3958,26 @@ def finalize_counts(
             max_workers=jobs, initializer=_finalize_init,
             initargs=(protected, denoise.sample_distance, denoise.alpha),
         ) as executor:
-            sample_denoised = list(executor.map(_denoise_sample_worker, sample_results))
+            for index, denoised in enumerate(executor.map(_denoise_sample_worker, sample_results)):
+                sample_denoised.append(denoised)
+                if release:
+                    sample_results[index] = None
     else:
-        sample_denoised = [
-            _denoise_sample_result(
-                result,
-                protected,
-                max_distance=denoise.sample_distance,
-                alpha=denoise.alpha,
+        for index in range(len(sample_results)):
+            sample_denoised.append(
+                _denoise_sample_result(
+                    sample_results[index], protected, max_distance=denoise.sample_distance, alpha=denoise.alpha
+                )
             )
-            for result in sample_results
-        ]
+            if release:
+                sample_results[index] = None
     _stage(f"per-sample denoise ({len(sample_results)} samples, jobs={jobs if parallel_samples else 1})")
     aggregate: Dict[int, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for result in sample_denoised:
         for (marker_index, sequence), count in result.counts.items():
             aggregate[marker_index][sequence] += count
+    # Denoising leaves a sample's continuations as they were read.
+    pooled_after_tag, _ = pooled_continuations(sample_denoised) if denoise.global_distance > 0 else ({}, 0)
     moves: Dict[int, Dict[str, str]] = {}
     if jobs > 1 and len(aggregate) > 1:
         # The pooled pass is independent per locus (its aggregate, the
@@ -3009,14 +3985,14 @@ def finalize_counts(
         # over the workers; the panel and protected set travel once per worker.
         with concurrent.futures.ProcessPoolExecutor(
             max_workers=jobs, initializer=_pooled_init,
-            initargs=(loci, protected, denoise.global_distance, denoise.alpha, gap_band),
+            initargs=(loci, protected, denoise.global_distance, denoise.alpha, gap_band, pooled_after_tag),
         ) as executor:
             moves = dict(executor.map(_pooled_worker, aggregate.items(), chunksize=16))
     else:
         for marker_index, sequence_counts in aggregate.items():
             moves[marker_index] = _pooled_moves(
                 loci[marker_index], sequence_counts, protected.get(marker_index, ()),
-                denoise.global_distance, denoise.alpha, gap_band,
+                denoise.global_distance, denoise.alpha, gap_band, pooled_after_tag.get(marker_index),
             )
     finalized = []
     for result in sample_denoised:
@@ -3077,7 +4053,7 @@ def _reading(sequence: str, template: str, gap_band: int, guard: bool = True) ->
     return _reading_from_ops(sequence, template, ops, end_read, end_ref, edits)
 
 
-def marker_type_label(locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFAULT, events=None) -> str:
+def marker_type_label(locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFAULT, events=None, designed=None) -> str:
     """What a row carries beyond its canonical: '.', 'snp', 'indel' or 'both'.
 
     Derived from the row's Variants (variant_events, always against the Ref
@@ -3088,16 +4064,19 @@ def marker_type_label(locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFA
     inherited indel and the SNP.  'snp' = substitutions only, 'indel' =
     gaps only, 'both' = gaps plus substitutions, '.' = no concrete event
     beyond the canonical (the Ref row; a row that merely realises an
-    ambiguity code).  Downstream users can keep or drop undesigned indel
-    haplotypes by this label alone.  ``events`` may be passed when already
-    computed.
+    ambiguity code), 'unresolved' = the row's end is not read
+    (row_decision), whatever the row carries before it: a gap there is
+    likely but unverified.  Downstream users can keep or drop undesigned
+    indel haplotypes by this label alone.  ``events`` may be passed when already
+    computed, and ``designed`` (the Alt row's events) when the caller knows
+    more than the two tags show, as for a marker written without primers.
     """
     if sequence == locus.ref_tag:
         return "."
     if events is None:
         events = variant_events(locus, sequence, gap_band)
     if sequence != locus.alt_tag:
-        designed = Counter(_designed_events(locus.ref_tag, locus.alt_tag, gap_band))
+        designed = Counter(_designed_events(locus.ref_tag, locus.alt_tag, gap_band) if designed is None else designed)
         residual = []
         for event in events:
             if designed[event]:
@@ -3105,6 +4084,8 @@ def marker_type_label(locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFA
             else:
                 residual.append(event)
         events = residual
+    if any(event[0] == "unresolved" for event in events):
+        return "unresolved"
     kinds = {event[0] for event in events if event[0] in ("snp", "ins", "del")}
     if not kinds:
         return "."
@@ -3113,22 +4094,81 @@ def marker_type_label(locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFA
     return "both" if "snp" in kinds else "indel"
 
 
-def _describe(ref: str, sequence: str, gap_band: int, gapped: bool):
+def _describe(
+    ref: str, sequence: str, gap_band: int, gapped: bool, whole: bool = False, unresolved: Optional[Tuple[int, int]] = None,
+    against: Optional[str] = None, alignment=None,
+):
     """Events of ``sequence`` against ``ref`` (the core of variant_events).
 
     ``gapped`` is the caller's decision — row_reading for an observed row,
     the unguarded cheapest reading for a design — so the description never
-    re-decides what classification decided."""
-    if sequence == ref or len(sequence) != len(ref):
+    re-decides what classification decided.  ``against`` is part of that
+    decision: the Alt tag, in the frame and at the length of ``ref``, for a
+    row that was read from it (_read_from_alt).  The row is then aligned to
+    that tag and the events are written against ``ref`` column by column,
+    so the gaps stand where the row's category was read and the designed
+    substitution is listed.  The row's own alignment to ``ref`` has no
+    reason to put the Alt base on the target: it can split one gap in two,
+    or delete the target, to avoid a substitution there.
+
+    A sequence of another length than ``ref`` (a row whose primers were
+    removed, see trim_locus_rows) is always aligned: the lengths themselves
+    show a gap.  ``whole`` is also the caller's knowledge: the sequence and
+    ``ref`` both end at the same place (each was cut at its right primer),
+    so the alignment is anchored at both ends and a difference at the end
+    is an insertion or a deletion, not ``clip`` or ``overhang``.  It is
+    never inferred from the lengths, which cannot tell a row cut at its
+    primer from one an insertion pushed the primer out of.  When the
+    lengths differ by more than ``gap_band`` no alignment is attempted: the
+    shared length is compared base by base and the rest is ``clip`` or
+    ``overhang``.
+
+    ``unresolved`` is row_decision's ``(ref_index, row_index)`` in the frame
+    of these two sequences.  The part before it is described end to end
+    (both readings of the row agree on it), and one closing ``unresolved``
+    event holds the Ref bases not read and the row's bases that stand
+    there.
+
+    ``alignment`` is an alignment of these two sequences that the caller
+    already has (``ops``, ``end_read``, ``end_ref`` as gapped_alignment
+    gives them).  It is written as it stands and none is made here: a row
+    that read continuation settled was read on more bases than it holds."""
+    if alignment is not None:
+        return _alignment_events(*alignment, ref, sequence)
+    if against is not None and len(against) != len(ref):
+        against = None
+    if unresolved is not None:
+        first, start = unresolved
+        if first and not start:   # nothing of the row before it: the Ref bases before it are deleted
+            events = [("del", 1, ref[:first], ".")]
+        else:
+            events = _describe(
+                ref[:first], sequence[:start], gap_band, gapped or first != start, whole=True,
+                against=None if against is None else against[:first],
+            )
+        events.append(("unresolved", first + 1, ref[first:], sequence[start:]))
+        return events
+    if sequence == ref:
         return []
-    if gapped:
-        ops, end_read, end_ref, _ = gapped_alignment(sequence, ref, gap_band)
-    else:
-        return [
+    difference = abs(len(sequence) - len(ref))
+    if difference > gap_band or not (gapped or difference):
+        shared = min(len(sequence), len(ref))
+        events = [
             ("snp", index + 1, ref[index], sequence[index])
-            for index in range(len(ref))
+            for index in range(shared)
             if not _design_matches(sequence[index], ref[index])
         ]
+        if shared < len(ref):
+            events.append(("clip", shared + 1, ref[shared:], "."))
+        if shared < len(sequence):
+            events.append(("overhang", len(ref) + 1, ".", sequence[shared:]))
+        return events
+    ops, end_read, end_ref, _ = gapped_alignment(sequence, ref if against is None else against, gap_band, whole)
+    return _alignment_events(ops, end_read, end_ref, ref, sequence)
+
+
+def _alignment_events(ops, end_read: int, end_ref: int, ref: str, sequence: str):
+    """The events of one alignment of ``sequence``, written against ``ref`` (see _describe and gapped_alignment)."""
     ops = _left_align(ops, sequence, ref)
     events = []
     k = 0
@@ -3142,19 +4182,21 @@ def _describe(ref: str, sequence: str, gap_band: int, gapped: bool):
         run_end = k
         while run_end + 1 < len(ops) and ops[run_end + 1][0] == kind:
             run_end += 1
-        if kind == "I":
-            inserted = sequence[i : ops[run_end][1] + 1]
-            if j > 0:
-                events.append(("ins", j, ref[j - 1], ref[j - 1] + inserted))
-            else:
-                events.append(("ins", 1, ref[0], inserted + ref[0]))
+        inserted = sequence[i : ops[run_end][1] + 1] if kind == "I" else ""
+        deleted = ref[j : ops[run_end][2] + 1] if kind == "D" else ""
+        name = "ins" if kind == "I" else "del"
+        before = ops[k - 1] if k else None
+        if before is not None and before[0] == "M" and _design_matches(sequence[before[1]], ref[before[2]]):
+            events.append((name, j, ref[j - 1] + deleted, ref[j - 1] + inserted))
         else:
-            deleted = ref[j : ops[run_end][2] + 1]
-            if j > 0:
-                events.append(("del", j, ref[j - 1] + deleted, ref[j - 1]))
-            else:
-                following = ops[run_end][2] + 1
-                events.append(("del", 1, deleted + ref[following], ref[following]))
+            # The base before the gap cannot anchor it: there is none (a gap
+            # on the very first base), or the row shows another base there and
+            # a substitution already uses it (a gap right after the Alt base of
+            # a row read from the Alt tag).  The gap is then written without an
+            # anchor, from its own first base: 1:.>GG inserts GG before base 1,
+            # 32:CACG>. deletes bases 32 to 35.  Anchoring it on that base would
+            # use the base twice, and the row could not be rebuilt in order.
+            events.append((name, j + 1, deleted or ".", inserted or "."))
         k = run_end + 1
     if end_ref < len(ref):
         events.append(("clip", end_ref + 1, ref[end_ref:], "."))
@@ -3169,7 +4211,19 @@ def _designed_events(ref: str, alt: str, gap_band: int):
     return tuple(_describe(ref, alt, gap_band, gapped=_reading(alt, ref, gap_band, guard=False) is not None))
 
 
-def variant_events(locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFAULT):
+def _read_through_gaps(
+    locus: Locus, sequence: str, gap_band: int, continuations: Optional[Mapping[str, str]] = None
+) -> bool:
+    """Whether a row is described through gaps: every row of a marker whose
+    own design is an indel, and otherwise a row with an accepted gapped
+    reading (row_reading, the decision classification made)."""
+    designed = _designed_events(locus.ref_tag, locus.alt_tag, gap_band)
+    return any(kind in ("ins", "del") for kind, *_ in designed) or row_reading(locus, sequence, gap_band, continuations) is not None
+
+
+def variant_events(
+    locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFAULT, continuations: Optional[Mapping[str, str]] = None
+):
     """Every event a row carries against the Ref tag, in 1-based tag coordinates.
 
     Returns ``(kind, position, ref_allele, alt_allele)`` tuples in tag order:
@@ -3185,19 +4239,108 @@ def variant_events(locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFAULT
     substitutions).  Positions are on the tag as printed (design strand); a
     consumer that knows the strand flips them, as it does for substitutions
     already.
+
+    A row whose end is unresolved (row_decision) lists its events up to
+    there and closes with ``unresolved``: the first Ref position not read,
+    the Ref bases from it on, and the row's own bases that stand there.
+
+    A row read from the Alt tag (_read_from_alt) is aligned to that tag and
+    written in the Ref tag's positions, so its Variants and its category
+    show the same base on the target.  A gap right after a substituted base
+    is written without an anchor base (``32:CACG>.``, ``32:.>GG``), as a
+    gap on the first base of the tag is.
+
+    A row that read continuation settled (row_decision with
+    ``continuations``) is written from that reading, cut to the row's own
+    bases.  Its alignment was made on more bases than the row holds, so it
+    is taken from the decision and not made again on the tag.
     """
-    designed = _designed_events(locus.ref_tag, locus.alt_tag, gap_band)
-    force_gapped = any(kind in ("ins", "del") for kind, *_ in designed)
-    gapped = force_gapped or row_reading(locus, sequence, gap_band) is not None
-    return _describe(locus.ref_tag, sequence, gap_band, gapped)
+    reading, unresolved = row_decision(locus, sequence, gap_band, continuations)
+    from_alt = _read_from_alt(locus, sequence, gap_band, continuations)
+    if reading is not None and unresolved is None and (from_alt or reading.template == locus.ref_tag):
+        return _alignment_events(reading.ops, reading.end_read, reading.end_ref, locus.ref_tag, sequence)
+    return _describe(
+        locus.ref_tag, sequence, gap_band, _read_through_gaps(locus, sequence, gap_band, continuations),
+        unresolved=unresolved_end(locus, sequence, gap_band, continuations),
+        against=locus.alt_tag if from_alt else None,
+    )
+
+
+def _read_from_alt(
+    locus: Locus, sequence: str, gap_band: int, continuations: Optional[Mapping[str, str]] = None
+) -> bool:
+    """Whether a row's accepted gapped reading was made against the Alt tag.
+
+    row_decision reads a row from the Ref tag or from the Alt tag, whichever
+    explains it most cheaply; the two tags have the same positions, so the
+    reading can be written against the Ref tag column by column (_describe).
+    Never on a marker whose own design is an indel: there the tags' positions
+    differ past the designed gap, and every row is described by its alignment
+    to the Ref tag (_read_through_gaps)."""
+    reading = row_reading(locus, sequence, gap_band, continuations)
+    if reading is None or reading.template != locus.alt_tag or locus.alt_tag == locus.ref_tag:
+        return False
+    return not any(kind in ("ins", "del") for kind, *_ in _designed_events(locus.ref_tag, locus.alt_tag, gap_band))
+
+
+def unresolved_end(
+    locus: Locus, sequence: str, gap_band: int, continuations: Optional[Mapping[str, str]] = None
+) -> Optional[Tuple[int, int]]:
+    """row_decision's unresolved stretch in the Ref tag's coordinates, as a row's Variants show it, or None.
+
+    The decision counts positions on the canonical tag each reading was
+    made against.  Those are the Ref tag's positions, except on a marker
+    whose own design is an indel, for a reading against the Alt tag past
+    the designed indel.  There the stretch is placed by the base of the row
+    it starts at, which is the same in every frame: the Ref position is the
+    one the row's alignment to the Ref tag (the one its Variants are
+    written from, _read_through_gaps) puts under that base, moved back over
+    any Ref bases deleted right before it.  A known designed indel does not
+    settle another gap near the row's end."""
+    stretch = row_decision(locus, sequence, gap_band, continuations).unresolved
+    if stretch is None or stretch[0] <= locus.variant_pos:
+        return stretch
+    if not any(kind in ("ins", "del") for kind, *_ in _designed_events(locus.ref_tag, locus.alt_tag, gap_band)):
+        return stretch
+    start = stretch[1]
+    ops = _left_align(gapped_alignment(sequence, locus.ref_tag, gap_band)[0], sequence, locus.ref_tag)
+    at = next((k for k, (kind, i, _) in enumerate(ops) if kind != "D" and i >= start), None)
+    if at is None:
+        return None   # the row's unread bases lie past the Ref tag's end: no Ref position stands for them
+    first = ops[at][2]
+    while at > 0 and ops[at - 1][0] == "D":
+        at -= 1
+        first = ops[at][2]
+    if first >= len(locus.ref_tag) or abs(first - start) > gap_band:
+        return None
+    return first, start
+
+
+def events_either_way(ref: str, sequence: str, gap_band: int):
+    """Events of a sequence of another length than ``ref`` when they are the
+    same whether or not the two end at the same place, otherwise ``None``.
+
+    For a consumer of a table without primers that has no Variants to read:
+    the sequences do not say whether a row was cut at its right primer
+    (``whole`` in _describe).  Where both readings agree the question does
+    not matter, an indel well inside the row; where they differ, or the
+    lengths differ by more than ``gap_band``, the row cannot be read.
+    """
+    if abs(len(sequence) - len(ref)) > gap_band:
+        return None
+    events = _describe(ref, sequence, gap_band, True)
+    return events if events == _describe(ref, sequence, gap_band, True, whole=True) else None
 
 
 def format_variants(events) -> str:
-    """The Variants cell: ``;``-joined tokens, ``pos:REF>ALT`` per event plus ``clip=k`` / ``overhang=k``; '.' when empty."""
+    """The Variants cell: ``;``-joined tokens, ``pos:REF>ALT`` per event plus ``clip=k`` / ``overhang=k`` /
+    ``unresolved=k`` (the last ``k`` Ref bases are not read in this row); '.' when empty."""
     tokens = []
     for kind, position, ref_allele, alt_allele in events:
         if kind == "clip":
             tokens.append(f"clip={len(ref_allele)}")
+        elif kind == "unresolved":
+            tokens.append(f"unresolved={len(ref_allele)}")
         elif kind == "overhang":
             tokens.append(f"overhang={len(alt_allele)}")
         else:
@@ -3205,7 +4348,69 @@ def format_variants(events) -> str:
     return ";".join(tokens) or "."
 
 
-def classify_sequence(locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFAULT) -> str:
+def parse_variants(text: str, ref: str, sequence: str):
+    """The events a Variants cell holds: the inverse of format_variants.
+
+    ``ref`` and ``sequence`` (the Ref tag and the row, as printed) restore
+    what the ``clip`` and ``overhang`` tokens leave out.  Lets a consumer
+    of the table take a row's reading from it and not derive its own,
+    which matters for a table written without primers: only ``generate``
+    knows which rows end at their right primer.  A token this version does
+    not know raises ValueError: the cell then says something about the row
+    that cannot be read here, and must not be replaced by a guess.
+    """
+    events = []
+    for token in text.split(";"):
+        if token in ("", "."):
+            continue
+        if token.startswith("unresolved="):
+            # The row's bases that stand there are what the tokens before it leave over.
+            first = len(ref) - int(token[11:])
+            shift = sum(
+                len(added.strip(".")) - len(removed.strip("."))
+                for kind, _, removed, added in events
+                if kind in ("ins", "del")
+            )
+            if first < 0 or not 0 <= first + shift <= len(sequence):
+                raise ValueError(f"Variants token {token!r} does not fit the row")
+            events.append(("unresolved", first + 1, ref[first:], sequence[first + shift :]))
+        elif token.startswith("clip="):
+            clipped = int(token[5:])
+            events.append(("clip", len(ref) - clipped + 1, ref[len(ref) - clipped :], "."))
+        elif token.startswith("overhang="):
+            events.append(("overhang", len(ref) + 1, ".", sequence[len(sequence) - int(token[9:]) :]))
+        else:
+            position, alleles = token.split(":", 1)
+            ref_allele, alt_allele = alleles.split(">", 1)
+            removed, added = len(ref_allele.strip(".")), len(alt_allele.strip("."))
+            kind = "snp" if removed == added == 1 else ("ins" if added > removed else "del")
+            events.append((kind, int(position), ref_allele, alt_allele))
+    return events
+
+
+def category_base(
+    locus: Locus, sequence: str, gap_band: int, continuations: Optional[Mapping[str, str]] = None
+) -> Optional[int]:
+    """Which base of a row its category is read from, as an index into the row; None when it shows none.
+
+    The fixed offset, or where the row's accepted gapped reading puts the
+    target (row_decision).  None for a target inside a deletion, past the
+    row's end, or in an unresolved end.  classify_sequence names the
+    category from this base and right_primer_cut never removes it.
+    """
+    decision = row_decision(locus, sequence, gap_band, continuations)
+    if _target_unread(locus, decision):
+        return None
+    if decision.reading is None:
+        index = locus.variant_pos
+    else:
+        index = decision.reading.ref_to_read.get(locus.variant_pos)
+    return index if index is not None and index < len(sequence) else None
+
+
+def classify_sequence(
+    locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFAULT, continuations: Optional[Mapping[str, str]] = None
+) -> str:
     """Classify an observed tag against the canonical Ref/Alt definitions.
 
     The Ref/Alt categories require exact sequence equality; per-row read
@@ -3219,26 +4424,22 @@ def classify_sequence(locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFA
     clustered errors at the read end must not masquerade as a shift).  That
     reading is the same one variant_events describes, so a row's category
     and its Variants never disagree about where the target sits.  A target inside a deletion, or
-    pushed past the read, is missing data and classifies as Other.  The
+    pushed past the read, is missing data and classifies as Other.  So does
+    a target in the unresolved end of a row (row_decision): a gapped reading
+    is cheaper there but unverified, the two readings can put different
+    bases at the target, and neither is taken.  The
     variant-base comparison is IUPAC-aware on the design side only: an
     ambiguous observed base such as N is missing data, not evidence for
-    either allele, and classifies as Other.
+    either allele, and classifies as Other.  ``continuations`` are handed
+    to row_decision, which may settle an unresolved end with them.
     """
     if sequence == locus.ref_tag:
         return "Ref"
     if sequence == locus.alt_tag:
         return "Alt"
-    index = locus.variant_pos
-    if gap_band > 0:
-        # The cheapest substitution-only reading over both canonicals is the
-        # bound a gapped reading must beat; the reading itself is the one
-        # accepted_gapped_reading gives, shared with the row's Variants.
-        best = row_reading(locus, sequence, gap_band)
-        if best is not None:
-            mapped = best.ref_to_read.get(locus.variant_pos)
-            if mapped is None or mapped >= len(sequence):
-                return "Other"
-            index = mapped
+    index = category_base(locus, sequence, gap_band, continuations)
+    if index is None:
+        return "Other"
     base = sequence[index]
     if len(IUPAC_BASES.get(base, frozenset(base))) != 1:
         return "Other"
@@ -3247,6 +4448,391 @@ def classify_sequence(locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFA
     if bases_compatible(base, locus.alt_base):
         return "AltMatch"
     return "Other"
+
+
+# ----------------------------------------------------------------------------
+# Primer removal (--remove-primers): the same rows, shown without their primers
+# ----------------------------------------------------------------------------
+
+TRIM_MIN_BASES = 10         # a row keeps its right primer when fewer of its own bases than this would remain
+PRIMER_TAIL_MIN = 8         # bases of a right primer's start that identify it at the end of a row, on a marker with a site
+PRIMER_TAIL_UNLOCATED = 10  # ... on a marker without one, where 8 bases match by chance (8 in 100,000 rows; none at 10)
+AMPLICON_MIN_OVERLAP = 6    # bases a tag's end must share with the start of its right primer to vote on the amplicon length
+AMPLICON_MIN_MARKERS = 20   # such votes a panel needs before its amplicon length is used
+AMPLICON_MAX_CLASH = 0.05   # share of the overlapping tags that may contradict the amplicon length
+PRIMER_REMOVAL_TALLIES = (  # counted by trim_locus_rows, reported in the QC file
+    "rows_merged",
+    "rows_merged_across_allele_groups",
+    "rows_right_primer_removed",
+    "rows_right_primer_kept_target",
+    "rows_right_primer_kept_short",
+    "rows_right_primer_kept_collision",
+    "markers_right_primer_kept",
+)
+
+
+def amplicon_geometry(loci: Sequence[Locus]) -> Optional[Tuple[int, bool]]:
+    """The panel's amplicon length and whether its right primers are listed reverse-complemented, or ``None``.
+
+    On a platform with one amplicon length (DArTag) every right primer
+    starts ``amplicon length - primer length`` bases from the tag start, so
+    the tags that run into their own primer agree on one length.  Each
+    candidate length is scored by the tags whose end reads as the start of
+    their primer over AMPLICON_MIN_OVERLAP bases or more, less three for
+    each tag that contradicts it.  ``None`` when fewer than
+    AMPLICON_MIN_MARKERS tags support the best length or more than
+    AMPLICON_MAX_CLASH of the overlapping tags contradict it: the panel has
+    no single amplicon length, or its tags never reach the right primer.
+    """
+    with_primer = [locus for locus in loci if locus.right_primer]
+    if not with_primer:
+        return None
+    tag = len(with_primer[0].ref_tag)
+    best = None
+    for reverse in (False, True):
+        primers = [reverse_complement(locus.right_primer) if reverse else locus.right_primer for locus in with_primer]
+        for length in range(tag - 10, tag + 60):
+            agree = strong = clash = 0
+            for locus, primer in zip(with_primer, primers):
+                overlap = len(locus.ref_tag) - (length - len(primer))
+                if not 0 < overlap <= len(primer):
+                    continue
+                if compatible_mismatches(locus.ref_tag[-overlap:], primer[:overlap], 0) == 0:
+                    agree += 1
+                    strong += overlap >= AMPLICON_MIN_OVERLAP
+                else:
+                    clash += 1
+            if best is None or strong - 3 * clash > best[0]:
+                best = (strong - 3 * clash, strong, agree, clash, length, reverse)
+    _, strong, agree, clash, length, reverse = best
+    if strong < AMPLICON_MIN_MARKERS or clash > AMPLICON_MAX_CLASH * max(1, agree + clash):
+        return None
+    return length, reverse
+
+
+def right_primer_site(locus: Locus, geometry: Optional[Tuple[int, bool]]) -> Tuple[Optional[Tuple[int, str]], str]:
+    """Where a marker's right primer starts on its Ref tag: ``((start, primer), "located")`` or ``(None, reason)``.
+
+    ``primer`` is the right primer as the tag reads it.  ``start`` may lie
+    past the end of the tag: the Ref tag then holds no primer base, but a
+    deletion can still bring the primer into a row.  With a panel amplicon
+    length the primer starts where that length puts it.  A whole copy of
+    the primer elsewhere in the tag is then part of the insert, unless the
+    tag does not read as the primer at that place: such a marker has an
+    amplicon of another length, and its primer is the copy.  Without a
+    panel amplicon length (``geometry`` is None) only a primer that lies
+    whole inside the Ref tag is located.  A marker whose target would fall
+    inside the primer, or whose tag contradicts the amplicon length and
+    holds no whole primer, is not located: its rows are cut on the right
+    only where right_primer_cut finds the primer itself.
+    """
+    if not locus.right_primer:
+        return None, "no_right_primer"
+    after_left = len(locus.left_primer)
+    if geometry is None:
+        hits = [
+            (_find_primer(locus.ref_tag, primer, after_left), primer)
+            for primer in (locus.right_primer, reverse_complement(locus.right_primer))
+        ]
+        hits = [hit for hit in hits if hit[0] > locus.variant_pos]
+        return (min(hits), "located") if hits else (None, "no_amplicon_length")
+    length, reverse = geometry
+    primer = reverse_complement(locus.right_primer) if reverse else locus.right_primer
+    start = length - len(primer)
+    shown = locus.ref_tag[start : start + len(primer)]   # the tag's bases at that place; none when it lies past the tag
+    agrees = compatible_mismatches(shown, primer[: len(shown)], 0) == 0
+    if not agrees:
+        inside = _find_primer(locus.ref_tag, primer, after_left)
+        if inside >= 0:
+            start, agrees = inside, True
+    if start <= locus.variant_pos:
+        return None, "target_in_right_primer"
+    if not agrees:
+        return None, "disagrees_with_amplicon_length"
+    return (start, primer), "located"
+
+
+def _cheapest_ops(row: str, template: str, gap_band: int, slack: Sequence[int] = (0,)):
+    """How ``row`` reads along ``template``: base by base, unless a gapped alignment costs strictly less.
+
+    ``slack`` lists how many template bases beyond the row's length each
+    alignment may use: none leaves room for a net insertion, ``gap_band``
+    for a net deletion.  Cost is (edits, gap bases); gaps are left-aligned.
+    """
+    width = min(len(row), len(template))
+    best = (tag_mismatches(row[:width], template[:width]), 0, tuple(("M", index, index) for index in range(width)))
+    if gap_band > 0:
+        for extra in slack:
+            target = template[: len(row) + extra]
+            ops, _, _, edits = gapped_alignment(row, target, gap_band)
+            gaps = sum(1 for kind, _, _ in ops if kind != "M")
+            if gaps and (edits, gaps) < best[:2]:
+                best = (edits, gaps, tuple(_left_align(ops, row, target)))
+    return best[2]
+
+
+def right_primer_cut(
+    locus: Locus, sequence: str, site: Optional[Tuple[int, str]], gap_band: int,
+    continuations: Optional[Mapping[str, str]] = None,
+) -> Tuple[int, Optional[str]]:
+    """How many bases after a row's left primer are the sample's own: ``(cut, kept)``.
+
+    The row without its primers is ``sequence[len(left primer):][:cut]``.
+    ``kept`` is None, or why a right primer found in the row stays in it:
+    "target" (the cut would remove the base the row's category was read
+    from) or "short" (fewer than TRIM_MIN_BASES bases would remain).
+
+    A row is a fixed-length window of its amplicon, so an insertion moves
+    the right primer toward the row's end and a deletion brings more of it
+    in.  With ``site`` (right_primer_site) the row is read along "the Ref
+    tag up to the primer, then the primer", and the cut is where that
+    reading reaches the primer.  An indel in the last bases before the
+    primer costs no less than substitutions there, so the reading misses
+    it.  Two rules read such an end from the primer instead.  A deletion:
+    the row reads exactly as primer from 2 to ``gap_band`` bases earlier,
+    and the reading leaves two or more bases from there on unexplained.
+    An insertion: the bases at the cut are not the primer's (two or more
+    differ), and the row reads exactly as primer from up to ``gap_band``
+    bases later.
+
+    Last, the primer is looked for directly, in a row whose cut does not
+    read as primer and in every row of a marker without a site: whole, or
+    as an exact start of PRIMER_TAIL_MIN bases or more that ends the row
+    (PRIMER_TAIL_UNLOCATED without a site, where nothing says the primer is
+    near and either strand is tried).  That finds products shorter than
+    ``gap_band`` allows for.  The whole primer is not looked for on a
+    marker whose own Ref tag holds a copy of it before the site: there a
+    copy in a row is the insert's, not the end of a shorter product.
+
+    No cut removes the base the row's category was read from
+    (category_base).  The alignment made here to find the primer can put
+    the target elsewhere, so it is not asked.  A row whose target is not
+    read has no such base, and is cut wherever its primer is found.
+    """
+    after_left = len(locus.left_primer)
+    body = sequence[after_left:]
+    size = len(body)
+    cut = size
+    read_from = category_base(locus, sequence, gap_band, continuations)
+
+    def primer_from(index: int, primer: str) -> bool:
+        """body[index:] is exactly the start of ``primer``."""
+        return size - index <= len(primer) and tag_mismatches(body[index:], primer[: size - index]) == 0
+
+    def removes_category_base(index: int) -> bool:
+        """A cut at ``index`` takes the base the row's category was read from."""
+        return read_from is not None and index <= read_from - after_left
+
+    primers: Tuple[str, ...] = ()
+    if site is not None:
+        start, primer = site
+        primers = (primer,)
+        ref_part = locus.ref_tag[after_left : min(start, len(locus.ref_tag))]
+        template = ref_part + "N" * (start - after_left - len(ref_part)) + primer
+        template += "N" * max(0, size + gap_band - len(template))   # what follows the primer is unknown
+        ops = _cheapest_ops(body, template, gap_band, (0, gap_band))
+        inserted = sum(1 for kind, _, j in ops if kind == "I" and j <= start - after_left)
+        deleted = sum(1 for kind, _, j in ops if kind == "D" and j < start - after_left)
+        cut = min(max(start - after_left + inserted - deleted, 0), size)
+        aligned = {i: j for kind, i, j in ops if kind == "M"}
+        moved = False
+        for shift in range(2, min(gap_band, cut - TRIM_MIN_BASES) + 1):
+            earlier = cut - shift
+            if primer_from(earlier, primer) and 2 <= sum(
+                1 for i in range(earlier, size) if i not in aligned or not _design_matches(body[i], template[aligned[i]])
+            ):
+                if not removes_category_base(earlier):
+                    cut, moved = earlier, True
+                break
+        at_cut = body[cut : cut + len(primer)]
+        if not moved and size - cut >= 2 and tag_mismatches(at_cut, primer[: len(at_cut)]) >= 2:
+            for shift in range(1, gap_band + 1):
+                later = cut + shift
+                if later > size - 2:
+                    break
+                if primer_from(later, primer):
+                    cut = later
+                    break
+    elif locus.right_primer:
+        primers = (locus.right_primer, reverse_complement(locus.right_primer))
+    if not (site is not None and cut < size and primer_from(cut, primers[0])):
+        repeated = site is not None and 0 <= _find_primer(locus.ref_tag, site[1], after_left) < site[0]
+        for primer in primers:
+            hit = -1 if repeated else _find_primer(body, primer, 1)
+            if hit < 0:
+                least = PRIMER_TAIL_MIN if site is not None else PRIMER_TAIL_UNLOCATED
+                tails = range(1, min(cut, size - least + 1))
+                hit = next((index for index in tails if primer_from(index, primer)), -1)
+            if 0 < hit < cut:
+                cut = hit
+                break
+    if cut < size:
+        if removes_category_base(cut):
+            return size, "target"
+        if cut < TRIM_MIN_BASES:
+            return size, "short"
+    return cut, None
+
+
+def trim_locus_rows(
+    locus: Locus,
+    rows: Sequence[Tuple[int, str, str]],
+    counts: Mapping[str, Sequence[int]],
+    site: Optional[Tuple[int, str]],
+    gap_band: int,
+    tally: Counter,
+    continuations: Optional[Mapping[str, str]] = None,
+    kept: Optional[Dict[str, str]] = None,
+):
+    """One marker's rows without their primers: ``(locus, rows, counts, readings)`` as the table shows them.
+
+    ``kept``, when given, receives every row that keeps its right primer, as
+    ``{sequence as printed: reason}``.  The reason is ``target`` (the cut
+    would remove the base the category was read from), ``short`` (fewer than
+    TRIM_MIN_BASES would remain) or ``collision`` (the row would become the
+    sequence of a row of another allele group).
+
+    ``rows`` are write_madc's ``(order, category, sequence)`` and ``counts``
+    the per-sample reads of each sequence.  Categories were decided on the
+    full tags and are carried, never re-derived.  The left primer is a
+    fixed length (the read pass admits no indel in it); the right one is
+    cut where right_primer_cut finds it.  Rows that become the same
+    sequence are one row with their reads added.  Rows of two allele groups
+    that would become the same sequence keep their right end instead and
+    stay separate (tallied as a collision), so the reads behind each allele
+    of the target are those of the untrimmed table.  The
+    returned locus is the marker in the trimmed frame: its Ref and Alt rows
+    as its tags, the target counted from the first base after the left
+    primer, so the row annotations are computed against the Ref row as
+    printed.
+
+    ``readings`` gives ``_describe`` what the trimmed sequences no longer
+    show, as ``(gapped, whole, unresolved, against, alignment)`` per row
+    (``against``: the Alt row as printed when the category was read from
+    the Alt tag, so the row is described from the same reading;
+    ``alignment``: for a row that read continuation settled, the alignment
+    it was read from, cut to the bases shown).  ``gapped`` is the
+    decision made on the full tag (_read_through_gaps): a primer that
+    verified a gap is gone from the row, so the decision is carried, not
+    made again.  ``whole`` marks a row that was cut at its right primer on
+    a marker whose Ref row ends at its own: the two are compared end to
+    end, every other row as a fixed-length window.  ``unresolved`` is the
+    stretch the full tag's decision left unread (unresolved_end), counted in
+    the trimmed frame, and it is carried whatever length the row was cut
+    to: a row that is Other because its target was not read never shows a
+    reading of that target.  It is None only when the whole row is read, or
+    when the stretch lay in the primer that was cut from the Ref row.
+    """
+    after_left = len(locus.left_primer)
+    cuts = {sequence: right_primer_cut(locus, sequence, site, gap_band, continuations) for _, _, sequence in rows}
+    without_primers = lambda sequence: sequence[after_left : after_left + cuts[sequence][0]]
+    if without_primers(locus.ref_tag) == without_primers(locus.alt_tag):
+        # right_primer_cut keeps the target base, so the canonical rows stay
+        # distinct; if they ever would not, the marker keeps its right end.
+        cuts = {sequence: (len(sequence) - after_left, None) for sequence in cuts}
+        tally["markers_right_primer_kept"] += 1
+    else:
+        # Keep colliding rows from different allele groups apart by retaining
+        # their right primer, so no read ever moves between allele groups.
+        by_trimmed: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+        for _, category, sequence in rows:
+            by_trimmed[without_primers(sequence)].append((category, sequence))
+        for members in by_trimmed.values():
+            if len({ALLELE_GROUP[cat] for cat, _ in members}) > 1:
+                has_canonical = any(cat in ("Ref", "Alt") for cat, _ in members)
+                for cat, seq in members:
+                    if has_canonical and cat in ("Ref", "Alt"):
+                        continue
+                    if cuts[seq][0] < len(seq) - after_left:
+                        cuts[seq] = (len(seq) - after_left, "collision")
+    def settled_alignment(sequence: str):
+        """The alignment read continuation settled a row with, among the bases shown; None for any other row."""
+        reading, unresolved = row_decision(locus, sequence, gap_band, continuations)
+        if reading is None or unresolved is not None or row_decision(locus, sequence, gap_band).unresolved is None:
+            return None
+        if reading.template != locus.ref_tag and not _read_from_alt(locus, sequence, gap_band, continuations):
+            return None   # read from the Alt tag of a designed indel: not in the Ref tag's positions
+        if any(kind != "M" for kind, i, j in reading.ops if i < after_left or j < after_left):
+            return None   # a gap in the left primer: the row and the Ref row as shown start at different bases
+        return _cut_alignment(reading.ops, after_left, cuts[sequence][0], cuts[locus.ref_tag][0])
+
+    groups: Dict[str, List[Tuple[str, str, int]]] = defaultdict(list)
+    summed_counts: Dict[str, List[int]] = {}
+    for _, category, sequence in rows:
+        trimmed = without_primers(sequence)
+        reads = counts[sequence]
+        total = sum(reads)
+        tally["rows_right_primer_removed"] += after_left + len(trimmed) < len(sequence)
+        if cuts[sequence][1]:
+            tally[f"rows_right_primer_kept_{cuts[sequence][1]}"] += 1
+            if kept is not None:
+                kept.setdefault(trimmed, cuts[sequence][1])
+        groups[trimmed].append((category, sequence, total))
+        if trimmed not in summed_counts:
+            summed_counts[trimmed] = list(reads)
+        else:
+            summed_counts[trimmed] = [kept + added for kept, added in zip(summed_counts[trimmed], reads)]
+    merged_category: Dict[str, str] = {}
+    winner_of: Dict[str, str] = {}
+    for trimmed, members in groups.items():
+        canonical = next(((cat, seq) for cat, seq, _ in members if cat in ("Ref", "Alt")), None)
+        if canonical is not None:
+            win_cat, win_seq = canonical
+        else:
+            by_cat: Counter = Counter()
+            deepest: Dict[str, Tuple[int, str]] = {}
+            for cat, seq, total in members:
+                by_cat[cat] += total
+                if cat not in deepest or total > deepest[cat][0]:
+                    deepest[cat] = (total, seq)
+            win_cat = max(by_cat, key=lambda cat: (by_cat[cat], -ALLELE_TYPE_ORDER.get(cat, 99)))
+            win_seq = deepest[win_cat][1]
+        merged_category[trimmed] = win_cat
+        winner_of[trimmed] = win_seq
+        if len(members) > 1:
+            tally["rows_merged"] += len(members) - 1
+            tally["rows_merged_across_allele_groups"] += sum(
+                ALLELE_GROUP[cat] != ALLELE_GROUP[win_cat] for cat, _, _ in members
+            )
+    shown = dataclasses.replace(
+        locus,
+        left_primer="",
+        right_primer="",
+        variant_pos=locus.variant_pos - after_left,
+        ref_tag=without_primers(locus.ref_tag),
+        alt_tag=without_primers(locus.alt_tag),
+    )
+    trimmed_rows = [
+        (ALLELE_TYPE_ORDER.get(category, 99), category, sequence) for sequence, category in merged_category.items()
+    ]
+    trimmed_rows.sort(key=lambda row: (row[0], row[2]))
+    uncut = len(locus.ref_tag) - after_left
+    # The Ref row ends at its primer when it was cut, or when the primer starts exactly where the tag ends.
+    ref_ends_at_primer = len(shown.ref_tag) < uncut or (site is not None and site[0] == len(locus.ref_tag))
+    # Every reading attribute (gapped, unresolved, against, settled) follows the
+    # winning source row so low-count error rows trimmed into a clean or canonical
+    # row cannot poison its Variants or MarkerType.
+    readings = {}
+    for trimmed, winner in winner_of.items():
+        stretch = unresolved_end(locus, winner, gap_band, continuations)
+        trimmed_unresolved: Optional[Tuple[int, int]] = None
+        if stretch is not None:
+            first, start = max(stretch[0] - after_left, 0), max(stretch[1] - after_left, 0)
+            # A row cut before the stretch begins lost bases both readings agree
+            # on; the Ref bases that stood for them are not read either.
+            cut_short = start - len(trimmed)
+            if cut_short > 0:
+                first, start = max(first - cut_short, 0), len(trimmed)
+            if first < len(shown.ref_tag):
+                trimmed_unresolved = (first, start)
+        readings[trimmed] = (
+            _read_through_gaps(locus, winner, gap_band, continuations),
+            ref_ends_at_primer and len(trimmed) < uncut,
+            trimmed_unresolved,
+            shown.alt_tag if _read_from_alt(locus, winner, gap_band, continuations) else None,
+            settled_alignment(winner),
+        )
+    return shown, trimmed_rows, summed_counts, readings
 
 
 # ============================================================================
@@ -3289,11 +4875,108 @@ def build_dart_preamble(
     ]
 
 
+def is_madc_header(row: Sequence[str]) -> bool:
+    """The header row names AlleleID: first in vendor and MADCATS files, after
+    a leading Code_version column in HapApp's fixed-allele-ID output."""
+    return any(cell.strip() == "AlleleID" for cell in row)
+
+
 def find_madc_header(rows: Sequence[Sequence[str]]) -> int:
     for index, row in enumerate(rows):
-        if row and row[0].strip() == "AlleleID":
+        if is_madc_header(row):
             return index
     raise MadcError("Could not find an AlleleID header row in MADC file")
+
+
+def madc_identity_columns(header: Sequence[str], path: Path) -> Tuple[int, int, int]:
+    """Indices of AlleleID, CloneID and AlleleSequence in a MADC header row."""
+    try:
+        return header.index("AlleleID"), header.index("CloneID"), header.index("AlleleSequence")
+    except ValueError as exc:
+        raise MadcError(f"MADC is missing a required identifier column: {path}") from exc
+
+
+# Processed MADCs can carry a per-row read total between the sequence columns and the samples.
+READ_TOTAL_COLUMN = "readCountSum"
+
+
+def madc_sample_start(header: Sequence[str]) -> int:
+    """First per-sample column: after the statistics block, or after the sequence columns of a
+    short layout, and after the per-row read total where there is one."""
+    if "RatioAvgCountRefAvgCountSnp" in header:
+        start = header.index("RatioAvgCountRefAvgCountSnp") + 1
+    elif "ClusterConsensusSequence" in header:
+        start = header.index("ClusterConsensusSequence") + 1
+    else:
+        start = header.index("AlleleSequence") + 1
+    if [cell.strip() for cell in header[start : start + 1]] == [READ_TOTAL_COLUMN]:
+        start += 1
+    return start
+
+
+def madc_read_counts(cells: Sequence[str], path: Path) -> List[int]:
+    """A MADC row's per-sample counts.  Blank cells are 0; HapApp writes counts of merged rows as floats (12.0)."""
+    try:
+        return list(map(int, cells))
+    except ValueError:
+        counts = []
+        for value in cells:
+            try:
+                counts.append(int(float(value or 0)))
+            except ValueError as exc:
+                raise MadcError(f"Non-numeric read count {value!r} in {path}") from exc
+        return counts
+
+
+class CountOverflowCheck:
+    """Signed 8-bit overflow in a MADC's counts.
+
+    Counts that passed through a signed byte keep only their value modulo
+    256: counts of 128-255 come out as count - 256 (negative), and larger
+    counts wrap again with no trace.  A negative read count is impossible, so any is
+    reported, and a maximum of exactly 127 beside negatives points to overflow.
+    Adding 256 to the negatives would recover only the 128-255 band, so the
+    counts are reported, never corrected.
+    """
+
+    def __init__(self) -> None:
+        self.negative_cells = 0
+        self.markers: Set[str] = set()
+        self.minimum: Optional[int] = None
+        self.maximum: Optional[int] = None
+
+    def add(self, clone_id: str, counts: Sequence[int]) -> None:
+        if not counts:
+            return
+        low, high = min(counts), max(counts)
+        self.minimum = low if self.minimum is None else min(self.minimum, low)
+        self.maximum = high if self.maximum is None else max(self.maximum, high)
+        if low < 0:
+            self.negative_cells += sum(value < 0 for value in counts)
+            self.markers.add(clone_id)
+
+    def summary(self) -> Dict[str, object]:
+        return {
+            "negative_cells": self.negative_cells,
+            "markers_with_negative_cells": len(self.markers),
+            "minimum": self.minimum,
+            "maximum": self.maximum,
+            "signed_8bit_signature": bool(self.negative_cells) and self.maximum == 127,
+        }
+
+    def warning(self, path: Path) -> Optional[str]:
+        if not self.negative_cells:
+            return None
+        message = (
+            f"warning: {path} has {self.negative_cells:,} negative read counts across {len(self.markers):,} "
+            f"markers (minimum {self.minimum})"
+        )
+        if self.maximum == 127:
+            message += (
+                ", and its largest count is exactly 127: the counts look like signed 8-bit overflow, where "
+                "128-255 are stored as count - 256 and counts of 256 or more wrap silently"
+            )
+        return message + ". Counts are used as stored; regenerate them from the FASTQs or ask whoever supplied the file."
 
 
 def read_madc(path: Path):
@@ -3301,18 +4984,8 @@ def read_madc(path: Path):
         rows = list(csv.reader(handle))
     header_index = find_madc_header(rows)
     header = rows[header_index]
-    try:
-        allele_index = header.index("AlleleID")
-        clone_index = header.index("CloneID")
-        sequence_index = header.index("AlleleSequence")
-    except ValueError as exc:
-        raise MadcError(f"MADC is missing a required identifier column: {path}") from exc
-    if "RatioAvgCountRefAvgCountSnp" in header:
-        sample_start = header.index("RatioAvgCountRefAvgCountSnp") + 1
-    elif "ClusterConsensusSequence" in header:
-        sample_start = header.index("ClusterConsensusSequence") + 1
-    else:
-        sample_start = sequence_index + 1
+    allele_index, clone_index, sequence_index = madc_identity_columns(header, path)
+    sample_start = madc_sample_start(header)
     sample_names = list(header[sample_start:])
     for preamble in reversed(rows[:header_index]):
         values = [value.strip() for value in preamble[sample_start:]]
@@ -3327,16 +5000,13 @@ def read_madc(path: Path):
             sample_names = values
             break
     records = []
+    overflow = CountOverflowCheck()
     for row in rows[header_index + 1 :]:
         if not row or not row[allele_index].strip():
             continue
         padded = list(row) + [""] * max(0, len(header) - len(row))
-        counts = []
-        for value in padded[sample_start : sample_start + len(sample_names)]:
-            try:
-                counts.append(int(float(value or 0)))
-            except ValueError as exc:
-                raise MadcError(f"Non-numeric read count {value!r} in {path}") from exc
+        counts = madc_read_counts(padded[sample_start : sample_start + len(sample_names)], path)
+        overflow.add(padded[clone_index], counts)
         records.append(
             {
                 "allele_id": padded[allele_index],
@@ -3345,7 +5015,12 @@ def read_madc(path: Path):
                 "counts": counts,
             }
         )
-    return {"samples": sample_names, "records": records, "header_index": header_index}
+    warning = overflow.warning(path)
+    if warning:
+        print(warning, file=sys.stderr)
+    return {
+        "samples": sample_names, "records": records, "header_index": header_index, "count_overflow": overflow.summary()
+    }
 
 
 def allele_type(allele_id: str) -> str:
@@ -3381,6 +5056,15 @@ def write_madc(
     '.' rather than blank.  Reads in sequences that pass no route are
     tallied in the exclusion buckets so the table's coverage of assigned
     reads is always visible.
+
+    With ``options.remove_primers`` the rows are chosen and classified as
+    above, then shown without their primers (trim_locus_rows): sequences,
+    consensus, Variants and MarkerType are those of the trimmed rows, and
+    rows that become identical are one row.
+
+    What the reads carry after their tags is pooled over the samples first
+    (pooled_continuations) and handed to every reading of a row, so a row
+    whose end the tag leaves unresolved can be settled (row_decision).
     """
     output.parent.mkdir(parents=True, exist_ok=True)
     observed: Dict[int, Counter] = defaultdict(Counter)
@@ -3405,6 +5089,14 @@ def write_madc(
     }
     reads_in_emitted_rows = 0
     per_sample_emitted = [0] * len(results)
+    unresolved_ends = {"rows": 0, "reads": 0, "rows_target_not_read": 0, "reads_target_not_read": 0}
+    continuations, bases_after_tag = pooled_continuations(results)
+    read_continuation = {"bases_after_tag": bases_after_tag, "rows_settled": 0, "reads_settled": 0}
+    primer_tally: Counter = Counter()
+    primer_kept_rows: List[Dict[str, str]] = []
+    if options.remove_primers:
+        geometry = amplicon_geometry(loci)
+        primer_sites = {locus.marker: right_primer_site(locus, geometry) for locus in loci}
     with output.open("w", newline="") as handle:
         writer = csv.writer(handle, lineterminator="\n")
         for row in options.preamble or ():
@@ -3415,6 +5107,7 @@ def write_madc(
         ]
         writer.writerow(header_columns + [result.sample.display_name for result in results])
         for locus in loci:
+            after_tag = continuations.get(locus.index)
             forced = {locus.ref_tag: "Ref", locus.alt_tag: "Alt"}
             sequences = set(forced)
             for sequence, count in observed.get(locus.index, {}).items():
@@ -3429,22 +5122,50 @@ def write_madc(
                     excluded[route]["reads"] += count
             rows = []
             for sequence in sequences:
-                category = forced.get(sequence) or classify_sequence(locus, sequence, gap_band)
+                category = forced.get(sequence) or classify_sequence(locus, sequence, gap_band, after_tag)
                 rows.append((ALLELE_TYPE_ORDER.get(category, 99), category, sequence))
+                stretch = row_decision(locus, sequence, gap_band, after_tag).unresolved
+                reads = observed[locus.index][sequence]
+                if stretch is not None:
+                    # Counted on the full tags, so the tally is the same with and without primers.
+                    target_in_it = locus.variant_pos >= stretch[0]
+                    unresolved_ends["rows"] += 1
+                    unresolved_ends["reads"] += reads
+                    unresolved_ends["rows_target_not_read"] += target_in_it
+                    unresolved_ends["reads_target_not_read"] += reads * target_in_it
+                elif row_decision(locus, sequence, gap_band).unresolved is not None:
+                    read_continuation["rows_settled"] += 1   # its target is unread on the tag alone
+                    read_continuation["reads_settled"] += reads
             rows.sort(key=lambda row: (row[0], row[2]))
+            counts_by_sequence = {
+                sequence: [result.counts.get((locus.index, sequence), 0) for result in results] for _, _, sequence in rows
+            }
+            readings = designed = None
+            kept_primer: Dict[str, str] = {}
+            if options.remove_primers:
+                # From here on ``locus`` is the marker as the table shows it.
+                locus, rows, counts_by_sequence, readings = trim_locus_rows(
+                    locus, rows, counts_by_sequence, primer_sites[locus.marker][0], gap_band, primer_tally, after_tag,
+                    kept_primer,
+                )
+                designed = _describe(locus.ref_tag, locus.alt_tag, gap_band, *readings[locus.alt_tag])
             type_serials = Counter()
-            ref_counts = [result.counts.get((locus.index, locus.ref_tag), 0) for result in results]
-            alt_counts = [result.counts.get((locus.index, locus.alt_tag), 0) for result in results]
+            ref_counts = counts_by_sequence[locus.ref_tag]
+            alt_counts = counts_by_sequence[locus.alt_tag]
             canonical_call_rate = sum((ref + alt) > 0 for ref, alt in zip(ref_counts, alt_counts)) / len(results)
             avg_ref = mean_nonzero(ref_counts)
             avg_alt = mean_nonzero(alt_counts)
             for _, category, sequence in rows:
-                counts = [result.counts.get((locus.index, sequence), 0) for result in results]
+                counts = counts_by_sequence[sequence]
                 type_serials[category] += 1
                 suffix = category
                 if options.number_match_ids and category in ("RefMatch", "AltMatch", "Other"):
                     suffix += f"_{type_serials[category]:04d}"
                 allele_id = f"{locus.marker}|{suffix}"
+                if sequence in kept_primer:
+                    primer_kept_rows.append({
+                        "marker": locus.marker, "allele_id": allele_id, "sequence": sequence, "reason": kept_primer[sequence],
+                    })
                 if category in ("Ref", "Alt"):
                     call_rate = format_number(canonical_call_rate)
                     avg_count_ref = format_number(avg_ref)
@@ -3463,8 +5184,11 @@ def write_madc(
                 # its MarkerType label; the sidecar gets one line per event.
                 label = variants = "."
                 if options.annotations:
-                    events = variant_events(locus, sequence, gap_band)
-                    label = marker_type_label(locus, sequence, gap_band, events)
+                    if readings is None:
+                        events = variant_events(locus, sequence, gap_band, after_tag)
+                    else:
+                        events = _describe(locus.ref_tag, sequence, gap_band, *readings[sequence])
+                    label = marker_type_label(locus, sequence, gap_band, events, designed)
                     marker_type_counts[label] += 1
                     variants = format_variants(events)
                     if events:
@@ -3504,7 +5228,19 @@ def write_madc(
             writer.writerows(sidecar_rows)
     elif options.variants_path is not None and options.variants_path.exists():
         options.variants_path.unlink()  # a sidecar from an earlier run must not outlive the table it described
+    primer_removal = {}
+    if options.remove_primers:
+        primer_removal["primer_removal"] = {
+            "amplicon_length": geometry[0] if geometry else None,
+            "right_primers_reverse_complemented": geometry[1] if geometry else None,
+            "markers_by_right_primer": dict(Counter(reason for _, reason in primer_sites.values())),
+            **{name: primer_tally[name] for name in PRIMER_REMOVAL_TALLIES},
+            # The rows as written that still end in their right primer.  The
+            # counts above are taken before rows merge, so they can exceed this list.
+            "rows_right_primer_kept": primer_kept_rows,
+        }
     return {
+        **primer_removal,
         "rows": rows_written,
         "categories": dict(category_counts),
         "marker_types": dict(marker_type_counts),
@@ -3515,6 +5251,8 @@ def write_madc(
         },
         "novel_rows_by_evidence_route": dict(route_counts),
         "excluded_novel": excluded,
+        "unresolved_ends": unresolved_ends,
+        "read_continuation": read_continuation,
         "reads_in_emitted_rows": reads_in_emitted_rows,
         "per_sample_reads_in_emitted_rows": per_sample_emitted,
     }
@@ -3591,6 +5329,7 @@ def validate_madc(generated_path: Path, expected_path: Path) -> Dict[str, object
             "generated": len(generated_samples),
             "expected": len(expected_samples),
         },
+        "count_overflow": {"generated": generated["count_overflow"], "expected": expected["count_overflow"]},
         "allele_rows": {
             "common": len(common_rows),
             "generated": len(generated_rows),
@@ -3657,7 +5396,7 @@ def run_merge_pairs(args: argparse.Namespace) -> int:
             raise MadcError(f"Missing mate file for {sample}: {r2_path.name}")
         tasks.append(
             (str(r1_path), str(r2_path), str(out_dir / f"{sample}.fastq.gz"),
-             sample, args.min_overlap, args.max_mismatch_rate, args.unmerged)
+             sample, args.min_overlap, args.max_mismatch_rate, args.unmerged, args.gzip_level)
         )
     totals: Counter = Counter()
     if args.jobs == 1:
@@ -4389,7 +6128,7 @@ def _evidence_rule(args: argparse.Namespace) -> EvidenceRule:
     )
 
 
-def _assignment_settings(args: argparse.Namespace) -> AssignmentSettings:
+def _assignment_settings(args: argparse.Namespace, families: Tuple[Tuple[int, ...], ...] = ()) -> AssignmentSettings:
     """The read-pass settings, which are also the cache key."""
     return AssignmentSettings(
         tag_length=args.tag_length,
@@ -4398,7 +6137,40 @@ def _assignment_settings(args: argparse.Namespace) -> AssignmentSettings:
         partial_min_length=args.min_partial_length,
         gap_band=args.max_indel_length if args.gapped_rescue == "on" else 0,
         leading_anchor=(getattr(args, "leading_anchor", None) or "").upper(),
+        tile_families=families,
+        leading_anchor_mismatches=args.leading_anchor_mismatches,
     )
+
+
+def _report_tile_families(loci: Sequence[Locus], families: Tuple[Tuple[int, ...], ...], mode: str) -> None:
+    """Name the tile families on stderr, and the tiles a narrower mode leaves tied."""
+    def describe(groups: Sequence[Tuple[int, ...]]) -> str:
+        shown = ", ".join("+".join(loci[index].marker for index in group) for group in groups[:5])
+        return shown + (f" and {len(groups) - 5} more" if len(groups) > 5 else "")
+
+    if families:
+        declared_of = _declared_locus_groups(loci)
+        detected = sum(
+            1 for family in families
+            if not declared_of[family[0]] or len({declared_of[index] for index in family}) > 1
+        )
+        print(
+            f"generate: {len(families)} tile famil{'y' if len(families) == 1 else 'ies'} "
+            f"({sum(map(len, families))} markers; {detected} detected, {len(families) - detected} declared by "
+            f"LocusGroup); a read is credited to every tile it fits: "
+            f"{describe(families)}",
+            file=sys.stderr,
+        )
+    if mode != "auto":
+        linked = {index for family in families for index in family}
+        missed = [family for family in tile_families(loci, "auto") if not linked.issuperset(family)]
+        if missed:
+            print(
+                f"warning: {sum(map(len, missed))} markers read a tag window shared with another marker but are "
+                f"not linked with --tile-groups {mode}, so reads that fit them equally are dropped as ambiguous: "
+                f"{describe(missed)}; declare a LocusGroup or use --tile-groups auto",
+                file=sys.stderr,
+            )
 
 
 def _discover_samples(args: argparse.Namespace) -> Tuple[List[Sample], Path, List[Path]]:
@@ -4453,15 +6225,21 @@ def _assign_samples(
     settings: AssignmentSettings,
     cache_dir: Optional[str],
     jobs: int,
+    cache_gzip_level: int = GZIP_LEVEL_DEFAULT,
+    keep_quality: bool = True,
 ) -> List[SampleResult]:
     """Stage 2: per-sample read processing — the only FASTQ-touching, expensive
-    stage — parallel across samples and skipped entirely on cache hits."""
+    stage — parallel across samples and skipped entirely on cache hits.
+
+    ``keep_quality`` is False when no evidence route reads the per-sequence
+    quality tallies: the results then come back without them
+    (_process_sample_worker)."""
     primer_index = PrimerIndex(loci)
     cache_fingerprint = _cache_fingerprint(loci, settings.cache_arguments())[:16]
     worker_arguments = []
     for sample in samples:
         cache_path = Path(cache_dir) / f"{sample.sample_id}.{cache_fingerprint}.json.gz" if cache_dir else None
-        worker_arguments.append((sample, loci, primer_index, settings, cache_path))
+        worker_arguments.append((sample, loci, primer_index, settings, cache_path, cache_gzip_level, keep_quality))
     print(f"Processing {len(samples)} samples across {len(loci)} loci with {jobs} worker(s)...", file=sys.stderr)
     if jobs == 1:
         results = []
@@ -4494,10 +6272,15 @@ def _generate_provenance(args: argparse.Namespace) -> str:
             f"primer_mismatches={args.primer_mismatches}",
             f"gapped_rescue={args.gapped_rescue}",
             f"max_indel_length={args.max_indel_length}",
+            f"tile_groups={args.tile_groups}",
             f"annotations={args.annotations}",
             f"partial_read_mode={args.partial_read_mode}",
             f"min_partial_length={args.min_partial_length}",
-            *([f"leading_anchor={args.leading_anchor.upper()}"] if getattr(args, "leading_anchor", None) else []),
+            *(
+                [f"leading_anchor={args.leading_anchor.upper()}", f"leading_anchor_mismatches={args.leading_anchor_mismatches}"]
+                if getattr(args, "leading_anchor", None) else []
+            ),
+            *(["remove_primers=on"] if args.remove_primers == "on" else []),   # absent when off: the default line is unchanged
             f"denoise_distance={args.denoise_distance}",
             f"global_denoise_distance={args.global_denoise_distance}",
             f"denoise_alpha={args.denoise_alpha}",
@@ -4523,6 +6306,7 @@ def _output_options(args: argparse.Namespace, samples: Sequence[Sample], output:
         preamble=preamble,
         annotations=args.annotations == "on",
         variants_path=output.with_suffix(output.suffix + ".variants.csv"),
+        remove_primers=args.remove_primers == "on",
     )
 
 
@@ -4534,8 +6318,16 @@ def _read_accounting(
     return {
         "reads_total": total("reads_total"),
         "reads_no_leading_anchor": total("reads_no_leading_anchor"),
+        # Of the reads that went on past the anchor, those cut at a placement
+        # one substitution away (--leading-anchor-mismatches 1).
+        "reads_leading_anchor_mismatch": total("reads_leading_anchor_mismatch"),
         "reads_assigned_full_length": total("reads_assigned"),
         "reads_assigned_gapped": total("reads_assigned_gapped"),
+        # A read credited to several tiles of one family counts once above;
+        # these are the further credits.  From here on the ledger counts
+        # (marker, read) credits, which equal reads for a panel without tiles.
+        "tile_extra_credits_full_length": total("tile_extra_credits"),
+        "tile_extra_credits_partial": total("partial_tile_extra_credits"),
         "reads_n_mapped": total("reads_n_mapped"),
         "reads_n_dropped": total("reads_n_dropped"),
         "partial_reads_added_to_counts": partial_summary.get("reads_assigned", 0),
@@ -4556,11 +6348,14 @@ def _generate_parameters(args: argparse.Namespace, settings: AssignmentSettings,
         "primer_mismatches": args.primer_mismatches,
         "gapped_rescue": args.gapped_rescue,
         "max_indel_length": args.max_indel_length,
+        "tile_groups": args.tile_groups,
         "annotations": args.annotations,
+        "remove_primers": args.remove_primers,
         "partial_read_mode": args.partial_read_mode,
         "minimum_partial_length": args.min_partial_length,
         "leading_anchor": (getattr(args, "leading_anchor", None) or "").upper() or None,
         "leading_anchor_detected": bool(getattr(args, "leading_anchor_detected", False)),
+        "leading_anchor_mismatches": args.leading_anchor_mismatches if getattr(args, "leading_anchor", None) else None,
         "sample_denoise_distance": args.denoise_distance,
         "global_denoise_distance": args.global_denoise_distance,
         "denoise_alpha": args.denoise_alpha,
@@ -4587,6 +6382,14 @@ def _write_json(path: Path, payload: Mapping[str, object]) -> None:
 def run_generate(args: argparse.Namespace) -> int:
     """The pipeline, stage by stage (see the module docstring)."""
     _resolve_generate_defaults(args)
+    if args.remove_primers == "on" and args.annotations == "off":
+        # Only the Variants column records which rows of a table without primers end at their right
+        # primer and which were read through an indel a primer verified.  A table without it cannot
+        # be told from one with primers, and downstream tools would read some of those indels as substitutions.
+        raise MadcError(
+            "--remove-primers on cannot be combined with --annotations off: the Variants column is what tells "
+            "downstream tools how each row of a table without primers was read. Keep the annotations, or keep the primers."
+        )
     loci = _define_panel(args)
     rule = _evidence_rule(args)
     samples, fastq_directory, metadata_paths = _discover_samples(args)
@@ -4594,14 +6397,19 @@ def run_generate(args: argparse.Namespace) -> int:
         args, [Path(sample.fastq) for sample in samples],
         {tag[:LEADING_ANCHOR_PREFIX] for locus in loci for tag in (locus.ref_tag, locus.alt_tag)}, "generate",
     )
-    settings = _assignment_settings(args)
+    families = tile_families(loci, args.tile_groups)
+    _report_tile_families(loci, families, args.tile_groups)
+    settings = _assignment_settings(args, families)
     _warn_about_evidence_routes(rule, len(samples))
-    results = _assign_samples(samples, loci, settings, args.cache_dir, args.jobs)
+    results = _assign_samples(
+        samples, loci, settings, args.cache_dir, args.jobs, args.cache_gzip_level,
+        keep_quality=rule.quality_route_enabled,
+    )
     # Stage 3: optional partial-read salvage; stages 4-5: evidence and denoising
     # with evidence-passing sequences protected from absorption.
     results, partial_summary = apply_partial_reads(results, loci, mode=args.partial_read_mode, rule=rule)
     denoise = DenoiseSettings(args.denoise_distance, args.global_denoise_distance, args.denoise_alpha)
-    results = finalize_counts(results, loci, denoise, rule, gap_band=settings.gap_band, jobs=args.jobs)
+    results = finalize_counts(results, loci, denoise, rule, gap_band=settings.gap_band, jobs=args.jobs, release=True)
     # Stage 6: evidence-gated emission with forced canonical rows.
     output = Path(args.output)
     output_summary = write_madc(output, loci, results, rule, _output_options(args, samples, output), settings.gap_band)
@@ -4626,6 +6434,7 @@ def run_generate(args: argparse.Namespace) -> int:
         "panel_fingerprint_sha256": panel_fingerprint(loci),
         "parameters": _generate_parameters(args, settings, output),
         "loci": len(loci),
+        "tile_families": [[loci[index].marker for index in family] for family in families],
         "samples": len(samples),
         "read_accounting": _read_accounting(results, partial_summary, output_summary),
         "output_summary": output_summary,
@@ -4636,9 +6445,36 @@ def run_generate(args: argparse.Namespace) -> int:
         ],
     }
     _write_json(qc_path, qc)
+    if "primer_removal" in output_summary:
+        print(primer_removal_notice(output_summary["primer_removal"], len(loci)), file=sys.stderr)
     print(f"Wrote {output_summary['rows']:,} allele rows to {output}", file=sys.stderr)
     print(f"Wrote QC/provenance to {qc_path}", file=sys.stderr)
     return 0
+
+
+def primer_removal_notice(removal: Mapping[str, object], marker_count: int) -> str:
+    """The line ``generate`` prints after it wrote a table without primers.
+
+    It says how many rows still end in their right primer, and why, because
+    the table itself does not mark them.
+    """
+    length = removal["amplicon_length"]
+    notice = (
+        f"Removed primers: the right primer was located at {removal['markers_by_right_primer'].get('located', 0):,} "
+        f"of {marker_count:,} markers ("
+        + (f"amplicon length {length}" if length else "the panel shows no single amplicon length")
+        + f"); {removal['rows_merged']:,} rows became identical to another and were added to it"
+    )
+    reasons = Counter(row["reason"] for row in removal["rows_right_primer_kept"])
+    if reasons:
+        notice += (
+            f"; rows that kept their right primer: {sum(reasons.values()):,} ({reasons['target']:,} to keep the target "
+            f"base, {reasons['short']:,} too short to cut, {reasons['collision']:,} to stay apart from a row of another "
+            "allele), listed in the QC file under primer_removal.rows_right_primer_kept"
+        )
+    if removal["markers_right_primer_kept"]:
+        notice += f"; markers that kept the right primer on every row: {removal['markers_right_primer_kept']:,}"
+    return notice
 
 
 def run_validate(args: argparse.Namespace) -> int:
@@ -5034,6 +6870,13 @@ def nonnegative_int(value: str) -> int:
     return parsed
 
 
+def compression_level(value: str) -> int:
+    parsed = int(value)
+    if not 1 <= parsed <= 9:
+        raise argparse.ArgumentTypeError("must be from 1 to 9")
+    return parsed
+
+
 def probability(value: str) -> float:
     parsed = float(value)
     if not 0 < parsed <= 1:
@@ -5104,12 +6947,12 @@ def _add_design_command(subparsers) -> None:
 def _add_infer_design_command(subparsers) -> None:
     infer = subparsers.add_parser(
         "infer-design",
-        help="infer the reference-tag panel from the probe design and the reads when the primer file is unavailable",
+        help="infer the reference-tag panel from the probe design and reads when no primer file is available",
         description=(
-            "Infer each marker's Ref and Alt tags from the probe design and the reads, for panels whose primer "
-            "file is not available. Reads vote for each locus's tag window: exact prefix matches decide first, "
-            "and a fuzzy pass runs only for loci with no exact votes. Loci that cannot be resolved are left out "
-            "and listed, with the reason, in the QC report."
+            "Infer each marker's canonical Ref and Alt tags from the probe design and FASTQ reads when the "
+            "primer file is unavailable. Reads vote for candidate tag windows in two tiers: exact prefix matches "
+            "decide first, and a fuzzy pass runs only for loci with no exact votes. Unresolved loci are omitted "
+            "from the panel and logged with their reasons in the QC report."
         ),
     )
     infer.add_argument("--probe-design", required=True, help="probe-design TSV or CSV with bracketed variants")
@@ -5117,49 +6960,49 @@ def _add_infer_design_command(subparsers) -> None:
     infer.add_argument(
         "--leading-anchor",
         default=None,
-        help="constant sequence preceding the amplicon in raw deliveries, or 'auto' to detect it (see generate --leading-anchor); reads without it do not vote",
+        help="constant sequence before the amplicon in raw deliveries, or 'auto' to detect it (reads without an exact match do not vote)",
     )
     infer.add_argument(
         "--tag-length",
         type=positive_int,
         default=TAG_LENGTH_DEFAULT,
-        help="reported tag length of the panel, e.g. 54, 81, or 109 (default: 81)",
+        help="tag length of the panel, e.g. 54, 81, or 109 (default: 81)",
     )
     infer.add_argument(
         "--min-identity",
         type=probability,
         default=0.80,
-        help="minimum identity for fuzzy-pass votes, as in generate (default: 0.80)",
+        help="minimum identity for fuzzy-tier votes, matching generate (default: 0.80)",
     )
     infer.add_argument(
         "--dominance-ratio",
         type=ratio_at_least_one,
         default=10.0,
-        help="a winning window must have at least this many times the runner-up's votes (default: 10)",
+        help="minimum vote ratio of the winning window over the runner-up (default: 10)",
     )
     infer.add_argument(
         "--fuzzy-min-reads",
         type=nonnegative_int,
         default=30,
-        help="fuzzy-pass votes needed to resolve a locus with no exact votes; 0 disables the fuzzy pass (default: 30)",
+        help="minimum fuzzy-tier votes required to resolve a locus with no exact votes, or 0 to disable the fuzzy tier (default: 30)",
     )
     infer.add_argument(
         "--fuzzy-min-samples",
         type=nonnegative_int,
         default=2,
-        help="distinct samples that must contribute fuzzy votes (default: 2)",
+        help="minimum distinct samples required to contribute fuzzy votes (default: 2)",
     )
     infer.add_argument(
         "--anchor-min-length",
         type=positive_int,
         default=15,
-        help="shortest pseudo-primer anchor to try (default: 15)",
+        help="shortest synthetic assignment anchor to try (default: 15)",
     )
     infer.add_argument(
         "--anchor-max-length",
         type=positive_int,
         default=30,
-        help="longest pseudo-primer anchor; an anchor always ends before the variant (default: 30)",
+        help="longest synthetic assignment anchor, always capped before the variant (default: 30)",
     )
     _add_jobs_argument(infer)
     infer.add_argument("--output", required=True, help="reference-tag CSV to write")
@@ -5172,11 +7015,10 @@ def _add_merge_pairs_command(subparsers) -> None:
         "merge-pairs",
         help="merge overlapping paired-end reads into single fragment reads",
         description=(
-            "Merge each overlapping R1/R2 pair into one fragment read, before normalize-reads or generate. R2 is "
-            "reverse-complemented and the best-scoring overlap is used (overlap length with a penalty for "
-            "each mismatch). Adapter read-through falls outside the "
-            "overlap and never reaches the merged read, so no adapter trimming is needed. Use this only when "
-            "mates overlap."
+            "Merge overlapping R1/R2 read pairs into single consensus fragments before running normalize-reads or "
+            "generate. R2 is reverse-complemented and aligned against R1 using the best-scoring overlap (overlap "
+            "length minus 5 per mismatch). Read-through adapter bases fall outside the overlap and are trimmed "
+            "automatically. Use only when mates overlap (or pass --unmerged pool for mixed libraries)."
         ),
     )
     merge.add_argument("--fastq-dir", required=True, help="folder holding paired FASTQ(.gz) files")
@@ -5184,17 +7026,24 @@ def _add_merge_pairs_command(subparsers) -> None:
     merge.add_argument("--r2-suffix", default="_R2.fastq.gz", help="filename suffix of the R2 mate (default: _R2.fastq.gz)")
     merge.add_argument(
         "--min-overlap", type=positive_int, default=15,
-        help="shortest overlap, in bases, that lets a pair merge (default: 15)",
+        help="minimum overlap length in bases required to merge a pair (default: 15)",
     )
     merge.add_argument(
         "--max-mismatch-rate", type=float, default=0.1,
-        help="mismatch fraction tolerated inside the overlap (default: 0.1)",
+        help="maximum mismatch fraction tolerated inside the overlap (default: 0.1)",
     )
     merge.add_argument(
         "--unmerged", choices=("r1", "pool", "drop"), default="r1",
         help=(
-            "pairs that do not merge: keep the R1 (default), keep both mates (pool; for dual-anchored "
-            "designs whose mates cover opposite halves of the locus), or drop the pair"
+            "handling of unmerged pairs: r1 keeps R1, pool keeps both mates as separate single-end reads "
+            "(for dual-anchored designs whose mates cover opposite locus halves), and drop discards the pair (default: r1)"
+        ),
+    )
+    merge.add_argument(
+        "--gzip-level", type=compression_level, default=GZIP_LEVEL_DEFAULT, metavar="1-9",
+        help=(
+            "gzip compression level of the merged FASTQs, from 1 (fastest) to 9 (smallest files). "
+            f"(default: {GZIP_LEVEL_DEFAULT})"
         ),
     )
     _add_jobs_argument(merge)
@@ -5205,66 +7054,64 @@ def _add_merge_pairs_command(subparsers) -> None:
 def _add_window_scan_command(subparsers) -> None:
     scan = subparsers.add_parser(
         "window-scan",
-        help="try several tag lengths on a subset of samples and recommend one",
+        help="evaluate candidate tag lengths on a sample subset and recommend one",
         description=(
-            "Run normalize-reads and generate at each candidate tag length on a subset of samples, measure "
-            "read retention, cleanliness and haplotype information, and recommend a length. Use it before "
-            "the first normalize-reads run of a new panel."
+            "Run normalize-reads and generate across candidate tag lengths on a representative sample subset, "
+            "measure read retention, assignment rate, cleanliness, and novel information rate, and recommend an "
+            "optimal window length before the first normalize-reads run of a new panel."
         ),
     )
     scan.add_argument("--probe-design", required=True, help="probe-design TSV or CSV with bracketed variants")
     _add_fastq_arguments(scan)
     scan.add_argument(
         "--lengths", required=True,
-        help="comma-separated candidate tag lengths to run in full, e.g. 41,61,81,110",
+        help="comma-separated candidate tag lengths to evaluate in full, e.g. 41,61,81,110",
     )
     scan.add_argument(
         "--scan-seed", type=int, default=None,
-        help="draw the --scan-samples subset at random with this seed instead of taking the first files in sorted order",
+        help="random seed for drawing the --scan-samples subset instead of taking the first sorted files",
     )
     scan.add_argument(
         "--generate-args", default="",
-        help="extra generate flags for every candidate run, quoted as one string (e.g. \"--min-supporting-freq 0.1\")",
+        help="extra generate flags passed to every candidate run, quoted as one string (e.g. \"--min-supporting-freq 0.1\")",
     )
     scan.add_argument(
         "--scan-samples", type=positive_int, default=6,
-        help="number of samples each candidate runs on: the first in sorted order, or a --scan-seed draw (default: 6)",
+        help="number of samples evaluated per candidate length, using the first sorted files or a --scan-seed draw (default: 6)",
     )
     scan.add_argument(
         "--scan-draws", type=positive_int, default=1,
         help=(
-            "independent sample draws to sweep (seeds --scan-seed, +1, +2, ...; default: 1); with more than one, "
-            "each draw's recommendation and their agreement are reported, so you can see whether the "
-            "recommendation depends on which samples were scanned"
+            "number of independent sample draws using seeds --scan-seed (or 0), +1, +2, and so on. With multiple "
+            "draws, the report records each draw's recommendation and stability across draws (default: 1)"
         ),
     )
     scan.add_argument(
         "--grid-step", type=positive_int, default=10,
-        help="step for the dense predicted-retention grid from the coverage pass (default: 10)",
+        help="step size for the dense predicted-retention grid from the coverage pass (default: 10)",
     )
     scan.add_argument(
         "--info-band", type=probability, default=0.10,
         help=(
-            "survival tolerance for the information tiebreak: candidates within this fraction of "
-            "the best survival (retention x assignment x cleanliness) are eligible, and the most "
-            "informative eligible length is recommended (default: 0.10)"
+            "select the most informative length whose survival (retention x assignment x cleanliness) falls "
+            "within this fraction of the maximum survival (default: 0.10)"
         ),
     )
     scan.add_argument(
         "--anchor-length", type=positive_int, default=12,
-        help="as in normalize-reads; used for the coverage pass and every candidate run (default: 12)",
+        help="same as normalize-reads, applied to the coverage pass and every candidate run (default: 12)",
     )
     scan.add_argument(
         "--kmer-size", type=positive_int, default=21,
-        help="as in normalize-reads; used for the coverage pass and every candidate run (default: 21)",
+        help="same as normalize-reads, applied to the coverage pass and every candidate run (default: 21)",
     )
     scan.add_argument(
         "--str-penalty", type=float, default=0.002,
-        help="as in normalize-reads; used for the coverage pass and every candidate run (default: 0.002)",
+        help="same as normalize-reads, applied to the coverage pass and every candidate run (default: 0.002)",
     )
     scan.add_argument(
         "--group-routing", choices=("nearest", "covered"), default="nearest",
-        help="passed to the candidate normalize-reads runs; use covered for merged, tiled input (default: nearest)",
+        help="passed to candidate normalize-reads runs (use covered for merged, tiled input) (default: nearest)",
     )
     _add_jobs_argument(scan)
     scan.add_argument("--out-dir", required=True, help="folder for per-length runs and the scan report")
@@ -5274,12 +7121,13 @@ def _add_window_scan_command(subparsers) -> None:
 def _add_normalize_reads_command(subparsers) -> None:
     normalize = subparsers.add_parser(
         "normalize-reads",
-        help="orient and window reads that do not start at a primer (e.g. AgriSeq), ready for generate",
+        help="orient and window reads that do not start at a fixed primer (e.g. AgriSeq) for generate",
         description=(
-            "For platforms such as AgriSeq (Ion Torrent) whose reads do not start at a fixed primer. Each read "
-            "is located against the probe-design targets, oriented forward, and cut to a fixed-length window "
-            "containing the variant. Writes one FASTQ per sample plus a window reference-tags CSV, ready for "
-            "generate. Pass the first run's CSV to later runs with --reuse-tags."
+            "Normalize reads from platforms such as AgriSeq (Ion Torrent) or Flex-Seq that do not begin at a "
+            "fixed primer boundary. Uses a k-mer lookup table built from probe-design targets to locate each "
+            "read, re-orient it to the forward strand, and excise a fixed-length window surrounding the target "
+            "variant. Writes normalized per-sample FASTQs and a window reference-tags CSV for generate. Reuse the "
+            "baseline CSV on subsequent batches with --reuse-tags."
         ),
     )
     normalize.add_argument("--probe-design", required=True, help="probe-design TSV or CSV with bracketed variants")
@@ -5288,16 +7136,16 @@ def _add_normalize_reads_command(subparsers) -> None:
         "--tag-length",
         type=positive_int,
         default=41,
-        help="window length to cut; shorter windows lose fewer reads to indels on indel-prone chemistries (default: 41)",
+        help="excised window length in bases (shorter windows lose fewer reads on indel-prone chemistries) (default: 41)",
     )
     normalize.add_argument(
         "--window-placement",
         choices=("auto", "center"),
         default="auto",
         help=(
-            "auto learns each marker's window from observed read coverage (extra pass); center needs no read data "
-            "(default: auto).  With --reuse-tags the windows are fixed, and auto instead runs the pass to score "
-            "the frozen windows against this run's reads (freeze_health in the QC); center skips it"
+            "auto learns each marker's window from read coverage (one extra pass), while center uses the target "
+            "midpoint without scanning reads. With --reuse-tags, auto scores the frozen windows against the new "
+            "reads (freeze_health in QC) and center skips scoring (default: auto)"
         ),
     )
     normalize.add_argument(
@@ -5305,16 +7153,15 @@ def _add_normalize_reads_command(subparsers) -> None:
         type=positive_int,
         default=12,
         help=(
-            "minimum assignment-anchor prefix length; anchors grow per locus only where window "
-            "prefixes collide, and the variant is always kept out of the anchor (default: 12)"
+            "minimum synthetic assignment anchor length. Anchors grow per locus only where window prefixes "
+            "collide and never include the target variant (default: 12)"
         ),
     )
     normalize.add_argument(
         "--reuse-tags",
         help=(
-            "window reference-tags CSV from a previous normalize-reads run to reuse verbatim, freezing "
-            "window placement across runs of the same panel so microhaplotype sequences stay comparable "
-            "(--anchor-length is ignored; --window-placement auto scores the frozen windows, center skips that)"
+            "baseline window reference-tags CSV from an earlier normalize-reads run to reuse verbatim so "
+            "microhaplotype definitions stay consistent across batches (--anchor-length is ignored)"
         ),
     )
     normalize.add_argument(
@@ -5322,11 +7169,9 @@ def _add_normalize_reads_command(subparsers) -> None:
         choices=("nearest", "covered"),
         default="nearest",
         help=(
-            "how a read covering several windows of one LocusGroup is routed: 'nearest' (default) sends it "
-            "to the one tile whose window center is nearest the read's center; 'covered' cuts a window at "
-            "every tile the read fully covers. Use covered with merged full-span fragments: they all share "
-            "the amplicon's center, so with nearest one tile would get almost every read. In both modes "
-            "each window counts each fragment at most once"
+            "routing for reads covering multiple windows in a LocusGroup: nearest assigns the read to the tile "
+            "whose window center is closest to the read's center, while covered excises a window at every tile "
+            "the read fully covers (recommended for merged full-span fragments) (default: nearest)"
         ),
     )
     normalize.add_argument(
@@ -5334,16 +7179,15 @@ def _add_normalize_reads_command(subparsers) -> None:
         type=float,
         default=0.002,
         help=(
-            "auto placement: coverage penalty per tandem-repeat bp (unit sizes 1-3) beyond 4 in a candidate "
-            "window; steers windows away from repeats where reads carrying one allele are lost more often "
-            "(0 disables; default: 0.002)"
+            "auto placement coverage penalty per tandem-repeat base (1-3 bp units) beyond 4 bp in a candidate "
+            "window to steer windows away from repeats, or 0 to disable (default: 0.002)"
         ),
     )
     normalize.add_argument(
         "--kmer-size",
         type=positive_int,
         default=21,
-        help="k-mer length for locating reads against the design targets (default: 21)",
+        help="k-mer length used to locate reads against probe-design targets (default: 21)",
     )
     _add_jobs_argument(normalize)
     normalize.add_argument("--out-dir", required=True, help="folder for the normalized per-sample FASTQs")
@@ -5356,13 +7200,13 @@ def _add_generate_command(subparsers) -> None:
     """``generate``'s options, grouped by the pipeline stage each one feeds."""
     generate = subparsers.add_parser(
         "generate",
-        help="count alleles in every sample and write the MADC table",
+        help="assign reads, discover microhaplotypes, denoise errors, and write the MADC table",
         description=(
-            "Assign reads to markers, count exact tag sequences per sample, report new microhaplotypes that "
-            "pass the evidence rules, remove sequencing errors by denoising, and write a raw MADC table plus "
-            "a QC/provenance JSON. Run one generate over the whole cohort: the reproducibility route counts "
-            "supporting samples within the run. The raw MADC goes through HapApp before BIGr and other "
-            "downstream tools."
+            "Assign reads to target loci, count exact tag sequences per sample, discover novel microhaplotypes "
+            "passing the evidence rules, merge sequencing errors by denoising, and write a raw MADC table along "
+            "with a QC/provenance JSON. Process the full cohort in a single generate invocation so the "
+            "reproducibility route evaluates all samples together. Pass the raw MADC through HapApp before using "
+            "BIGr or other downstream tools."
         ),
     )
     panel = generate.add_argument_group("panel and samples (stage 1)")
@@ -5371,15 +7215,12 @@ def _add_generate_command(subparsers) -> None:
     panel.add_argument("--probe-design", help="DArT probe-design TSV or CSV (use with --primers)")
     panel.add_argument(
         "--reference-tags",
-        help=(
-            "reference-tag CSV from design, infer-design or normalize-reads, or curated by hand; "
-            "use instead of --primers/--probe-design"
-        ),
+        help="reference-tag CSV from design, infer-design, or normalize-reads (use instead of --primers/--probe-design)",
     )
     panel.add_argument(
         "--target-metadata",
         nargs="*",
-        help="target-manifest CSV(s); defaults to targets_*.csv in the FASTQ folder",
+        help="target-manifest CSV(s) (default: targets_*.csv in the FASTQ folder)",
     )
     panel.add_argument(
         "--sample-name-field",
@@ -5389,16 +7230,15 @@ def _add_generate_command(subparsers) -> None:
     panel.add_argument(
         "--sample-lookup",
         help=(
-            "two-column CSV/TSV mapping FASTQ-derived sample ids to sample names; replaces the output "
-            "column names (every run sample must be mapped) while the preamble targetid row keeps the "
-            "FASTQ ids, matching the raw-MADC layout"
+            "two-column CSV/TSV mapping every run's FASTQ sample ID to its output sample name (renames sample "
+            "columns while keeping FASTQ IDs in the preamble targetid row)"
         ),
     )
     panel.add_argument(
         "--tag-length",
         type=positive_int,
         default=TAG_LENGTH_DEFAULT,
-        help=f"tag length; must match the panel, e.g. 41 after normalize-reads (default: {TAG_LENGTH_DEFAULT})",
+        help=f"tag length matching the panel, e.g. 41 after normalize-reads (default: {TAG_LENGTH_DEFAULT})",
     )
 
     assignment = generate.add_argument_group("read assignment (stage 2)")
@@ -5407,20 +7247,29 @@ def _add_generate_command(subparsers) -> None:
         type=probability,
         default=0.80,
         help=(
-            "minimum identity to the marker's Ref or Alt tag, counting substitutions only; a gapped "
-            "alignment uses the same edit limit (default: 0.80)"
+            "minimum substitution-only identity to the marker's Ref or Alt tag. Gapped alignments use the same "
+            "edit limit (default: 0.80)"
         ),
     )
     assignment.add_argument(
         "--leading-anchor",
         default=None,
         help=(
-            "constant sequence that precedes the amplicon in every read of a raw delivery (DArT raw "
-            "FASTQs carry an inline barcode and the common sequence GATGGATCCAGTGC); each read is cut "
-            f"to start right after its first occurrence within the first {LEADING_ANCHOR_SEARCH} bases "
-            "beyond the anchor's length, and reads without it are counted as reads_no_leading_anchor; "
-            "'auto' detects the anchor from the first FASTQ (default: none; preprocessed deliveries are "
-            "primer-started, and a run whose reads carry an undeclared constant prefix stops and names it)"
+            "constant sequence preceding the amplicon in raw deliveries (DArT: GATGGATCCAGTGC). Cuts each read "
+            f"where the anchor ends. 'auto' detects it from up to {LEADING_ANCHOR_FILES} FASTQs. Without this "
+            "option, raw deliveries stop with an error naming the detected anchor (default: none)"
+        ),
+    )
+    assignment.add_argument(
+        "--leading-anchor-mismatches",
+        type=int,
+        choices=(0, 1),
+        default=LEADING_ANCHOR_MISMATCHES_DEFAULT,
+        help=(
+            "substitutions allowed in the leading anchor. With 1, reads lacking an exact match are cut after "
+            "their unique one-substitution placement. Anchors under "
+            f"{LEADING_ANCHOR_MISMATCH_MIN_LENGTH} bases always require an exact match "
+            f"(default: {LEADING_ANCHOR_MISMATCHES_DEFAULT})"
         ),
     )
     assignment.add_argument(
@@ -5428,26 +7277,33 @@ def _add_generate_command(subparsers) -> None:
         type=int,
         choices=(0, 1),
         default=1,
-        help=(
-            "mismatches allowed when matching a read's start to a primer/anchor (default: 1). With 0, "
-            "reads from Match haplotypes whose distinguishing SNP falls inside the anchor are lost"
-        ),
+        help="mismatches allowed when matching a read's start to a left primer or anchor (default: 1)",
     )
     assignment.add_argument(
         "--gapped-rescue",
         choices=("on", "off"),
         default="on",
         help=(
-            "give reads that fail the substitution-only identity check for every marker one gapped "
-            "alignment under the same edit limit, so undesigned indels are counted instead of dropped "
-            "(default: on)"
+            "attempt one banded gapped alignment for reads failing the substitution-only identity check across "
+            "all candidate markers, and classify targets and Variants through accepted gaps. With off, rows are "
+            "read at fixed offsets, which can misclassify indel rows (default: on)"
         ),
     )
     assignment.add_argument(
         "--max-indel-length",
         type=positive_int,
         default=GAP_BAND_DEFAULT,
-        help=f"widest gap (alignment band) a gapped alignment may use (default: {GAP_BAND_DEFAULT})",
+        help=f"maximum gap length (alignment band width) allowed during gapped alignment (default: {GAP_BAND_DEFAULT})",
+    )
+    assignment.add_argument(
+        "--tile-groups",
+        choices=("auto", "declared", "off"),
+        default="auto",
+        help=(
+            "credit reads matching multiple tiled markers from the same amplicon to each matching tile instead of "
+            "dropping them as ties: auto links declared LocusGroup tiles and detects undeclared ones, declared "
+            "links only declared groups, and off disables tile linking (default: auto)"
+        ),
     )
     assignment.add_argument(
         "--partial-read-mode",
@@ -5455,90 +7311,83 @@ def _add_generate_command(subparsers) -> None:
         choices=("on", "off"),
         default="on",
         help=(
-            "handling of reads shorter than --tag-length: on adds such a read to the one full-length "
-            "allele whose start it matches exactly, only when that allele already passes the evidence rules "
-            "and the read is longer than every prefix shared between that locus's alleles, so partial reads "
-            "cannot create an allele or change an allele ratio (default: on); off drops them"
+            "on credits reads shorter than --tag-length to a single evidence-passing allele whose prefix they "
+            "match, provided the read is longer than any prefix shared by two alleles at that locus. off discards "
+            "partial reads (default: on)"
         ),
     )
     assignment.add_argument(
         "--min-partial-length",
         type=positive_int,
         default=None,
-        help=(
-            "minimum length for a partial read to be counted with --partial-read-mode on "
-            "(default: --tag-length minus 9)"
-        ),
+        help="minimum read length salvaged when --partial-read-mode is on (default: --tag-length minus 9)",
     )
     assignment.add_argument(
         "--cache-dir",
         help=(
-            "folder for a reusable per-sample cache, so re-runs skip the read pass. The cache is rebuilt "
-            "when the panel or --tag-length, --min-identity, --leading-anchor, --primer-mismatches, "
-            "--gapped-rescue, --max-indel-length or --min-partial-length changes"
+            "folder for reusable per-sample assignment caches so reruns skip the read pass. A cache is reused "
+            "only when the panel, tile families, --tag-length, --min-identity, --leading-anchor (and its "
+            "mismatches), --primer-mismatches, --gapped-rescue, --max-indel-length, and --min-partial-length match"
+        ),
+    )
+    assignment.add_argument(
+        "--cache-gzip-level", type=compression_level, default=GZIP_LEVEL_DEFAULT, metavar="1-9",
+        help=(
+            "gzip compression level of the caches written to --cache-dir, from 1 (fastest) to 9 (smallest files). "
+            f"Generate reuses a cache written at any level (default: {GZIP_LEVEL_DEFAULT})"
         ),
     )
     _add_jobs_argument(assignment)
 
-    evidence = generate.add_argument_group("evidence (stage 4: which new sequences are reported)")
+    evidence = generate.add_argument_group("evidence (stage 4: which novel sequences become rows)")
     evidence.add_argument(
         "--min-global-count",
         type=positive_int,
         default=1,
-        help="minimum project-wide reads for a newly discovered allele (default: 1)",
+        help="minimum total reads across the project required for a novel allele (default: 1)",
     )
     evidence.add_argument(
         "--reproducible-min-reads",
         type=positive_int,
         default=10,
-        help="reproducibility route: reads per sample counted toward --reproducible-min-samples (default: 10)",
+        help="reproducibility route: minimum reads a sample needs to count toward --reproducible-min-samples (default: 10)",
     )
     evidence.add_argument(
         "--reproducible-min-samples",
         type=nonnegative_int,
         default=2,
         help=(
-            "reproducibility route: a new allele needs at least --reproducible-min-reads reads in at "
-            "least this many samples; 0 disables the route (default: 2)"
+            "reproducibility route: minimum samples required with at least --reproducible-min-reads reads, or 0 "
+            "to disable the route (default: 2)"
         ),
     )
     evidence.add_argument(
         "--depth-min-reads",
         type=nonnegative_int,
         default=30,
-        help=(
-            "depth route: reads within one sample that are enough on their own to report a new allele, so "
-            "alleles found in only one sample can still be reported when samples are not replicated; "
-            "0 disables the route (default: 30)"
-        ),
+        help="depth route: reads in a single sample sufficient to report a novel allele, or 0 to disable (default: 30)",
     )
     evidence.add_argument(
         "--discovery-min-quality",
         type=int,
         choices=QUALITY_THRESHOLDS,
         default=20,
-        help="Phred score every tag base must reach for a read to count as high-quality on the quality route (default: 20)",
+        help="quality route: minimum Phred score every tag base must meet for a read to count as clean (default: 20)",
     )
     evidence.add_argument(
         "--quality-min-clean-reads",
         type=nonnegative_int,
         default=0,
-        help=(
-            "quality route: project-wide high-quality reads that are enough on their own to report a new "
-            "allele; 0 disables the route (default: 0). Off by default because one systematically "
-            "low-quality base position would block real alleles; reproducibility is the main route"
-        ),
+        help="quality route: project-wide clean reads sufficient to report a novel allele, or 0 to disable (default: 0)",
     )
     evidence.add_argument(
         "--min-supporting-freq",
         type=proper_fraction,
         default=0.0,
         help=(
-            "minimum share of a sample's reads at the locus before that sample can count toward the "
-            "reproducibility or depth route; 0 disables the floor (default: 0). Use 0.10 at very high depth "
-            "(above ~500x per sample per marker, e.g. AgriSeq), or about 0.01 for unreplicated designs that "
-            "rely on the depth route. Otherwise leave it off: co-amplified paralogs lower real alleles' "
-            "shares, so a floor can drop them"
+            "minimum fraction of a sample's locus reads required before that sample supports a novel allele in "
+            "the reproducibility or depth route, or 0 to disable. Use 0.10 above ~500x per sample per marker "
+            "(default: 0)"
         ),
     )
 
@@ -5549,8 +7398,8 @@ def _add_generate_command(subparsers) -> None:
         choices=(0, 1, 2),
         default=1,
         help=(
-            "per-sample denoising: the most differing bases allowed between a rare sequence and the more "
-            "abundant parent it is merged into; 0 disables (default: 1)"
+            "per-sample denoising: maximum substitutions between a rare sequence and the more abundant parent it "
+            "merges into, or 0 to disable (default: 1)"
         ),
     )
     denoising.add_argument(
@@ -5559,16 +7408,15 @@ def _add_generate_command(subparsers) -> None:
         choices=(0, 1, 2),
         default=1,
         help=(
-            "pooled same-allele merge: a sequence that failed the evidence rules and differs at no more "
-            "than this many bases from a protected parent carrying the same target allele is merged into "
-            "it in every sample; 0 disables (default: 1)"
+            "pooled merge: maximum substitutions between an evidence-failing sequence and a protected or "
+            "canonical parent carrying the same target allele, or 0 to disable (default: 1)"
         ),
     )
     denoising.add_argument(
         "--denoise-alpha",
         type=float,
         default=2.0,
-        help="UNOISE-style abundance-skew exponent: a parent must be at least 2^(alpha*d + 1) times more abundant (default: 2.0)",
+        help="UNOISE2 abundance-skew exponent: a parent needs at least 2^(alpha*d + 1) times the child's reads (default: 2.0)",
     )
 
     output = generate.add_argument_group("output (stages 6-7)")
@@ -5579,25 +7427,30 @@ def _add_generate_command(subparsers) -> None:
         choices=("on", "off"),
         default="on",
         help=(
-            "annotate every row in two otherwise unused statistics columns and a sidecar file: PICSnp becomes "
-            "Variants (the row's events against the Ref tag in 1-based tag coordinates, e.g. "
-            "55:C>CAAAA;91:A>T;clip=4), AvgPIC becomes MarkerType ('.', 'snp', 'indel' or 'both' relative "
-            "to the nearest canonical), and OUTPUT.variants.csv lists one event per line; 'off' keeps the "
-            "exact vendor header and writes no sidecar (default: on)"
+            "replace PICSnp with Variants (events against the Ref tag, e.g. 55:C>CAAAA;91:A>T;clip=4) and AvgPIC "
+            "with MarkerType ('.', snp, indel, both, or unresolved), and write one event per line to "
+            "OUTPUT.variants.csv. With off, keep the exact vendor header (default: on)"
+        ),
+    )
+    output.add_argument(
+        "--remove-primers",
+        choices=("on", "off"),
+        default="off",
+        help=(
+            "trim primer sequences from emitted rows and sum counts for rows that become identical. Assignment, "
+            "counting, denoising, and classification still run on the full tags. Requires --annotations on "
+            "(default: off)"
         ),
     )
     output.add_argument(
         "--number-match-ids",
         action="store_true",
-        help="append a stable serial to each RefMatch/AltMatch/Other ID (e.g. |RefMatch_0001) so every AlleleID is unique",
+        help="append a stable serial number to each RefMatch, AltMatch, and Other ID (e.g. |RefMatch_0001) so every AlleleID is unique",
     )
     output.add_argument(
         "--dart-preamble",
         action="store_true",
-        help=(
-            "prepend the vendor-style seven-row starred preamble (service label, plate rows, and a "
-            "targetid row with the FASTQ-derived sample ids) that HapApp expects"
-        ),
+        help="prepend the seven vendor-style starred preamble rows expected by HapApp",
     )
     output.add_argument(
         "--preamble-project",
@@ -5609,19 +7462,19 @@ def _add_generate_command(subparsers) -> None:
 def _add_validate_command(subparsers) -> None:
     validate = subparsers.add_parser(
         "validate",
-        help="compare a generated MADC with a reference MADC",
+        help="compare a generated MADC against a reference MADC",
         description=(
-            "Compare a generated MADC with a reference MADC, usually the vendor's delivery for the same "
-            "FASTQs: row precision and recall by allele category, classification agreement on shared rows, "
-            "and count agreement across shared cells. The report is printed as JSON. The reference MADC is "
-            "used only for this comparison."
+            "Compare a generated MADC against a reference MADC (typically a vendor delivery from the same FASTQ "
+            "files), reporting row precision and recall by allele category, classification agreement on shared "
+            "rows, and read-count agreement across shared cells as JSON. The reference MADC is used strictly for "
+            "evaluation."
         ),
     )
     validate.add_argument("--generated", required=True, help="MADC table written by generate")
     validate.add_argument(
         "--expected",
         required=True,
-        help="reference MADC to compare against, with or without the vendor's starred preamble rows",
+        help="reference MADC to compare against, with or without vendor starred preamble rows",
     )
     validate.add_argument("--report", help="also write the JSON report to this file")
     validate.set_defaults(func=run_validate)
@@ -5633,16 +7486,17 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "MADCATS (Marker-Anchored Discovery and Counting of Alleles from Targeted\n"
-            "Sequencing) turns targeted-sequencing FASTQs into raw MADC tables: the\n"
-            "microhaplotypes at each marker and their read counts in every sample. It\n"
-            "counts the alleles each panel was designed for and discovers new ones."
+            "Sequencing) converts targeted-sequencing FASTQ files into raw MADC tables\n"
+            "recording microhaplotypes and per-sample read counts for each marker. It\n"
+            "counts designed alleles and discovers novel microhaplotypes from the reads."
         ),
         epilog=(
             "typical workflow:\n"
-            "  1. build the panel           design, or infer-design without a primer file\n"
-            "  2. prepare reads if needed   merge-pairs, window-scan, normalize-reads\n"
-            "  3. count                     generate\n"
-            "  4. check (optional)          validate\n"
+            "  1. build the panel              design, or infer-design without a primer file\n"
+            "  2. prepare reads if needed      merge-pairs, window-scan, normalize-reads\n"
+            "  3. count                        generate\n"
+            "  4. filter paralogs (optional)   filter-paralogs (experimental, requires mappy)\n"
+            "  5. check (optional)             validate\n"
             "\n"
             "Run 'madcats <command> --help' for a command's options.\n"
             "Documentation: https://madcats.readthedocs.io"
@@ -5657,6 +7511,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add_normalize_reads_command(subparsers)
     _add_generate_command(subparsers)
     _add_validate_command(subparsers)
+    import madcats_paralogs  # here, not at the top: it imports this module
+
+    madcats_paralogs.add_filter_paralogs_command(subparsers)
     return parser
 
 
@@ -5670,4 +7527,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
 
 if __name__ == "__main__":
+    # Run as a script, this file is __main__; madcats_paralogs's "import madcats"
+    # must find it rather than load a second copy with its own MadcError.
+    sys.modules.setdefault("madcats", sys.modules[__name__])
     raise SystemExit(main())

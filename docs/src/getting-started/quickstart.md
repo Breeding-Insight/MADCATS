@@ -1,17 +1,19 @@
 # Quick Start
 
-This page takes a DArTag project from FASTQs to a MADC table. Other platforms add a step or two
-before `generate` (see [Choosing a Workflow](workflows.md)), and all of them finish with it.
+This guide walks through a DArTag project from raw FASTQ files to a MADC table. Other platforms add
+one or two preprocessing steps before `generate` (see [Choosing a Workflow](workflows.md)), and
+every workflow finishes with `generate`.
 
 ## What You Need
 
-- One FASTQ file per sample (`.fastq` or `.fastq.gz`), all in one folder
-- The assay design. For DArTag, that is the vendor's primer-sequence CSV and probe-design file.
+- One FASTQ file per sample (`.fastq` or `.fastq.gz`) in a single folder
+- The assay design files (for DArTag, the vendor's primer-sequence CSV and probe-design file)
 
 ## Step 1: Build the Panel
 
-`madcats design` reconstructs each marker's canonical Ref and Alt tags from the design files. No
-reads are involved; the result is a platform-neutral reference-tag CSV you can inspect and reuse.
+`madcats design` reconstructs each marker's canonical Ref and Alt tags from the design files without
+reading any FASTQ data. The result is a platform-neutral reference-tag CSV that you can inspect and
+reuse across projects.
 
 ```bash
 madcats design \
@@ -37,25 +39,26 @@ madcats generate \
   --output results/project_MADC.csv
 ```
 
-`generate` can also read the design files directly (`--primers` + `--probe-design` in place of
-`--reference-tags`). The defaults are the recommended configuration; no evidence flags are needed.
+`generate` can also read the design files directly (`--primers` and `--probe-design` instead of
+`--reference-tags`). The default settings are recommended for standard projects, so you do not need
+to supply extra evidence flags.
 
-This writes:
+This writes three files:
 
 | File | Contents |
 |------|----------|
-| `results/project_MADC.csv` | The MADC table: one row per allele, one read-count column per sample |
-| `results/project_MADC.csv.qc.json` | Parameters, provenance and per-sample read accounting |
-| `results/project_MADC.csv.variants.csv` | One line per variant event per row |
+| `results/project_MADC.csv` | The MADC table, with one row per allele and one read-count column per sample |
+| `results/project_MADC.csv.qc.json` | Run parameters, provenance, and per-sample read accounting |
+| `results/project_MADC.csv.variants.csv` | Sidecar table with one line per variant event per row |
 
-`--cache-dir` stores per-sample assignment results, so re-running with different evidence or
-denoising settings skips the expensive read pass. As a reference point, an 80-sample, 155M-read
-DArTag project processes from scratch in about 4.5 minutes with 8 workers and regenerates from a
-warm cache in about a minute.
+`--cache-dir` stores per-sample assignment results, so rerunning with different evidence or
+denoising thresholds skips the read-assignment pass. As a benchmark, an 80-sample, 155M-read DArTag
+project finishes from scratch in about 4.5 minutes on 8 workers and regenerates from a warm cache in
+about one minute.
 
-> **Raw DArT deliveries.** Older DArT orders keep an inline barcode and the common sequence
-> `GATGGATCCAGTGC` in front of every amplicon. MADCATS detects this and stops with a message
-> naming the prefix; re-run with `--leading-anchor auto` (or pass the sequence explicitly).
+> **Raw DArT deliveries.** Older DArT deliveries retain an inline barcode and the common sequence
+> `GATGGATCCAGTGC` in front of every amplicon. MADCATS detects this automatically and stops with a
+> message naming the prefix. Rerun with `--leading-anchor auto` (or pass the sequence directly).
 
 ## Step 3 (Optional): Compare Against a Vendor MADC
 
@@ -70,10 +73,10 @@ madcats validate \
 
 ## Process the Whole Cohort at Once
 
-Run **one** `generate` over every sample whenever novel-allele discovery matters. The
+Run one `generate` over every sample whenever novel-allele discovery matters. The
 reproducibility evidence route counts supporting samples within the run, so splitting a cohort
-into batches weakens discovery in proportion to the split. Expensive upstream stages such as
-`normalize-reads` can be batched freely; feed all of their outputs to a single `generate`.
+into batches weakens discovery in proportion to the split. You can batch expensive upstream stages
+such as `normalize-reads` freely, but feed all of their outputs to a single `generate`.
 
 ## Next: HapApp
 
@@ -89,7 +92,7 @@ See [Output Formats](../reference/output-formats.md) for details.
 
 ## Next Steps
 
-- [Try the Example](example.md): run these steps on a small simulated project and check the output
-- [Choosing a Workflow](workflows.md): routes for other platforms and inputs
-- [madcats generate](../commands/generate.md): every option, grouped by pipeline stage
-- [Evidence Model](../reference/evidence-model.md): when a new sequence is reported as a row
+- [Try the Example](example.md) to run these steps on a small simulated project and check the output
+- [Choosing a Workflow](workflows.md) with routes for other platforms and inputs
+- [madcats generate](../commands/generate.md) for every option, grouped by pipeline stage
+- [Evidence Model](../reference/evidence-model.md) on when MADCATS reports a new sequence as a row

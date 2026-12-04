@@ -10,23 +10,24 @@ madcats design --primers <FILE> --probe-design <FILE> --output <FILE> [OPTIONS]
 
 ## Description
 
-`design` turns a vendor's primer-sequence CSV and bracket-notation probe-design file into a
-platform-neutral reference-tag CSV. It uses no sequencing data and gives the same result every
-time. The other panel routes were validated against it.
+`design` converts a vendor primer-sequence CSV and bracket-notation probe-design file into a
+platform-neutral reference-tag CSV. Because it uses no sequencing data and runs deterministically,
+it serves as the ground-truth reference when checking other panel construction routes.
 
-For each marker it:
+For each marker, `design`:
 
-1. locates the left primer inside the probe-design target, in either orientation;
-2. keeps only primer-started tag windows that contain the bracketed variant (a primer occurrence
-   in a duplicated flank that never reaches the variant is not a candidate);
-3. builds the Ref and Alt tags as the primer sequence verbatim plus the genomic continuation, so
-   degenerate (IUPAC) primer bases persist exactly as the vendor reports them;
-4. checks the result and stops with an error if the files disagree.
+1. Locates the left primer inside the probe-design target sequence on either strand.
+2. Retains only primer-started tag windows that span the bracketed variant (ignoring primer matches
+   in duplicated flanking regions that do not reach the variant).
+3. Builds the Ref and Alt tags from the verbatim primer sequence followed by the genomic
+   continuation, preserving any degenerate (IUPAC) primer bases exactly as reported by the vendor.
+4. Validates consistency between the primer table and probe design and stops with an error if they
+   disagree.
 
-SNPs, insertions, deletions and homopolymer-shifted indels are handled by one rule: the variant
-position is where the two full allele expansions first differ.
+The same logic handles SNPs, insertions, deletions, and homopolymer-shifted indels, defining the
+variant position as the first base where the full Ref and Alt expansions differ.
 
-> **When to use:** whenever you have both design files. `generate` can also read them directly
+> **When to use.** Use it whenever you have both design files. `generate` can also read them directly
 > (`--primers` + `--probe-design`), but running `design` first gives you a reviewable panel you
 > can reuse without the vendor files.
 
@@ -67,9 +68,9 @@ madcats design \
 
 ## Output Format
 
-A reference-tag CSV with one row per marker; see
-[Input Formats](../getting-started/input-formats.md#reference-tags-csv). The number of definitions
-written is printed to stderr.
+A reference-tag CSV with one row per marker. See
+[Input Formats](../getting-started/input-formats.md#reference-tags-csv). The command prints the
+number of definitions it wrote to stderr.
 
 ## Errors
 
@@ -83,11 +84,11 @@ The run stops, naming the marker, when:
 
 | Panel | Design tags vs vendor canonical rows |
 |-------|--------------------------------------|
-| Blackberry (3,015 markers, 10 indels) | 2,881 identical; all 134 others differ only by vendor IUPAC codes |
-| Pecan 3K | 3,084 identical of 3,100; 16 differ only by vendor IUPAC codes |
+| Blackberry (3,015 markers, 10 indels) | 2,881 identical, and all 134 others differ only by vendor IUPAC codes |
+| Pecan 3K | 3,084 of 3,100 identical, and 16 differ only by vendor IUPAC codes |
 | Sweetpotato | All 6,238 81-bp prefixes of the public PanelHub 109-bp design sequences agree |
 
 ## See Also
 
-- [madcats infer-design](infer-design.md): the same panel without the primer file
-- [madcats generate](generate.md): use the panel
+- [madcats infer-design](infer-design.md) for the same panel without the primer file
+- [madcats generate](generate.md) to use the panel

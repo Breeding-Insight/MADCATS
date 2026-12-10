@@ -100,7 +100,7 @@ def haplotypes(locus, count, seed):
     """Ref and Alt haplotypes of a marker with one insertion or deletion, some with one more substitution.
 
     Half of the gaps lie within three bases of the target, where the two tags' readings tie most often;
-    inserted bases are copied from the neighbourhood half of the time, which makes repeats."""
+    inserted bases are copied from the neighborhood half of the time, which makes repeats."""
     rng = random.Random(seed)
     rows = set()
     while len(rows) < count:

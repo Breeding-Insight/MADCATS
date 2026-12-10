@@ -315,7 +315,7 @@ class DescriptionTests(unittest.TestCase):
             self.assertEqual(self.events(self.REF[:12] + self.REF[15:20] + "T" + self.REF[21:], whole), "12:TAGC>T;21:A>T")
 
     def test_end_of_a_row_cut_at_its_primer_is_an_indel_and_of_any_other_row_is_not_shown(self):
-        self.assertEqual(self.events(self.REF[:-2], whole=True), "29:TAC>T")   # the last two bases, left-normalised
+        self.assertEqual(self.events(self.REF[:-2], whole=True), "29:TAC>T")   # the last two bases, left-normalized
         self.assertEqual(self.events(self.REF + "GT", whole=True), "32:A>AGT")
         self.assertEqual(self.events(self.REF[:-2]), "clip=2")
         self.assertEqual(self.events(self.REF + "GT"), "overhang=2")

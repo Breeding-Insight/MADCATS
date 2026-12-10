@@ -3,6 +3,16 @@
 Notable changes by version. Measurements behind each change are in the
 [development record](https://github.com/Breeding-Insight/MADCATS/blob/main/docs/DEVELOPMENT.md) on GitHub.
 
+## 0.15.0
+
+- **Mixed-length panels.** `generate` now reads each marker's tag length from the reference-tag
+  CSV, so a panel that mixes lengths (for example 71 bp and 109 bp) runs in one command. MADCATS
+  assigns the reads of each tag length as in a single-length panel, so one run writes the same rows
+  as one run per tag length. The QC JSON reports the marker pairs of different lengths that accepted
+  the same reads. `--tag-length` is optional with `--reference-tags`, and `design` accepts a
+  `TagLength` column in the probe design. A single-length panel gives the same table as 0.14.0 and
+  reuses its caches. See [Mixed-Length Panels](../commands/generate.md#mixed-length-panels).
+
 ## 0.14.0
 
 - **New optional command `filter-paralogs` (experimental).** It drops or flags MADC rows that a

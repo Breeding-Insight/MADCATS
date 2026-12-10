@@ -9,7 +9,7 @@ rationale and benchmark measurements behind each default are recorded in the
 
 For each marker, the panel definition specifies a fixed-length canonical Ref tag and Alt tag, both
 beginning with an assignment anchor (either the physical left primer or a synthetic assignment
-prefix).
+prefix). Markers of one panel usually share a tag length, but each marker's tags set its own length.
 
 1. **Primer trie lookup.** `generate` walks the start of each read along a trie containing every
    panel anchor, allowing up to one mismatch by default (`--primer-mismatches 1`) to account for
@@ -18,8 +18,8 @@ prefix).
    read matches multiple markers, it is assigned to the marker whose canonical tag it matches most
    closely. Ties across unrelated markers are dropped as ambiguous, except within a family of
    [tiled markers](#tiled-markers).
-2. **Substitution-only identity check.** MADCATS extracts the first tag-length bases and compares
-   them against the marker's canonical Ref and Alt tags. The read is accepted if it meets
+2. **Substitution-only identity check.** MADCATS cuts the read to the marker's tag length and
+   compares it against the marker's canonical Ref and Alt tags. The read is accepted if it meets
    `--min-identity` (default 80%) to either canonical tag using substitutions alone (for example, up
    to 10 mismatches on a 54 bp tag).
 3. **Indel rescue.** If a read matches at least one primer but fails the substitution-only identity
@@ -28,15 +28,28 @@ prefix).
    paralogous reads that require many substitutions, an alignment is accepted only if it contains at
    most 6 substitutions and 6 gap events. A Myers bit-vector prescreen skips tags that cannot meet
    the edit bound before running dynamic programming.
-4. **Partial-read salvage.** Reads shorter than `--tag-length` (but at least `--min-partial-length`,
+4. **Partial-read salvage.** Reads shorter than the marker's tag (but at least `--min-partial-length`,
    default tag length − 9) are credited to a full-length allele only when they match its start
    exactly, that allele already passes the evidence rules, and the read is longer than any prefix
    shared by two alleles at that locus. Partial reads can therefore add depth to an established
    allele without creating new alleles or distorting allele ratios.
 
+### Panels with more than one tag length
+
+When markers differ in tag length, MADCATS applies the steps above to each tag length separately.
+The mismatch limit follows the tag (14 mismatches at 71 bp and 21 at 109 bp for 80% identity), and
+a read counts as partial only for markers whose tag is longer than the read. Markers of one tag
+length are therefore assigned exactly as in a panel of that length alone.
+
+A read can pass for markers of two lengths only when those markers share a left primer. If they
+are [tiled markers](#tiled-markers), `generate` credits the read to each of them. Otherwise the
+marker that fits the read with fewer edits per base takes it, and MADCATS drops equal fits as
+ambiguous.
+
 ### Tiled markers
 
-Tiled markers are markers that read the same tag window of a single amplicon. DArTag panels
+Tiled markers are markers that read the same tag window of a single amplicon, or windows of two
+lengths that start at the same base. DArTag panels
 frequently target multiple SNPs within one amplicon under a shared (or nested) left primer, encoding
 neighboring target SNPs as IUPAC ambiguity codes in each tile's tag. Because reads from that
 amplicon match every tile equally well, standard tie-breaking would discard them as ambiguous and

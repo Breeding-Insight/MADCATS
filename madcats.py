@@ -69,7 +69,8 @@ Pipeline stages (the ``generate`` command; see ``run_generate``):
    validates aggressively and fails loudly on design inconsistencies.
 2. Per-sample read processing (``process_sample``).  Assign each read to one
    locus by its left-primer prefix (``PrimerIndex`` trie), keep the fixed-
-   length tag, and accept it within the substitution-only identity envelope
+   length tag (cut to that marker's own tag length; a panel may hold
+   several, ``select_markers_by_length``), and accept it within the substitution-only identity envelope
    of the locus's Ref/Alt tags — or, when every candidate rejects it, under
    one gapped reading within the same edit budget, so undesigned indel
    haplotypes are counted rather than dropped (``select_markers``).  Tiles
@@ -365,6 +366,13 @@ class AssignmentSettings:
     leading_anchor: str = ""        # --leading-anchor: constant sequence preceding the amplicon in raw deliveries
     tile_families: Tuple[Tuple[int, ...], ...] = ()  # --tile-groups: marker indices credited together (tile_families)
     leading_anchor_mismatches: int = 0  # --leading-anchor-mismatches: substitutions tolerated when no exact anchor is found
+    # A panel whose markers differ in tag length: per length, (tag length, mismatch limit, shortest partial read),
+    # shortest length first.  Empty for a panel of one length, which the three fields above describe.
+    length_rules: Tuple[Tuple[int, int, int], ...] = ()
+
+    def rules(self) -> Tuple[Tuple[int, int, int], ...]:
+        """(tag length, mismatch limit, shortest partial read) for each tag length in the panel, shortest first."""
+        return self.length_rules or ((self.tag_length, self.max_offtarget_mismatches, self.partial_min_length),)
 
     def cache_arguments(self) -> Dict[str, object]:
         arguments: Dict[str, object] = {
@@ -390,6 +398,9 @@ class AssignmentSettings:
             and len(self.leading_anchor) >= LEADING_ANCHOR_MISMATCH_MIN_LENGTH
         ):
             arguments["leading_anchor_mismatches"] = self.leading_anchor_mismatches
+        # Keyed only when present, so a panel of one tag length keeps its fingerprint and its caches.
+        if self.length_rules:
+            arguments["length_rules"] = [list(rule) for rule in self.length_rules]
         return arguments
 
 
@@ -1360,7 +1371,12 @@ def _indel_tag_pair(target: str, left_primer: str, tag_length: int, marker: str)
     return ref_tag, alt_tag, first_diff
 
 
-def build_panel(primer_csv: Path, probe_design: Path, tag_length: int) -> List[Locus]:
+def build_panel(primer_csv: Path, probe_design: Path, default_tag_length: int) -> List[Locus]:
+    """The panel from the vendor's primer file and the probe design.
+
+    Every tag is ``default_tag_length`` bases long unless the probe design
+    has a ``TagLength`` column with a value for the marker.
+    """
     primer_rows = read_dict_rows(primer_csv, delimiter=",")
     design_rows = read_dict_rows(probe_design)
     require_columns(
@@ -1389,6 +1405,12 @@ def build_panel(primer_csv: Path, probe_design: Path, tag_length: int) -> List[L
         seen.add(marker)
         if marker not in designs:
             raise MadcError(f"Marker {marker} is absent from {probe_design}")
+        tag_length = default_tag_length
+        stated = (designs[marker].get("TagLength") or "").strip()
+        if stated:
+            if not stated.isdigit() or int(stated) < 1:
+                raise MadcError(f"Invalid TagLength for {marker} in {probe_design}: {stated}")
+            tag_length = int(stated)
         left = row["LeftPrimerSequence"].upper()
         right = row["RightPrimerSequence"].upper()
         ref_base = row["VariantRef"].upper()
@@ -2716,15 +2738,16 @@ def _write_cache(
 def same_tag_window(a: Locus, b: Locus) -> bool:
     """Do two markers read the same tag window of one amplicon?
 
-    True when their Ref tags have the same length and are IUPAC-compatible
-    at every position other than the two markers' own variant positions.  That
-    is what a DArTag tile looks like: tiles share a left primer (or one
-    primer extends the other), and each tile's tag carries the neighbouring
-    tiles' SNPs as ambiguity codes, so every read from the amplicon fits each
-    tile's tags equally well.  normalize-reads tiles excise different
-    windows of their locus and never pass.
+    True when their Ref tags are IUPAC-compatible at every position other
+    than the two markers' own variant positions.  That is what a DArTag tile
+    looks like: tiles share a left primer (or one primer extends the other),
+    and each tile's tag carries the neighbouring tiles' SNPs as ambiguity
+    codes, so every read from the amplicon fits each tile's tags equally
+    well.  Tags of two lengths are compared over the shorter one, whose
+    window is then the start of the longer tag's.  normalize-reads tiles
+    excise different windows of their locus and never pass.
     """
-    if a.index == b.index or len(a.ref_tag) != len(b.ref_tag):
+    if a.index == b.index:
         return False
     exempt = (a.variant_pos, b.variant_pos)
     return all(
@@ -2924,6 +2947,85 @@ def select_marker(
     ``None`` with the reason it went nowhere."""
     markers, status = select_markers(tag, candidates, loci, max_mismatches, gap_band)
     return (markers[0] if markers else None), status
+
+
+def _fit_rate(tag: str, locus: Locus, max_mismatches: int, gap_band: int) -> float:
+    """Edits per base of the reading that assigned ``tag`` to ``locus``: its substitutions
+    when they are within the limit, else its accepted gapped reading."""
+    edits = min(
+        tag_mismatches(tag, locus.ref_tag, max_mismatches),
+        tag_mismatches(tag, locus.alt_tag, max_mismatches),
+    )
+    if edits > max_mismatches:
+        gapped = _gapped_edits(tag, locus, max_mismatches, gap_band) if gap_band > 0 else None
+        edits = max_mismatches + 1 if gapped is None else gapped
+    return edits / len(tag)
+
+
+def select_markers_by_length(
+    sequence: str,
+    candidates: Sequence[int],
+    loci: Sequence[Locus],
+    limit_of: Mapping[int, int],
+    gap_band: int = 0,
+    family_of: Optional[Mapping[int, Tuple[int, ...]]] = None,
+    partial: bool = False,
+) -> Tuple[Tuple[Tuple[str, Tuple[int, ...]], ...], str]:
+    """``select_markers`` for a panel whose markers differ in tag length.
+
+    The candidates are taken one tag length at a time.  Each length cuts its
+    own tag from ``sequence`` and has its own mismatch limit in ``limit_of``,
+    and ``select_markers`` decides within it, so markers of one length are
+    assigned as in a panel of that length alone.  Returned are the tags that
+    were assigned, each with its markers, and a status.
+
+    A read that markers of two lengths accept came from one amplicon when all
+    of those markers are one tile family, and it is credited to each of them.
+    Otherwise the length whose marker fits with the fewest edits per base
+    takes the read, and equal fits are dropped as ambiguous.
+
+    With ``partial`` the read is shorter than the candidates' tags: it is
+    compared whole, by substitutions only, against the start of each tag.
+    The caller passes the limits already scaled to the read's length and
+    only the candidates whose length admits a read this short.  A partial
+    read that markers of two lengths accept is ambiguous unless they are one
+    tile family.
+    """
+    family_of = family_of or {}
+    by_length: Dict[int, List[int]] = defaultdict(list)
+    for marker_index in candidates:
+        length = len(loci[marker_index].ref_tag)
+        if partial or length <= len(sequence):
+            by_length[length].append(marker_index)
+    accepted: List[Tuple[str, Tuple[int, ...], str, int]] = []
+    ambiguous = False
+    for length in sorted(by_length):
+        tag = sequence if partial else sequence[:length]
+        markers, status = select_markers(
+            tag, by_length[length], loci, limit_of[length], 0 if partial else gap_band, family_of
+        )
+        if markers:
+            accepted.append((tag, markers, status, length))
+        ambiguous = ambiguous or status == "ambiguous"
+    if not by_length:
+        return (), "uncovered"
+    if not accepted:
+        return (), "ambiguous" if ambiguous else "offtarget"
+    if len(accepted) > 1:
+        first = accepted[0][1][0]
+        family = set(family_of.get(first, (first,)))
+        if not all(marker in family for _, markers, _, _ in accepted for marker in markers):
+            if partial:
+                return (), "ambiguous"
+            fits = sorted(
+                (_fit_rate(tag, loci[markers[0]], limit_of[length], gap_band), index)
+                for index, (tag, markers, _, length) in enumerate(accepted)
+            )
+            if fits[0][0] == fits[1][0]:
+                return (), "ambiguous"
+            accepted = [accepted[fits[0][1]]]
+    status = "assigned" if any(state == "assigned" for _, _, state, _ in accepted) else "assigned_gapped"
+    return tuple((tag, markers) for tag, markers, _, _ in accepted), status
 
 
 def _n_tag_fits(stretches: Sequence[str], sequence: str) -> bool:
@@ -3209,6 +3311,14 @@ def process_sample(
     pending_continuations: Dict[str, List[str]] = {}  # first two continuations buffered per tag until read #3
     keepers: Dict[str, Tuple[int, ...]] = {}   # per tag, the markers that keep its continuation
     family_of = {member: family for family in settings.tile_families for member in family}
+    # One tag length is the usual panel.  With several, each marker's tag is cut to its own
+    # length and judged by its own limits (``AssignmentSettings.rules``).
+    rules = settings.rules()
+    one_length = len(rules) == 1
+    tag_lengths = tuple(length for length, _, _ in rules)
+    shortest_tag, longest_tag = tag_lengths[0], tag_lengths[-1]
+    limit_of = {length: limit for length, limit, _ in rules}
+    partial_min_of = {length: shortest for length, _, shortest in rules}
     for sequence, quality in fastq_records(fastq_path):
         qc["reads_total"] += 1
         if settings.leading_anchor:
@@ -3223,77 +3333,112 @@ def process_sample(
             if anchor_mismatches:
                 qc["reads_leading_anchor_mismatch"] += 1
             sequence, quality = sequence[cut:], quality[cut:]
-        if len(sequence) < settings.tag_length:
-            if settings.partial_min_length <= 0 or len(sequence) < settings.partial_min_length:
-                qc["reads_too_short"] += 1
-                continue
-            decision = partial_decisions.get(sequence)
+        read_length = len(sequence)
+        fallback = ""
+        if read_length >= shortest_tag:
+            # The longest tag this read covers in full; a shorter tag is its start.
+            covered = longest_tag if read_length >= longest_tag else max(
+                length for length in tag_lengths if length <= read_length
+            )
+            read_start = sequence[:covered]
+            decision = full_decisions.get(read_start)
             if decision is None:
-                candidates = primer_index.match(sequence, max_mismatches=settings.primer_mismatches)
+                candidates = primer_index.match(read_start, max_mismatches=settings.primer_mismatches)
                 if not candidates:
-                    qc["reads_partial_no_primer"] += 1
+                    qc["reads_no_primer"] += 1
                     continue
+                if one_length:
+                    markers, status = select_markers(
+                        read_start, candidates, loci, settings.max_offtarget_mismatches, settings.gap_band, family_of
+                    )
+                    decision = (((read_start, markers),) if markers else ()), status
+                else:
+                    decision = select_markers_by_length(
+                        read_start, candidates, loci, limit_of, settings.gap_band, family_of
+                    )
+                full_decisions[read_start] = decision
+            credits, status = decision
+            if credits:
+                qc["reads_assigned"] += 1
+                if status == "assigned_gapped":
+                    qc["reads_assigned_gapped"] += 1
+                credited = sum(len(markers) for _, markers in credits)
+                if credited > 1:
+                    qc["tile_extra_credits"] += credited - 1
+                for tag, markers in credits:
+                    for marker_index in markers:
+                        key = (marker_index, tag)
+                        exact_counts[key] += 1
+                        add_quality_support(exact_quality_support, key, quality[:len(tag)])
+                    # Buffer a tag's first two continuations and decide whether to keep them only at read #3:
+                    # singleton/doubleton error tags pay no alignment cost, while real tags keep all reads.
+                    if settings.gap_band > 0:
+                        continuation = sequence[len(tag) : len(tag) + CONTINUATION_BASES]
+                        if len(continuation) >= GAP_VERIFIED_SUFFIX:
+                            seen = exact_counts[(markers[0], tag)]
+                            if seen < CONTINUATION_MIN_READS:
+                                pending_continuations.setdefault(tag, []).append(continuation)
+                            else:
+                                if tag not in keepers:
+                                    keepers[tag] = tuple(
+                                        marker_index for marker_index in markers
+                                        if keeps_continuation(loci[marker_index], tag, settings.gap_band)
+                                    )
+                                    buffered = pending_continuations.pop(tag, ())
+                                    for marker_index in keepers[tag]:
+                                        for earlier in buffered:
+                                            continuations[(marker_index, tag)][earlier] += 1
+                                for marker_index in keepers[tag]:
+                                    continuations[(marker_index, tag)][continuation] += 1
+                continue
+            if read_length >= longest_tag:
+                qc[f"reads_{status}"] += 1
+                continue
+            # Shorter than the panel's longest tag and assigned to no marker it covers: it may
+            # still be a partial read of a longer marker.  If it is not, it is counted as the
+            # full-length attempt left it.
+            if status != "uncovered":
+                fallback = f"reads_{status}"
+        admitted = [
+            length for length in tag_lengths
+            if length > read_length and 0 < partial_min_of[length] <= read_length
+        ]
+        if not admitted:
+            qc[fallback or "reads_too_short"] += 1
+            continue
+        decision = partial_decisions.get(sequence)
+        if decision is None:
+            candidates = primer_index.match(sequence, max_mismatches=settings.primer_mismatches)
+            if not one_length:
+                candidates = [index for index in candidates if len(loci[index].ref_tag) in admitted]
+            if not candidates:
+                qc[fallback or "reads_partial_no_primer"] += 1
+                continue
+            if one_length:
                 partial_max_mismatches = math.floor(
-                    settings.max_offtarget_mismatches * len(sequence) / settings.tag_length
+                    settings.max_offtarget_mismatches * read_length / settings.tag_length
                 )
                 markers, status = select_markers(
                     sequence, candidates, loci, partial_max_mismatches, family_of=family_of
                 )
-                decision = (markers, "reads_partial" if markers else f"reads_partial_{status}")
-                partial_decisions[sequence] = decision
-            markers, qc_key = decision
-            qc[qc_key] += 1
-            if len(markers) > 1:
-                qc["partial_tile_extra_credits"] += len(markers) - 1
-            for marker_index in markers:
-                key = (marker_index, sequence)
-                partial_counts[key] += 1
-                add_quality_support(partial_quality_support, key, quality)
-            continue
-        tag = sequence[:settings.tag_length]
-        decision = full_decisions.get(tag)
-        if decision is None:
-            candidates = primer_index.match(tag, max_mismatches=settings.primer_mismatches)
-            if not candidates:
-                qc["reads_no_primer"] += 1
-                continue
-            decision = select_markers(
-                tag, candidates, loci, settings.max_offtarget_mismatches, settings.gap_band, family_of
-            )
-            full_decisions[tag] = decision
-        markers, status = decision
-        if not markers:
-            qc[f"reads_{status}"] += 1
-            continue
-        qc["reads_assigned"] += 1
-        if status == "assigned_gapped":
-            qc["reads_assigned_gapped"] += 1
+            else:
+                partial_limits = {
+                    length: math.floor(limit_of[length] * read_length / length) for length in admitted
+                }
+                credits, status = select_markers_by_length(
+                    sequence, candidates, loci, partial_limits, family_of=family_of, partial=True
+                )
+                markers = tuple(sorted(marker for _, group in credits for marker in group))
+            decision = (markers, "reads_partial" if markers else (fallback or f"reads_partial_{status}"))
+            partial_decisions[sequence] = decision
+        markers, qc_key = decision
+        qc[qc_key] += 1
         if len(markers) > 1:
-            qc["tile_extra_credits"] += len(markers) - 1
+            qc["partial_tile_extra_credits"] += len(markers) - 1
         for marker_index in markers:
-            key = (marker_index, tag)
-            exact_counts[key] += 1
-            add_quality_support(exact_quality_support, key, quality[:settings.tag_length])
-        # Buffer a tag's first two continuations and decide whether to keep them only at read #3:
-        # singleton/doubleton error tags pay no alignment cost, while real tags keep all reads.
-        if settings.gap_band > 0:
-            continuation = sequence[settings.tag_length : settings.tag_length + CONTINUATION_BASES]
-            if len(continuation) >= GAP_VERIFIED_SUFFIX:
-                seen = exact_counts[(markers[0], tag)]
-                if seen < CONTINUATION_MIN_READS:
-                    pending_continuations.setdefault(tag, []).append(continuation)
-                else:
-                    if tag not in keepers:
-                        keepers[tag] = tuple(
-                            marker_index for marker_index in markers
-                            if keeps_continuation(loci[marker_index], tag, settings.gap_band)
-                        )
-                        buffered = pending_continuations.pop(tag, ())
-                        for marker_index in keepers[tag]:
-                            for earlier in buffered:
-                                continuations[(marker_index, tag)][earlier] += 1
-                    for marker_index in keepers[tag]:
-                        continuations[(marker_index, tag)][continuation] += 1
+            key = (marker_index, sequence)
+            partial_counts[key] += 1
+            add_quality_support(partial_quality_support, key, quality)
 
     resolve_n_tags(exact_counts, exact_quality_support, loci, qc)
     qc["unique_full_tags_raw"] = len(exact_counts)
@@ -5095,8 +5240,13 @@ def write_madc(
     primer_tally: Counter = Counter()
     primer_kept_rows: List[Dict[str, str]] = []
     if options.remove_primers:
-        geometry = amplicon_geometry(loci)
-        primer_sites = {locus.marker: right_primer_site(locus, geometry) for locus in loci}
+        # A panel has one amplicon length per tag length at most, so each tag length is measured alone.
+        geometries = {
+            length: amplicon_geometry([locus for locus in loci if len(locus.ref_tag) == length])
+            for length in sorted({len(locus.ref_tag) for locus in loci})
+        }
+        geometry = next(iter(geometries.values())) if len(geometries) == 1 else None
+        primer_sites = {locus.marker: right_primer_site(locus, geometries[len(locus.ref_tag)]) for locus in loci}
     with output.open("w", newline="") as handle:
         writer = csv.writer(handle, lineterminator="\n")
         for row in options.preamble or ():
@@ -5231,8 +5381,19 @@ def write_madc(
     primer_removal = {}
     if options.remove_primers:
         primer_removal["primer_removal"] = {
-            "amplicon_length": geometry[0] if geometry else None,
-            "right_primers_reverse_complemented": geometry[1] if geometry else None,
+            **(
+                {
+                    "amplicon_length": geometry[0] if geometry else None,
+                    "right_primers_reverse_complemented": geometry[1] if geometry else None,
+                }
+                if len(geometries) == 1 else
+                {
+                    "amplicon_length": {str(length): found[0] if found else None for length, found in geometries.items()},
+                    "right_primers_reverse_complemented": {
+                        str(length): found[1] if found else None for length, found in geometries.items()
+                    },
+                }
+            ),
             "markers_by_right_primer": dict(Counter(reason for _, reason in primer_sites.values())),
             **{name: primer_tally[name] for name in PRIMER_REMOVAL_TALLIES},
             # The rows as written that still end in their right primer.  The
@@ -6096,22 +6257,67 @@ def run_normalize_reads(args: argparse.Namespace) -> int:
     return 0
 
 
-def _resolve_generate_defaults(args: argparse.Namespace) -> None:
-    """Defaults that depend on other options, resolved once the parser is done."""
-    if args.min_partial_length is None:
-        args.min_partial_length = max(1, args.tag_length - PARTIAL_TAIL_DEFAULT)
-    if args.partial_read_mode != "off" and args.min_partial_length >= args.tag_length:
+def _resolve_generate_defaults(args: argparse.Namespace, loci: Sequence[Locus]) -> None:
+    """Defaults that depend on the panel, resolved once it is loaded.
+
+    The tag lengths are the panel's own.  ``args.tag_length`` and
+    ``args.min_partial_length`` become one number for a panel of one tag
+    length, as they always were, and a tuple with one entry per length
+    (shortest first) for a panel of several.
+    """
+    lengths = tuple(sorted({len(locus.ref_tag) for locus in loci}))
+    stated = args.min_partial_length
+    if stated is not None and args.partial_read_mode != "off" and stated >= lengths[-1]:
         raise MadcError("--min-partial-length must be shorter than --tag-length when partial reads are enabled")
+    shortest_partial = tuple(
+        max(1, length - PARTIAL_TAIL_DEFAULT) if stated is None else stated for length in lengths
+    )
+    args.tag_lengths = lengths
+    args.min_partial_lengths = shortest_partial
+    args.tag_length = lengths[0] if len(lengths) == 1 else lengths
+    args.min_partial_length = shortest_partial[0] if len(lengths) == 1 else shortest_partial
+    if len(lengths) > 1:
+        counts = Counter(len(locus.ref_tag) for locus in loci)
+        print(
+            "generate: the panel has tags of " + ", ".join(f"{length} bp ({counts[length]:,} markers)" for length in lengths),
+            file=sys.stderr,
+        )
 
 
 def _define_panel(args: argparse.Namespace) -> List[Locus]:
     """Stage 1: panel definition — the canonical tags every read is measured
-    against, from either input route."""
+    against, from either input route.
+
+    A reference-tag CSV carries each marker's tag, and with it the tag's
+    length, so ``--tag-length`` is only a check there.  Tags built from the
+    design files are ``--tag-length`` long (81 by default) unless the probe
+    design states a marker's own ``TagLength``.
+    """
     if args.reference_tags:
-        return load_reference_tags(Path(args.reference_tags), tag_length=args.tag_length)
+        path = Path(args.reference_tags)
+        loci = load_reference_tags(path)
+        if args.tag_length is not None:
+            other = [locus for locus in loci if len(locus.ref_tag) != args.tag_length]
+            if other:
+                raise MadcError(
+                    f"{len(other):,} of {len(loci):,} markers in {path} do not have {args.tag_length}-bp tags "
+                    f"(for example {other[0].marker}, {len(other[0].ref_tag)} bp); "
+                    "omit --tag-length to use each marker's own tag length"
+                )
+        return loci
     if not args.primers or not args.probe_design:
         raise MadcError("Provide --reference-tags, or provide both --primers and --probe-design")
-    return build_panel(Path(args.primers), Path(args.probe_design), args.tag_length)
+    return build_panel(Path(args.primers), Path(args.probe_design), args.tag_length or TAG_LENGTH_DEFAULT)
+
+
+def _per_length_text(value: object) -> str:
+    """A setting that has one value per tag length, as text: ``81``, or ``71,109`` for a panel of two lengths."""
+    return ",".join(str(item) for item in value) if isinstance(value, tuple) else str(value)
+
+
+def _per_length_value(value: object) -> object:
+    """The same setting for the QC JSON: a number, or a list with one entry per tag length."""
+    return list(value) if isinstance(value, tuple) else value
 
 
 def _evidence_rule(args: argparse.Namespace) -> EvidenceRule:
@@ -6130,11 +6336,17 @@ def _evidence_rule(args: argparse.Namespace) -> EvidenceRule:
 
 def _assignment_settings(args: argparse.Namespace, families: Tuple[Tuple[int, ...], ...] = ()) -> AssignmentSettings:
     """The read-pass settings, which are also the cache key."""
+    # One --min-identity for every marker: the mismatches it allows grow with the tag's length.
+    rules = tuple(
+        (length, math.floor((1.0 - args.min_identity) * length + 1e-9), shortest_partial)
+        for length, shortest_partial in zip(args.tag_lengths, args.min_partial_lengths)
+    )
     return AssignmentSettings(
-        tag_length=args.tag_length,
-        max_offtarget_mismatches=math.floor((1.0 - args.min_identity) * args.tag_length + 1e-9),
+        tag_length=rules[-1][0],
+        max_offtarget_mismatches=rules[-1][1],
         primer_mismatches=args.primer_mismatches,
-        partial_min_length=args.min_partial_length,
+        partial_min_length=rules[-1][2],
+        length_rules=rules if len(rules) > 1 else (),
         gap_band=args.max_indel_length if args.gapped_rescue == "on" else 0,
         leading_anchor=(getattr(args, "leading_anchor", None) or "").upper(),
         tile_families=families,
@@ -6267,7 +6479,7 @@ def _generate_provenance(args: argparse.Namespace) -> str:
         [
             "MADCATS",
             f"v{__version__}",
-            f"tag_length={args.tag_length}",
+            f"tag_length={_per_length_text(args.tag_length)}",
             f"min_identity={args.min_identity}",
             f"primer_mismatches={args.primer_mismatches}",
             f"gapped_rescue={args.gapped_rescue}",
@@ -6275,7 +6487,7 @@ def _generate_provenance(args: argparse.Namespace) -> str:
             f"tile_groups={args.tile_groups}",
             f"annotations={args.annotations}",
             f"partial_read_mode={args.partial_read_mode}",
-            f"min_partial_length={args.min_partial_length}",
+            f"min_partial_length={_per_length_text(args.min_partial_length)}",
             *(
                 [f"leading_anchor={args.leading_anchor.upper()}", f"leading_anchor_mismatches={args.leading_anchor_mismatches}"]
                 if getattr(args, "leading_anchor", None) else []
@@ -6342,9 +6554,11 @@ def _read_accounting(
 
 def _generate_parameters(args: argparse.Namespace, settings: AssignmentSettings, output: Path) -> Dict[str, object]:
     return {
-        "tag_length": args.tag_length,
+        "tag_length": _per_length_value(args.tag_length),
         "minimum_identity": args.min_identity,
-        "maximum_offtarget_mismatches": settings.max_offtarget_mismatches,
+        "maximum_offtarget_mismatches": (
+            [limit for _, limit, _ in settings.length_rules] if settings.length_rules else settings.max_offtarget_mismatches
+        ),
         "primer_mismatches": args.primer_mismatches,
         "gapped_rescue": args.gapped_rescue,
         "max_indel_length": args.max_indel_length,
@@ -6352,7 +6566,7 @@ def _generate_parameters(args: argparse.Namespace, settings: AssignmentSettings,
         "annotations": args.annotations,
         "remove_primers": args.remove_primers,
         "partial_read_mode": args.partial_read_mode,
-        "minimum_partial_length": args.min_partial_length,
+        "minimum_partial_length": _per_length_value(args.min_partial_length),
         "leading_anchor": (getattr(args, "leading_anchor", None) or "").upper() or None,
         "leading_anchor_detected": bool(getattr(args, "leading_anchor_detected", False)),
         "leading_anchor_mismatches": args.leading_anchor_mismatches if getattr(args, "leading_anchor", None) else None,
@@ -6381,7 +6595,6 @@ def _write_json(path: Path, payload: Mapping[str, object]) -> None:
 
 def run_generate(args: argparse.Namespace) -> int:
     """The pipeline, stage by stage (see the module docstring)."""
-    _resolve_generate_defaults(args)
     if args.remove_primers == "on" and args.annotations == "off":
         # Only the Variants column records which rows of a table without primers end at their right
         # primer and which were read through an indel a primer verified.  A table without it cannot
@@ -6391,6 +6604,7 @@ def run_generate(args: argparse.Namespace) -> int:
             "downstream tools how each row of a table without primers was read. Keep the annotations, or keep the primers."
         )
     loci = _define_panel(args)
+    _resolve_generate_defaults(args, loci)
     rule = _evidence_rule(args)
     samples, fastq_directory, metadata_paths = _discover_samples(args)
     resolve_leading_anchor(
@@ -6938,7 +7152,10 @@ def _add_design_command(subparsers) -> None:
         "--tag-length",
         type=positive_int,
         default=TAG_LENGTH_DEFAULT,
-        help=f"tag length to build, e.g. 54, 81 or 109 (default: {TAG_LENGTH_DEFAULT})",
+        help=(
+            f"tag length to build, e.g. 54, 81 or 109 (default: {TAG_LENGTH_DEFAULT}). A TagLength column in the "
+            "probe design gives a marker its own length"
+        ),
     )
     design.add_argument("--output", required=True, help="reference-tag CSV to write")
     design.set_defaults(func=run_design)
@@ -7237,8 +7454,12 @@ def _add_generate_command(subparsers) -> None:
     panel.add_argument(
         "--tag-length",
         type=positive_int,
-        default=TAG_LENGTH_DEFAULT,
-        help=f"tag length matching the panel, e.g. 41 after normalize-reads (default: {TAG_LENGTH_DEFAULT})",
+        default=None,
+        help=(
+            "tag length of the panel. With --reference-tags it is optional: each marker's tag has its own length, "
+            "and a value given here must match them all. With --primers/--probe-design it is the length to build "
+            f"(default: {TAG_LENGTH_DEFAULT}), unless the probe design has a TagLength column"
+        ),
     )
 
     assignment = generate.add_argument_group("read assignment (stage 2)")
@@ -7320,7 +7541,7 @@ def _add_generate_command(subparsers) -> None:
         "--min-partial-length",
         type=positive_int,
         default=None,
-        help="minimum read length salvaged when --partial-read-mode is on (default: --tag-length minus 9)",
+        help="minimum read length salvaged when --partial-read-mode is on (default: the marker's tag length minus 9)",
     )
     assignment.add_argument(
         "--cache-dir",

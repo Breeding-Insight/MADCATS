@@ -43,7 +43,7 @@ variant position as the first base where the full Ref and Alt expansions differ.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--tag-length <INT>` | 81 | Tag length to reconstruct (e.g. 54, 81, 109) |
+| `--tag-length <INT>` | 81 | Tag length to reconstruct (e.g. 54, 81, 109). A `TagLength` column in the probe design gives a marker its own length |
 
 ## Examples
 

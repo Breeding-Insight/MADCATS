@@ -58,7 +58,7 @@ See the [Evidence Model](../reference/evidence-model.md) for a detailed descript
 | `--target-metadata <FILE>...` | `targets_*.csv` in the FASTQ folder | Target-manifest CSV(s) for sample metadata |
 | `--sample-name-field <FIELD>` | targetid / FASTQ stem | Unique metadata field used for sample columns |
 | `--sample-lookup <FILE>` | none | Two-column CSV/TSV mapping FASTQ-derived ids to sample names. Every run sample needs an entry |
-| `--tag-length <INT>` | 81 | Tag length |
+| `--tag-length <INT>` | each marker's own | Tag length of the panel. With `--reference-tags`, MADCATS reads each marker's tag length from its tags, and a value given here must match every marker. With `--primers` and `--probe-design`, it is the length to build (81 bp unless the probe design has a `TagLength` column). See [Panels With More Than One Tag Length](#panels-with-more-than-one-tag-length) |
 
 ## Read Assignment (stage 2)
 
@@ -71,8 +71,8 @@ See the [Evidence Model](../reference/evidence-model.md) for a detailed descript
 | `--gapped-rescue {on,off}` | `on` | Rescue indel reads via gapped alignment and classify targets and `Variants` through accepted gaps. With `off`, indel rows are read at fixed offsets and may receive the wrong category (see [Classification](../reference/evidence-model.md#classification)) |
 | `--max-indel-length <INT>` | 10 | Maximum gap length (alignment band width) allowed during gapped alignment |
 | `--tile-groups {auto,declared,off}` | `auto` | Credit reads matching multiple tiled markers from the same amplicon to each matching tile instead of dropping them as ambiguous ties. `auto` links declared `LocusGroup` tiles and detects undeclared tiles, `declared` links only declared groups, and `off` disables tile linking (see [Tiled Markers](../getting-started/input-formats.md#tiled-markers)) |
-| `--partial-read-mode {on,off}` | `on` | Credit reads shorter than `--tag-length` to a single evidence-passing full-length allele whose prefix they match, provided the read is longer than any prefix shared by two alleles at that locus. `off` discards partial reads |
-| `--min-partial-length <INT>` | tag length − 9 | Minimum length for a partial read to be salvaged |
+| `--partial-read-mode {on,off}` | `on` | Credit reads shorter than the marker's tag to a single evidence-passing full-length allele whose prefix they match, provided the read is longer than any prefix shared by two alleles at that locus. `off` discards partial reads |
+| `--min-partial-length <INT>` | the marker's tag length − 9 | Minimum length for a partial read to be salvaged |
 | `--cache-dir <DIR>` | none | Directory for reusable per-sample assignment caches |
 | `--cache-gzip-level <INT>` | 6 | gzip compression level of the caches written to `--cache-dir`, from 1 (fastest) to 9 (smallest files). The level changes the run time and the cache size, not the results, and `generate` reuses a cache written at any level |
 | `--jobs <INT>` | up to 4 | Number of samples processed in parallel (also parallelizes denoising) |
@@ -178,6 +178,28 @@ Important considerations before enabling `--remove-primers on`:
   `BIGr::madc2vcf_multi` did not produce a VCF because polyRAD truncates every row at a marker to
   the shortest row's length. `filter-paralogs` has not yet been evaluated on primer-trimmed tables,
   where shorter sequences are harder to place uniquely on a reference genome.
+
+## Panels With More Than One Tag Length
+
+A panel can mix tag lengths, for example 71 bp and 109 bp markers from two design rounds. The
+reference-tag CSV holds each marker's tags, so `generate` reads each marker's tag length from the
+file and handles the whole panel in one run:
+
+- **Each read is cut per marker.** MADCATS cuts a read to the tag length of the marker it assigns
+  the read to, so every row has its own marker's tag length.
+- **`--min-identity` applies per marker.** The default 0.80 allows 14 mismatches on a 71 bp tag and
+  21 on a 109 bp tag.
+- **A read can be partial for one marker only.** A 100 bp read is a full tag for a 71 bp marker and
+  a partial read for a 109 bp marker, where the default `--min-partial-length` is 100 bp.
+- **Markers of two lengths can share a left primer.** When they are tiles of one amplicon,
+  `generate` credits the read to each of them. Otherwise the marker that fits the read with fewer
+  edits per base takes it, and MADCATS drops equal fits as ambiguous.
+- **`--remove-primers on` works per tag length.** MADCATS infers one amplicon length for the
+  markers of each tag length.
+
+The provenance line and the QC JSON list every length (`tag_length=71,109`). A run on a panel of one
+tag length writes the same table as before and reuses its caches. `infer-design`, `normalize-reads`,
+and `window-scan` still build panels of one tag length.
 
 ## Output Differences From 0.13.0
 

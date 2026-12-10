@@ -43,6 +43,7 @@ Used by `design`, `infer-design`, `normalize-reads` and `window-scan`.
 | `MarkerName` | Marker identifier |
 | `TargetSequence` | Target region with exactly one bracketed variant |
 | `LocusGroup` | *Optional.* Declares markers as tiles of one physical locus. See [Tiled Markers](#tiled-markers) |
+| `TagLength` | *Optional.* The marker's tag length in bp, for `design` and `generate --primers --probe-design`. Markers without a value use `--tag-length` |
 
 The bracketed variant can be a SNP such as `[C/T]` or an anchored-base indel such as `[A/ACTTG]` or
 `[TTTTTTG/T]`, with the reference allele listed first. Any DArT marker table containing `MarkerName`
@@ -81,6 +82,10 @@ This is the platform-neutral panel definition that `generate --reference-tags` c
 | `RightPrimerSequence` | no | |
 | `LocusGroup` | no | Tile grouping, written only when some locus uses it. See [Tiled Markers](#tiled-markers) |
 
+Markers may differ in tag length. `generate` reads each marker's length from its `RefSequence`, so
+the file needs no length column. The `RefSequence` and `AltSequence` of one marker must have the
+same length.
+
 MADCATS rejects identical Ref/Alt sequences. Curated tags may contain IUPAC codes, and the
 [evidence model](../reference/evidence-model.md#iupac-codes-and-n-bases) explains what that means
 for counts.
@@ -104,7 +109,7 @@ the [evidence model](../reference/evidence-model.md#tiled-markers)).
 
 Two markers qualify as tiles of the same amplicon when they cover the same tag window:
 
-- Their tags have the same length.
+- Their tags start at the same base. MADCATS compares tags of two lengths over the shorter one.
 - One marker's left primer matches the start of the other marker's tag.
 - Their Ref tags agree (allowing IUPAC codes) at every position except their respective target
   variants.

@@ -664,7 +664,7 @@ class TableTests(unittest.TestCase):
         arguments = ["generate", "--fastq-dir", "fastq", "--output", "madc.csv", "--reference-tags", "tags.csv"]
         args = mp.build_parser().parse_args(arguments)
         self.assertEqual(args.remove_primers, "off")
-        mp._resolve_generate_defaults(args)
+        mp._resolve_generate_defaults(args, self.loci)
         self.assertNotIn("remove_primers", mp._generate_provenance(args))
         args.remove_primers = "on"
         self.assertIn(" remove_primers=on ", mp._generate_provenance(args))

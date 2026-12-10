@@ -2200,6 +2200,36 @@ shortcuts, the three cohorts' tables and variants sidecars are the same byte for
 the cache contents are the same, and the QC files are the same apart from the time stamp and the
 output paths.
 
+## Panels with more than one tag length (0.15.0)
+
+A DArTag panel can mix tag lengths, for example 71 bp and 109 bp markers. `generate` reads each
+marker's tag length from its tags, cuts each read to the length of the marker it assigns the read
+to, and applies `--min-identity` and the partial-read rule per length. The reference for the
+change is one run per tag length with 0.14.0: wherever no primer is shared between the lengths, one
+run over the mixed panel must write the same rows.
+
+**A mixed panel beside one run per length.** The planted pecan and sweetpotato panels had about a
+quarter of their markers cut to 61 bp (805 of 3,100 and 816 of 3,120), keeping markers that share
+the start of an anchor at one length. One run of the mixed panel wrote the same rows, cell for cell,
+as two runs of 0.14.0, one per length (37,612 rows on pecan and 37,877 on sweetpotato). The mixed
+run took 84 s and 94 s with 4 jobs, and the two separate runs together took 100 s and 101 s. Gapped
+rescue, unresolved ends, and read continuation gave the same totals as the two runs: on pecan,
+1,245,240 reads assigned through a gap, 5,020 rows with an unresolved end, and 946 rows settled by
+read continuation.
+
+**A panel of one tag length is unchanged.** On the planted pecan, sweetpotato, and alfalfa sets,
+the table and the variants sidecar are byte for byte those of 0.14.0, the QC JSON differs only in
+its timestamp and file paths, and a run reads the caches 0.14.0 wrote. The read pass took 101 s,
+113 s, and 64 s, against 102 s, 112 s, and 64 s for 0.14.0.
+
+**Markers of two lengths under one primer.** These are either tiles of one amplicon, which
+`generate` credits together, or separate loci, where the marker that fits the read with fewer edits
+per base takes it. The cut sweetpotato panel held one tile pair across the lengths
+(`Chr06_006128887` at 61 bp and `Chr06_006128910` at 81 bp). `generate` linked the pair and credited
+its 6,000 reads to both markers, which is what the two separate runs write. The QC JSON counts each
+of those reads once and reports the second credit as `tile_extra_credits_full_length`. The rule for
+separate loci is covered by unit tests only, because no panel with such markers was available.
+
 ## Downstream fixed allele IDs
 
 This pipeline's responsibility ends with generation of the raw MADC-like
@@ -2305,7 +2335,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 268 unit and end-to-end tests across ten files:
+The suite contains 278 unit and end-to-end tests across eleven files:
 
 - `test_madcats.py` (96): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (23), `test_read_continuation.py` (27), and `test_reading_ties.py` (15):
@@ -2317,6 +2347,8 @@ The suite contains 268 unit and end-to-end tests across ten files:
   test is skipped when `mappy` is not installed)
 - `test_same_answers.py` (17): each shortcut that saves time or memory in `generate` beside the
   plain computation it stands in for
+- `test_mixed_tag_lengths.py` (10): a panel whose markers differ in tag length, beside one run per
+  tag length
 - `test_example.py` (5): bundled `examples/madcats-demo` project against simulated truth
 - `test_docs.py` (1): synchronization between `docs/src/commands/` tables and the CLI parser
 

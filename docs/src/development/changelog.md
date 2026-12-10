@@ -3,6 +3,15 @@
 Notable changes by version. Measurements behind each change are in the
 [development record](https://github.com/Breeding-Insight/MADCATS/blob/main/docs/DEVELOPMENT.md) on GitHub.
 
+## 0.15.0
+
+- **Panels with more than one tag length.** `generate` now reads each marker's tag length from the
+  reference-tag CSV, so a panel that mixes lengths (for example 71 bp and 109 bp) runs in one
+  command. `--tag-length` is optional with `--reference-tags`, and `design` accepts a `TagLength`
+  column in the probe design. A panel of one tag length gives the same table as 0.14.0 and reuses
+  its caches. See
+  [Panels With More Than One Tag Length](../commands/generate.md#panels-with-more-than-one-tag-length).
+
 ## 0.14.0
 
 - **New optional command `filter-paralogs` (experimental).** It drops or flags MADC rows that a

@@ -58,7 +58,7 @@ See the [Evidence Model](../reference/evidence-model.md) for a detailed descript
 | `--target-metadata <FILE>...` | `targets_*.csv` in the FASTQ folder | Target-manifest CSV(s) for sample metadata |
 | `--sample-name-field <FIELD>` | targetid / FASTQ stem | Unique metadata field used for sample columns |
 | `--sample-lookup <FILE>` | none | Two-column CSV/TSV mapping FASTQ-derived ids to sample names. Every run sample needs an entry |
-| `--tag-length <INT>` | 81 | Tag length |
+| `--tag-length <INT>` | each marker's own | Tag length of the panel. With `--reference-tags`, MADCATS reads each marker's tag length from its tags, so this option is only a check that every marker has this length. With `--primers` and `--probe-design`, it is the length to build (81 bp unless the probe design has a `TagLength` column). See [Mixed-Length Panels](#mixed-length-panels) |
 
 ## Read Assignment (stage 2)
 
@@ -71,8 +71,8 @@ See the [Evidence Model](../reference/evidence-model.md) for a detailed descript
 | `--gapped-rescue {on,off}` | `on` | Rescue indel reads via gapped alignment and classify targets and `Variants` through accepted gaps. With `off`, indel rows are read at fixed offsets and may receive the wrong category (see [Classification](../reference/evidence-model.md#classification)) |
 | `--max-indel-length <INT>` | 10 | Maximum gap length (alignment band width) allowed during gapped alignment |
 | `--tile-groups {auto,declared,off}` | `auto` | Credit reads matching multiple tiled markers from the same amplicon to each matching tile instead of dropping them as ambiguous ties. `auto` links declared `LocusGroup` tiles and detects undeclared tiles, `declared` links only declared groups, and `off` disables tile linking (see [Tiled Markers](../getting-started/input-formats.md#tiled-markers)) |
-| `--partial-read-mode {on,off}` | `on` | Credit reads shorter than `--tag-length` to a single evidence-passing full-length allele whose prefix they match, provided the read is longer than any prefix shared by two alleles at that locus. `off` discards partial reads |
-| `--min-partial-length <INT>` | tag length − 9 | Minimum length for a partial read to be salvaged |
+| `--partial-read-mode {on,off}` | `on` | Credit reads shorter than the marker's tag to a single evidence-passing full-length allele whose prefix they match, provided the read is longer than any prefix shared by two alleles at that locus. `off` discards partial reads |
+| `--min-partial-length <INT>` | the marker's tag length − 9 | Minimum length for a partial read to be salvaged |
 | `--cache-dir <DIR>` | none | Directory for reusable per-sample assignment caches |
 | `--cache-gzip-level <INT>` | 6 | gzip compression level of the caches written to `--cache-dir`, from 1 (fastest) to 9 (smallest files). The level changes the run time and the cache size, not the results, and `generate` reuses a cache written at any level |
 | `--jobs <INT>` | up to 4 | Number of samples processed in parallel (also parallelizes denoising) |
@@ -178,6 +178,48 @@ Important considerations before enabling `--remove-primers on`:
   `BIGr::madc2vcf_multi` did not produce a VCF because polyRAD truncates every row at a marker to
   the shortest row's length. `filter-paralogs` has not yet been evaluated on primer-trimmed tables,
   where shorter sequences are harder to place uniquely on a reference genome.
+
+## Mixed-Length Panels
+
+A panel can mix tag lengths, for example 71 bp and 109 bp markers from two design rounds. The
+reference-tag CSV holds each marker's tags, so `generate` reads each marker's tag length from the
+file and processes the whole panel in one run.
+
+MADCATS assigns the reads of each tag length separately, exactly as it would in a single-length
+panel. A mixed-length run therefore writes the same rows as one run per tag length with the same
+settings, including the same `--leading-anchor` (with `auto`, pass the detected anchor to the
+separate runs, since each length alone may detect a different one or none):
+
+- **Each read is cut once per tag length.** The 71 bp markers see the first 71 bases of a read and
+  the 109 bp markers see the first 109, so every row has its marker's tag length.
+- **`--min-identity` scales with the tag.** The default 0.80 allows 14 mismatches on a 71 bp tag and
+  21 on a 109 bp tag.
+- **A read can count at both lengths.** A 100 bp read is a full tag for a 71 bp marker and a partial
+  read for a 109 bp marker. When markers of both lengths accept a read, each of them gets it, as in
+  two separate runs. The QC JSON counts the read once and reports the second credit under
+  `cross_length_extra_credits_full_length` or `cross_length_extra_credits_partial`. These are
+  read-pass counts: a partial credit becomes a count only if the partial-read stage accepts it
+  (`partial_reads_added_to_counts`).
+- **Tiled markers are linked within each tag length.** Tiles and `LocusGroup` declarations of one
+  length do not change how the other length is assigned.
+- **`--remove-primers on` infers one amplicon length per tag length.**
+
+**Markers of two lengths that accept the same reads.** Separate runs count a read for every marker
+that accepts it, even when the two markers are different loci such as paralogs or homeologs. A
+single-length panel holding both markers would give the read to the closer one instead. After the
+run, `generate` lists the marker pairs of different tag lengths that accepted the same reads, under
+`mixed_tag_lengths.shared_read_pairs` in the QC JSON. Each pair gives its relation (declared in one
+`LocusGroup`, the shorter tag is the start of the longer one, or the tags differ), the reads both
+markers accepted at full length, and each marker's full-length credits over all samples. With
+partial reads on, it also gives the reads that at least one of them accepted as a partial read, and
+each marker's partial credits. All of these are read-pass counts, taken before N reads are resolved,
+partial reads are accepted, and sequences are denoised, so a pair never shares more reads than
+either marker has. The list changes no count. Identical tag starts do not prove that two markers
+read one locus, so check the undeclared pairs against the panel design.
+
+The provenance line and the QC JSON list every tag length (`tag_length=71/109` in the provenance
+line). A single-length panel gives the same table as 0.14.0 and reuses its caches. `infer-design`,
+`normalize-reads`, and `window-scan` still build single-length panels.
 
 ## Output Differences From 0.13.0
 

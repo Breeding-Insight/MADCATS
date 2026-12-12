@@ -2200,6 +2200,59 @@ shortcuts, the three cohorts' tables and variants sidecars are the same byte for
 the cache contents are the same, and the QC files are the same apart from the time stamp and the
 output paths.
 
+## Mixed-length panels (0.15.0)
+
+A DArTag panel can mix tag lengths, for example 71 bp and 109 bp markers from two design rounds.
+`generate` reads each marker's tag length from its tags and makes one pass per tag length over each
+read. Each pass uses only that length's markers, mismatch limit, and partial-read rule, and resolves
+tile families and `LocusGroup` declarations within the length. The passes share one primer lookup,
+and a read start seen before reuses its answer. The reference is one run per tag length with 0.14.0,
+and a mixed-length run must write the same rows in every case.
+
+Markers of different lengths do not compete for a read. Comparing them would need a rule across
+lengths, such as edits per base, and no data could set one. Sequencing errors also gather toward
+the end of a read, so a 109 bp tag carries more errors per base than a 71 bp tag cut from the same
+read.
+
+**A mixed-length panel beside one run per length.** On the simulated haplotypes of the pecan and
+sweetpotato panels, about a quarter of the markers were cut to 61 bp (805 of 3,100 and 816 of
+3,120). One run wrote the same rows, cell for cell, as two 0.14.0 runs, one per length (37,612 rows
+on pecan and 37,877 on sweetpotato). Rows with an unresolved end (5,020 and 4,785) and rows settled
+by read continuation (946 and 1,145) matched the two runs. The mixed runs took 85 s and 87 s with 4
+jobs and peaked at 0.41 and 0.44 GB. The two separate runs took 111 s and 104 s together, and the
+longer-tag run of each peaked at 0.35 and 0.38 GB.
+
+**Reads that two lengths take.** The cut sweetpotato panel held one pair across the lengths with
+the same tag start (`Chr06_006128887` at 61 bp and `Chr06_006128910` at 81 bp). Both markers got
+its 6,000 reads, as in the two separate runs. The QC JSON counts each read once and reports the
+second credit under `cross_length_extra_credits_full_length`, so `reads_assigned_full_length` is
+6,000 lower than the sum of the two runs and `reads_assigned_gapped` is 720 lower. The QC JSON lists
+the pair under `mixed_tag_lengths.shared_read_pairs`, with its 6,000 shared reads beside the read-pass
+credits of each marker over all samples (6,360 for the 61 bp marker and 6,000 for the 81 bp marker).
+No pecan pair shared a read.
+
+**Loci under similar primers.** When two loci share a primer and fall within the identity limit
+of each other, as paralogs or homeologs can, a pass can count a read of one locus for the marker of
+the other length. Two separate runs do the same, while a single-length panel holding both markers
+would give the read to the closer one. After the read pass, `generate` lists the pairs that shared
+reads in the QC JSON and warns about the pairs not declared in one `LocusGroup`. No real mixed-length
+panel was available, so how often such pairs occur is not known.
+
+**A single-length panel is unchanged.** On the simulated haplotypes of the pecan, sweetpotato, and
+alfalfa panels, the table and the variants sidecar match 0.14.0 byte for byte, from a fresh read
+pass and from cache. The QC JSON differs only in its timestamp and file paths, and a run reads the
+caches 0.14.0 wrote. The read pass of one simulated pecan sample, run alone three times and
+alternating with 0.14.0, took 51.2 to 52.7 s against 50.3 to 52.9 s (means 51.9 and 51.7 s). With
+1% of its bases changed at random, which turns 38,384 distinct tags into 629,153, it took 140.8 and
+143.8 s against 142.0 and 143.5 s. Whole cold runs with 4 jobs took 104, 107, and 65 s against 102,
+114, and 64 s, and peaked at 0.40 to 0.45 GB against 0.37 to 0.46 GB.
+
+**The cache of a mixed-length run.** A mixed-length run also caches each marker's read-pass credits,
+so the shared-read pairs come out the same from cache. Those counts add about 5 KB to a 1.8 MB cache
+file per pecan sample. A warm run read all four samples from cache, and wrote the same table,
+sidecar, and QC JSON as the cold run. Its cache key carries a format number of its own,
+`MIXED_CACHE_FORMAT`, so a change to what it stores leaves single-length caches valid.
+
 ## Downstream fixed allele IDs
 
 This pipeline's responsibility ends with generation of the raw MADC-like
@@ -2305,7 +2358,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 268 unit and end-to-end tests across ten files:
+The suite contains 297 unit and end-to-end tests across eleven files:
 
 - `test_madcats.py` (96): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (23), `test_read_continuation.py` (27), and `test_reading_ties.py` (15):
@@ -2317,6 +2370,8 @@ The suite contains 268 unit and end-to-end tests across ten files:
   test is skipped when `mappy` is not installed)
 - `test_same_answers.py` (17): each shortcut that saves time or memory in `generate` beside the
   plain computation it stands in for
+- `test_mixed_tag_lengths.py` (29): a mixed-length panel beside one run per tag length, the read-pass
+  cases where two lengths meet, and the shared-read pairs, fresh and from cache
 - `test_example.py` (5): bundled `examples/madcats-demo` project against simulated truth
 - `test_docs.py` (1): synchronization between `docs/src/commands/` tables and the CLI parser
 

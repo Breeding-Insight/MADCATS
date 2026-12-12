@@ -2,7 +2,9 @@
 
 Writes a small synthetic panel and FASTQ set, runs ``generate`` through the
 executable with several workers (the frozen-multiprocessing path) and through
-``madcats.py`` with one, and requires byte-identical MADC tables.
+``madcats.py`` with one, and requires byte-identical MADC tables.  Then runs
+``call`` on that table the same two ways and requires identical VCFs, which
+also shows that the executable carries numpy.
 
     python packaging/smoke_test.py dist/madcats
 """
@@ -62,6 +64,20 @@ def main() -> int:
             return 1
         rows = len(frozen.splitlines()) - 1
         print(f"OK: identical MADC tables ({rows} allele rows)")
+
+        calling = ["call", "--madc", str(root / "frozen.csv"), "--vcf", "target", "haplotype"]
+        subprocess.run([str(executable), *calling, "--jobs", "4", "--output-prefix", str(root / "frozen")],
+                       check=True, timeout=300)
+        subprocess.run([sys.executable, str(REPO / "madcats.py"), *calling, "--jobs", "1",
+                        "--output-prefix", str(root / "source")], check=True, timeout=300)
+        for suffix in (".targets.vcf", ".haplotypes.vcf"):
+            frozen_vcf = Path(str(root / "frozen") + suffix).read_text()
+            # The header names the version, which is the same, and nothing of the run.
+            if frozen_vcf != Path(str(root / "source") + suffix).read_text():
+                print(f"FAIL: executable and source module wrote different {suffix} files", file=sys.stderr)
+                return 1
+        records = sum(not line.startswith("#") for line in frozen_vcf.splitlines())
+        print(f"OK: identical VCFs ({records} haplotype records)")
     return 0
 
 

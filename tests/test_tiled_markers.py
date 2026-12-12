@@ -23,6 +23,9 @@ from pathlib import Path
 import madcats as mp
 
 HAS_MAPPY = importlib.util.find_spec("mappy") is not None
+NEEDS_NUMPY = unittest.skipUnless(
+    importlib.util.find_spec("numpy") is not None, "numpy not installed (pip install 'madcats[call]')"
+)
 
 TAG_LENGTH = 81
 SNP_A, SNP_B = 30, 55                      # 0-based offsets of the two tiles' variants in the tag
@@ -213,6 +216,7 @@ class TiledPanelTests(unittest.TestCase):
         other_grp = tile(2, "grpB__t1", 50, "grpB")
         self.assertEqual(mp.tile_families([leader, member, other_grp], "auto"), ())
 
+    @NEEDS_NUMPY
     def test_call_gets_each_tile_its_own_variant(self):
         for style in self.madc:
             with self.subTest(tags=style):
@@ -220,6 +224,7 @@ class TiledPanelTests(unittest.TestCase):
                 self.assertEqual(targets[("tileA", SNP_A + 1)], (True, self.truth["tileA"]))
                 self.assertEqual(targets[("tileB", SNP_B + 1)], (True, self.truth["tileB"]))
 
+    @NEEDS_NUMPY
     def test_the_other_tiles_variant_is_an_off_target_record_only_where_the_tag_has_a_base(self):
         # With the reference base in the tag, each tile also reports the other tile's variant,
         # from the same reads and so with the same genotypes.

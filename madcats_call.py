@@ -14,130 +14,163 @@ requested type:
                sequences (microhaplotypes).
 
 Coordinates are marker-local: CHROM is the marker (CloneID) and POS is a
-1-based position on its Ref tag.
+1-based position on its Ref tag.  With ``--genome-positions``, a table of
+each marker's chromosome, target position and strand, the records are
+written on the forward strand of the genome instead (``genome_frame``).
 
-The statistical model is adapted from two R packages.  Each function below
-that follows one of them names the function it follows, and says where it
-differs.
+The model
+---------
+One model calls every record, whatever its number of alleles and whatever
+the ploidies of the samples.  The user gives the ploidy, and the command
+learns the rest from the table.  The model has four parts, each a section of
+this file.
 
-polyRAD 2.0.1 (GPL >= 2; https://github.com/lvclark/polyRAD).  Clark LV,
-    Lipka AE, Sacks EJ (2019) polyRAD: genotype calling with uncertainty from
-    sequencing data in polyploids and diploids.  G3 9(3):663-673.
-    doi:10.1534/g3.118.200913.
-    From it: the beta-binomial likelihood of each allele against the rest of
-    the record with its contamination term, the Hardy-Weinberg prior and its
-    selfing adjustment (after de Silva HN, Hall AJ, Rikkerink E, McNeilage
-    MA, Fraser LG (2005) Heredity 95:327-334, doi:10.1038/sj.hdy.6800728),
-    the iteration of the allele frequencies, the marginal posteriors, the
-    correction of dosages to the ploidy, and the form of a prior with one
-    allele frequency per sample.
-updog 2.1.7 (GPL >= 3; https://github.com/dcgerard/updog).  Gerard D, Ferrão
-    LFV, Garcia AAF, Stephens M (2018) Genotyping polyploids from messy
-    sequencing data.  Genetics 210(3):789-807.
-    doi:10.1534/genetics.118.301468.  Gerard D, Ferrão LFV (2020) Priors for
-    genotyping polyploids.  Bioinformatics 36(6):1795-1800.
-    doi:10.1093/bioinformatics/btz852.
-    From it: the allelic bias with its prior and starting values, the form
-    of the term for reads that show the wrong allele, the ``norm`` prior with
-    its limits, the free-weights prior (updog's ``flex``), and the two
-    summaries of the posterior written as MPP and PMC (updog's
-    ``maxpostprob`` and ``prop_mis``; see ``proportion_misgenotyped``).
+One marker.  A marker has two or more alleles, and a genotype is one dosage
+per allele.
 
-MADCATS's own, with no published counterpart: the estimate of the
-overdispersion and of one background-read rate for the whole table
-(``estimate_overdispersion``, ``estimate_read_model``) and its use of the
-free-weights prior, the order of bias before background reads, the search for
-the allelic bias (``fit_allele_bias``), the rules that use a fitted bias only
-where it gains a margin and does not end at a limit of the search
-(``BIAS_AUTO_MIN_GAIN``, ``BIAS_REJECTED_AT_LIMIT``) and the separate read
-model of records called without a bias (``choose_read_model``), the fit of the
-``norm`` prior by Newton's method and its fit per ploidy, the neighbour-based
-``structure`` prior (``find_neighbours``), the exact search for dosages that
-sum to the ploidy as a check on polyRAD's rule, and the VCF fields (GQ, GP,
-PL, MPC).
-The numerical agreement with both packages is checked by tests/test_call.py
-against values stored in tests/fixtures/.
+    Reads follow a Dirichlet-multinomial distribution, which at two alleles
+    is the beta-binomial read model of updog.  polyRAD also uses a
+    beta-binomial, without an allelic bias and with a contamination rate in
+    place of the error rate.
+    A background rate lets a read show an allele that the sample does not
+    carry, as the sequencing-error rate of other genotype callers does.
+    A two-allele marker has an allelic bias in the form of Gerard D, Ferrao
+    LFV, Garcia AAF, Stephens M (2018) Genetics 210(3):789-807,
+    doi:10.1534/genetics.118.301468: a bias h changes an expected read share
+    s into s / (h (1 - s) + s), after the misreads.
+    A sample whose reads fit no genotype is an outlier: a second mixture
+    component under which every split of the reads is equally likely.
+    The genotype prior is the Dirichlet-multinomial with an inbreeding
+    coefficient F (Balding DJ, Nichols RA (1995) Genetica 96:3-12).  It is
+    written as a Polya urn (Eggenberger F, Polya G (1923) Z Angew Math Mech
+    3:279-289) so that negative F can be sampling without replacement.  At
+    F = 0 it is Hardy-Weinberg.
+    Values are fitted by expectation-maximization (Dempster AP, Laird NM,
+    Rubin DB (1977) J R Stat Soc B 39:1-38).
+    New here: ``sum_over_genotypes``, an exact sum over all genotypes by
+    convolution over the alleles, which works because reads and prior are
+    both products of one factor per allele; and the scale of negative F
+    (``urn_step``), chosen so that one value means the same at every ploidy.
+    Set by hand, each varied in tests with little effect: ``PRIOR_FLOOR``,
+    ``OUTLIER_SHARE`` and ``LOG_BIAS_LIMIT``.
 
-In a record, each allele is considered on its own against all the other
-alleles together, which turns a multiallelic record into one two-outcome
-problem per allele:
+Values learned from the table (``learn_table_model``).  The overdispersion,
+the background rate, the spread of the allelic bias over markers (0: the
+table shows no bias) and the typical F with its width.  Each is the value
+under which the reads of a sample of two-allele markers are most probable,
+with every marker's genotypes, frequencies, F and bias summed or fitted out.
+This is empirical Bayes.
 
-1. Likelihood.  For a sample of ploidy P, an allele can be present in
-   0, 1, ..., P copies (its *dosage*).  The probability of the observed number
-   of reads of the allele, out of all the sample's reads in the record, is
-   beta-binomial.  The expected read fraction for a dosage is dosage / P,
-   changed by an allelic bias if one is fitted (updog's; Gerard et al. 2018,
-   Genetics 210:789-807) and by the share of reads that show the wrong
-   allele (see ``expected_read_fraction``).
-2. Prior.  Either every dosage is equally probable (``uniform``), or dosages
-   follow Hardy-Weinberg proportions for the allele's frequency (``hwe``):
-   each of the P chromosome copies carries the allele independently.  That is
-   the expectation for a diploid or an autopolyploid in a randomly mating
-   population.  It is not the expectation under disomic inheritance in an
-   allopolyploid, or in a family.  The ``norm`` prior makes no such
-   assumption: the dosage probabilities follow a normal shape whose mean and
-   spread are fitted to the samples of each ploidy.  The ``structure`` prior
-   keeps Hardy-Weinberg proportions but gives every sample its own allele
-   frequency, taken from the samples most like it across the table's
-   markers (``find_neighbours``), for samples from several groups, clines or
-   families.
-3. Posterior.  Prior times likelihood, normalised over the dosages.
-4. Iteration (``hwe``, ``norm`` and ``structure``).  The allele frequencies,
-   and for ``norm`` the prior's two parameters, are re-estimated from the
-   posteriors and steps 1-3 repeat until they stop changing.  Records do not
-   share any parameter, so each converges on its own (polyRAD stops all loci
-   together, on their mean change).  With ``structure`` the lists of like
-   samples are made once for the whole table, and each record then iterates
-   on its own with them.
+    New here: the log-bias and the F of a marker are taken to be normally
+    distributed over the markers of a table.
+    Numerical choices, not part of the model: the lists of values searched,
+    the numbers of markers and samples used, and the tolerance to which a
+    marker's evidence is integrated over its bias (``bias_profile``).
 
-The posteriors are *marginal*: one distribution per allele, not a joint
-distribution over whole genotypes.  With exactly two alleles the two
-marginals mirror each other, so the posterior of the alternate allele is the
-full genotype posterior and the record carries GQ, MPP, GP, PL and PMC.  With
-more alleles the most probable dosages need not add up to the ploidy;
-``correct_dosages_to_ploidy`` (polyRAD's method) reconciles them, and the
-record carries MPC, the lowest marginal posterior among the called dosages,
-in place of those fields.
+Neighbors (``find_neighbors``, ``call_marker_with_neighbors``).  In a
+table that mixes families, groups or a cline, one allele frequency per
+marker fits no sample well.  A sample's frequency at a marker is the mean
+expected share of the allele among its neighbors, the samples most like it
+across markers.
 
-Likelihoods are kept as logarithms and only normalised posteriors are
-exponentiated, so a dosage that the reads make very improbable keeps a
-usable value at any read depth.
+    Borrowing from the most similar samples is k-nearest-neighbor
+    imputation (for genotypes: Money D, Gardner K, Migicovsky Z, Schwaninger
+    H, Zhong G-Y, Myles S (2015) G3 5(11):2383-2390,
+    doi:10.1534/g3.115.021667).  Giving each sample its own allele
+    frequencies is the usual way to allow for population structure; polyRAD
+    and PCAngsd get them from principal components.
+    The number of neighbors is chosen by likelihood on markers that played
+    no part in ranking the neighbors, which is cross-validation.  New here:
+    it is chosen for each sample, not once for the table.
+    Each sample's frequencies are set once, from the first call of the
+    marker, and only F is fitted again.  Recomputing them on every pass was
+    tried and removed, because the passes could cycle without settling.
+    Set by hand: the table's frequency counts as one more neighbor, which
+    keeps a frequency away from 0 when no neighbor carries an allele.
+    Counting it as 0, 1 or 2 neighbors changed accuracy by 0.2 points at
+    most.  ``NEIGHBOR_COUNTS`` are the numbers a sample may choose from.
 
-Reading map: the model (``expected_read_fraction``, ``dosage_shapes``,
-``log_likelihoods_for_counts``, ``hwe_prior``, ``normal_prior``, ``fit_normal_prior``, ``dosage_posterior``,
-``call_record``, ``fit_allele_bias``); from marginal posteriors to one
-genotype (``correct_dosages_to_ploidy``, ``best_dosages_summing_to_ploidy``);
-the estimate of the overdispersion and the background-read rate
-(``estimate_overdispersion``, ``estimate_read_model``); the samples most
-like each sample, for the ``structure`` prior (``find_neighbours``); input
-(``read_count_table``, ``read_ploidy_table``); what each VCF type counts
-(``resolve_target``, ``RowReading``, ``process_marker``); VCF text
-(``format_record``, ``vcf_header``); the command line (``run_call``,
+Flags.  ``effective_ploidy`` calls a two-allele marker at each even ploidy
+that divides the samples' ploidy and reports the one under which its reads
+are most probable.  A tag that reads one subgenome of an allopolyploid
+behaves as a marker of lower ploidy.  polyRAD chooses among
+``possiblePloidies`` per locus in the same spirit (Clark LV, Lipka AE, Sacks
+EJ (2019) G3 9(3):663-673, doi:10.1534/g3.118.200913).  ``hind_he`` is the
+statistic of Clark LV, Mays W, Lipka AE, Sacks EJ (2022) BMC Bioinformatics
+23:101, doi:10.1186/s12859-022-04635-9.
+
+Everything that is done once per sample is done on numpy arrays with one row
+per sample, a block of samples of one ploidy at a time.  The sums over
+genotypes are done on the log scale, because on the plain scale a sample
+with a few thousand reads over three or more alleles can underflow to zero.
+
+The model was compared with updog 2.1.7 and polyRAD 2.0.1 on simulated and
+real tables; docs/DEVELOPMENT.md has the results.
+
+Two passes over the MADC
+------------------------
+The table is read twice and never held whole, so memory depends on the number
+of samples and not on the number of markers.
+
+Pass 1  reads every marker once and keeps the target read counts of a fixed
+        number of them (``LEARNING_MARKERS``), chosen by a hash of the marker
+        ID so that the choice does not depend on the order of the table.  The
+        read model and each sample's neighbors are learned from those.
+Pass 2  reads the table again, calls a batch of markers at a time in worker
+        processes and writes the batch before reading the next.
+
+A MADC whose markers' rows are not together cannot be read a marker at a
+time; it is held in memory instead, and the user is told.
+
+What a record carries
+---------------------
+Every sample with reads gets its most probable genotype at its own ploidy
+(GT).  GQ and MPP say how probable it is that the whole genotype is right, DS
+is the posterior mean number of copies of each alternate allele, and OP is
+the probability that the sample's reads at the record fit no genotype at all.
+Records with two alleles also carry GP and PL.  INFO carries the fitted
+allele frequencies (AF), the inbreeding F and the number of probable outliers
+(NOUT), and for target and other two-allele records the allelic bias (BIAS),
+the effective ploidy (EP, EPQ) and Hind/He (HH).
+
+Reading map: input (``madc_layout``, ``markers_in_file_order``,
+``read_ploidy_table``, ``read_genome_positions``); what each VCF type counts
+(``resolve_target``, ``RowReading``, ``genome_frame``); the model of one
+marker (``call_marker``); values learned from the table
+(``learn_table_model``); neighbors (``find_neighbors``); flags; pass 1
+(``scan_table``, ``learn_table``); VCF records (``process_marker``,
+``format_record``, ``vcf_header``); the command line (``run_call``,
 ``add_call_command``).
 
-This module uses only the Python standard library.  The MADC readers and the
-tag alignment it shares with ``generate`` stay in ``madcats``.
+This module needs numpy.  The MADC readers and the tag alignment shared with
+``generate`` stay in ``madcats``.
 """
 
 from __future__ import annotations
 
 import argparse
-import concurrent.futures
+import array
 import csv
 import dataclasses
 import datetime as dt
 import functools
 import hashlib
 import heapq
+import itertools
 import math
-import operator
+import os
+import random
 import re
 import sys
 import time
-from array import array
 from collections import Counter
+from multiprocessing import Pool
 from pathlib import Path
-from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
+from typing import (
+    Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Sequence, Set, Tuple, Union,
+)
+
+import numpy as np
 
 from madcats import (
     ANNOTATION_COLUMNS,
@@ -152,1965 +185,21 @@ from madcats import (
     _designed_events,
     _write_json,
     allele_type,
-    find_madc_header,
+    events_either_way,
+    is_madc_header,
     load_reference_tags,
     madc_identity_columns,
     madc_read_counts,
     madc_sample_start,
     nonnegative_int,
-    events_either_way,
     open_text,
     parse_variants,
     positive_int,
-    proper_fraction,
+    read_dict_rows,
+    require_columns,
+    reverse_complement,
     variant_events,
 )
-
-PRIOR_UNIFORM = "uniform"
-PRIOR_HWE = "hwe"
-PRIOR_NORM = "norm"
-PRIOR_STRUCTURE = "structure"
-PRIOR_CHOICES = (PRIOR_UNIFORM, PRIOR_HWE, PRIOR_NORM, PRIOR_STRUCTURE)
-# A prior with one free probability per dosage (updog's "flex").  It is used to estimate
-# the overdispersion and the background-read rate, and is not offered for calling: with
-# as many parameters as dosages it follows the reads too closely to steady a call.
-PRIOR_FREE = "free"
-
-# polyRAD's defaults: AddGenotypeLikelihood(overdispersion = 9), readDArTag(contamRate = 0.001)
-# and IterateHWE(tol = 1e-5).  polyRAD has no iteration limit.  ModelSettings starts from
-# these two, so that a bare ModelSettings() is polyRAD's model; the command sets its own.
-POLYRAD_OVERDISPERSION = 9.0
-POLYRAD_CONTAMINATION_RATE = 0.001
-# The command estimates the overdispersion and the background-read rate unless they are
-# given, and uses these when it cannot.  The overdispersion stays at polyRAD's default
-# until more real tables have been looked at; the two alfalfa tables the background rate
-# was first estimated on gave 0.001 and 0.003.
-FALLBACK_OVERDISPERSION = POLYRAD_OVERDISPERSION
-FALLBACK_BACKGROUND_RATE = 0.002
-DEFAULT_TOLERANCE = 1e-5
-DEFAULT_MAX_ITERATIONS = 100
-
-NEGATIVE_INFINITY = float("-inf")
-
-
-@dataclasses.dataclass(frozen=True)
-class ModelSettings:
-    """Parameters of the genotype model.
-
-    overdispersion: how tightly read fractions follow the expected fraction.
-        The two beta-binomial shape parameters always add up to this value;
-        larger values mean less spread, and the distribution approaches the
-        binomial as it grows.
-    contamination_rate: fraction of a sample's reads expected to come from
-        other samples.  Those reads carry an allele at its population frequency.
-    background_rate: probability that a read shows one allele although it
-        came from another (see ``expected_read_fraction``).
-    prior: ``uniform``, ``hwe``, ``norm`` (see ``normal_prior``) or
-        ``structure`` (see ``neighbours``).
-    selfing_rate: with the ``hwe`` prior, the share of individuals that come
-        from self-fertilisation, from 0 (random mating) to 1 (fully inbred).
-    fit_allele_bias: estimate an allelic bias for every record with two
-        alleles (see ``fit_allele_bias``).  Without it both alleles are taken
-        to be read equally well.
-    min_bias_gain: with ``fit_allele_bias``, what a record's fitted bias must
-        add to the log-likelihood of its read counts, after the prior on the
-        bias, for the record to be called with it; a record that gains less
-        is called without a bias.  0 uses every fitted bias.
-    reject_bias_at_limit: with ``fit_allele_bias``, do not use a fitted bias
-        that ends at a limit of the search (``BIAS_LOG_LIMIT``); the record
-        is called without a bias.
-    read_model_without_bias: with ``fit_allele_bias``, the overdispersion and
-        the background rate for a record that is called without a bias: one
-        whose fitted bias is not used, and one with more than two alleles,
-        which gets none.  ``overdispersion`` and ``background_rate`` are then
-        for the records called with their bias.  None uses those for every
-        record.
-    tolerance: the passes of a record stop once the change they watch is at
-        or below this: the mean absolute change in the record's allele
-        frequencies (``hwe``), also the largest change in any prior
-        probability (``norm``), or the mean absolute change in the samples'
-        own frequencies (``structure`` with neighbours).
-    max_iterations: upper limit on the passes.  The ``structure`` prior has
-        two stages (``hwe`` passes, then passes with the neighbours), and
-        each has this tolerance and this limit.
-    neighbours: with the ``structure`` prior, for each sample the indices of
-        the samples most like it (from ``find_neighbours``).  A sample's
-        prior is then Hardy-Weinberg at the allele frequency among those
-        samples, not among all samples.  Without neighbours the ``structure``
-        prior is the ``hwe`` prior.
-    """
-
-    overdispersion: float = POLYRAD_OVERDISPERSION
-    contamination_rate: float = POLYRAD_CONTAMINATION_RATE
-    background_rate: float = 0.0
-    prior: str = PRIOR_HWE
-    selfing_rate: float = 0.0
-    fit_allele_bias: bool = False
-    min_bias_gain: float = 0.0
-    reject_bias_at_limit: bool = False
-    read_model_without_bias: Optional[Tuple[float, float]] = None
-    tolerance: float = DEFAULT_TOLERANCE
-    max_iterations: int = DEFAULT_MAX_ITERATIONS
-    neighbours: Optional[Tuple[Tuple[int, ...], ...]] = None
-
-    def __post_init__(self) -> None:
-        if self.overdispersion <= 0:
-            raise ValueError("overdispersion must be positive")
-        if not 0 <= self.contamination_rate < 1:
-            raise ValueError("contamination_rate must be at least 0 and below 1")
-        if not 0 <= self.background_rate < 0.5:
-            raise ValueError("background_rate must be at least 0 and below 0.5")
-        if self.prior not in PRIOR_CHOICES + (PRIOR_FREE,):
-            raise ValueError(f"prior must be one of {', '.join(PRIOR_CHOICES)}")
-        if not 0 <= self.selfing_rate <= 1:
-            raise ValueError("selfing_rate must be between 0 and 1")
-        if self.selfing_rate > 0 and self.prior != PRIOR_HWE:
-            raise ValueError("selfing_rate applies to the hwe prior only")
-        if self.tolerance <= 0:
-            raise ValueError("tolerance must be positive")
-        if self.max_iterations < 1:
-            raise ValueError("max_iterations must be at least 1")
-        if self.min_bias_gain < 0:
-            raise ValueError("min_bias_gain must be at least 0")
-        if self.fit_allele_bias and self.prior == PRIOR_STRUCTURE:
-            # The bias search scores a bias by the prior shared within a ploidy; it has not
-            # been worked out or tested for priors that differ from sample to sample.
-            raise ValueError("an allelic bias cannot be fitted with the structure prior")
-
-    def without_bias(self) -> "ModelSettings":
-        """These settings for a record that is called without an allelic bias: those of a run that fits none."""
-        overdispersion, background_rate = self.read_model_without_bias or (self.overdispersion, self.background_rate)
-        return dataclasses.replace(
-            self, fit_allele_bias=False, min_bias_gain=0.0, reject_bias_at_limit=False, read_model_without_bias=None,
-            overdispersion=overdispersion, background_rate=background_rate,
-        )
-
-
-@dataclasses.dataclass
-class RecordCall:
-    """The model's result for one marker.
-
-    ``log_likelihoods`` and ``posteriors`` are indexed
-    ``[sample][allele][dosage]``, with dosage running from 0 to the sample's
-    ploidy.  ``allele_frequencies`` are the final estimates; the posteriors
-    were computed from the estimates of the pass before.  ``final_change`` is
-    the last value of the change the passes stop on (see
-    ``ModelSettings.tolerance``).
-
-    ``priors`` holds the prior the posteriors were computed with, as
-    ``[group][allele][dosage]``, and ``prior_groups`` each sample's group:
-    its ploidy, since samples of a ploidy share a prior, or under the
-    ``structure`` prior with neighbours the sample's own index.  With the
-    ``norm`` prior,
-    ``normal_prior_parameters`` holds the last fitted
-    ``(mean, standard deviation)`` as ``[ploidy][allele]``, for the ploidy
-    groups large enough to be fitted.  ``allele_biases`` holds the bias each
-    allele was called with (see ``expected_read_fraction``), 1 without one;
-    ``bias_fit`` describes the fit when a bias was fitted, whether or not the
-    record was called with it.
-
-    With the ``structure`` prior and neighbours, ``sample_frequencies`` holds
-    the allele frequencies each sample's own prior was computed at, as
-    ``[sample][allele]``.
-
-    ``has_reads`` is False when no sample has a read at the marker: there is
-    then no allele frequency to start from, and the other fields are empty.
-    """
-
-    has_reads: bool
-    allele_frequencies: List[float]
-    log_likelihoods: List[List[List[float]]]
-    posteriors: List[List[List[float]]]
-    iterations: int = 0
-    final_change: Optional[float] = None
-    converged: bool = True
-    priors: Dict[int, List[List[float]]] = dataclasses.field(default_factory=dict)
-    prior_groups: List[int] = dataclasses.field(default_factory=list)
-    normal_prior_parameters: Dict[int, List[Tuple[float, float]]] = dataclasses.field(default_factory=dict)
-    allele_biases: List[float] = dataclasses.field(default_factory=list)
-    bias_fit: Optional["BiasFit"] = None
-    sample_frequencies: List[List[float]] = dataclasses.field(default_factory=list)
-
-
-# ---------------------------------------------------------------------------
-# Likelihood
-# ---------------------------------------------------------------------------
-
-
-def log_binomial_coefficient(total: int, chosen: int) -> float:
-    """Natural log of the number of ways to choose ``chosen`` items out of ``total``."""
-    return math.lgamma(total + 1) - math.lgamma(chosen + 1) - math.lgamma(total - chosen + 1)
-
-
-def minimum_allele_frequency(sample_count: int) -> float:
-    """The smallest allele frequency the likelihood is given.
-
-    An estimated frequency of exactly 0 or 1 would make the contamination
-    term vanish for that allele.  polyRAD (``AddGenotypeLikelihood``) uses
-    ``1 / nTaxa / max(ploidies)``, where the ploidies are the locus ploidies
-    it is given as ``possiblePloidies``; with ``list(2)``, as in the stored
-    comparisons, that is the 1 / (2 * samples) used here, whatever the
-    samples' own ploidy.
-    """
-    return 1.0 / (2.0 * sample_count)
-
-
-def frequency_for_likelihood(allele_frequency: float, sample_count: int) -> float:
-    """``allele_frequency`` with exact 0 and 1 moved inside the open interval."""
-    floor = minimum_allele_frequency(sample_count)
-    if allele_frequency == 0.0:
-        return floor
-    if allele_frequency == 1.0:
-        return 1.0 - floor
-    return allele_frequency
-
-
-def expected_read_fraction(
-    dosage: int,
-    ploidy: int,
-    allele_frequency: float,
-    contamination_rate: float,
-    bias: float = 1.0,
-    background_rate: float = 0.0,
-) -> float:
-    """Probability that one read of a sample shows the allele.
-
-    A read comes from the sample itself with probability
-    1 - contamination_rate, and then shows the allele in proportion to its
-    dosage.  Otherwise it comes from another sample and shows the allele at
-    its population frequency (polyRAD's contamination).
-
-    ``background_rate`` is the probability that a read shows the allele
-    although it came from another, and the reverse.  It turns the fraction
-    ``f`` into ``f * (1 - background_rate) + (1 - f) * background_rate``,
-    which is how updog models sequencing error.  Here it stands for every
-    source of such reads that is left after the MADC was built: sequencing
-    and amplification errors, index hopping and contamination alike.  Unlike
-    polyRAD's contamination it does not depend on the allele's frequency, so
-    it also accounts for stray reads of an allele no other sample carries.
-
-    ``bias`` is updog's allelic bias (Gerard et al. 2018, Genetics
-    210:789-807): how readily a copy of any other allele yields a read,
-    relative to a copy of this allele.  At 1 the two are read alike; above 1
-    this allele is under-represented among the reads, and the fraction
-    ``f`` becomes ``f / (bias * (1 - f) + f)``.
-
-    The bias is applied to the sample's own copies and the background reads
-    are added afterwards.  updog applies its sequencing error first and the
-    bias second, and fits an error rate for every marker.  With one
-    background rate for the whole table, that order would let the bias of a
-    marker stand in for its own rate of stray reads: samples that do not
-    carry an allele would pull the bias around, and at a marker with few
-    carriers they would outweigh them.  In this order such samples say
-    nothing about the bias.  The two orders differ by about the background
-    rate in the expected fraction, and not at all when it is 0.
-    """
-    fraction = (dosage / ploidy) * (1.0 - contamination_rate) + contamination_rate * allele_frequency
-    if bias != 1.0:
-        fraction = fraction / (bias * (1.0 - fraction) + fraction)
-    if background_rate:
-        fraction = fraction * (1.0 - background_rate) + (1.0 - fraction) * background_rate
-    return fraction
-
-
-class DosageShape(NamedTuple):
-    """The beta-binomial of one dosage: its two shape parameters, and the part of the
-    log-probability that depends only on them.  ``fraction`` is the expected read fraction."""
-
-    fraction: float
-    shape_allele: float
-    shape_other: float
-    log_normaliser: float
-
-
-def dosage_shapes(
-    ploidy: int, allele_frequency: float, settings: ModelSettings, bias: float = 1.0
-) -> List[DosageShape]:
-    """The beta-binomial of every dosage (0 to ``ploidy``) of one allele.
-
-    This and ``log_likelihoods_for_counts`` are the likelihood of polyRAD's
-    ``AddGenotypeLikelihood``, kept as logarithms.  The shape parameters are ``fraction * overdispersion`` and
-    ``(1 - fraction) * overdispersion``, where ``fraction`` is the expected
-    read fraction of the dosage.  They are the same for every sample of the
-    ploidy, so they are worked out once and not per sample.
-    ``allele_frequency`` must already be inside the open interval (see
-    ``frequency_for_likelihood``).
-    """
-    shapes = []
-    for dosage in range(ploidy + 1):
-        fraction = expected_read_fraction(
-            dosage, ploidy, allele_frequency, settings.contamination_rate, bias, settings.background_rate
-        )
-        if fraction <= 0.0 or fraction >= 1.0:
-            shapes.append(DosageShape(fraction, 0.0, 0.0, 0.0))
-            continue
-        shape_allele = fraction * settings.overdispersion
-        shape_other = (1.0 - fraction) * settings.overdispersion
-        shapes.append(
-            DosageShape(fraction, shape_allele, shape_other, -math.lgamma(shape_allele) - math.lgamma(shape_other))
-        )
-    return shapes
-
-
-def count_constant(allele_depth: int, record_depth: int, overdispersion: float) -> float:
-    """The part of the beta-binomial log-probability that is the same for every dosage.
-
-    The two shape parameters add up to the overdispersion whatever the
-    dosage, so these terms depend on the read counts alone.
-    """
-    return (
-        log_binomial_coefficient(record_depth, allele_depth)
-        + math.lgamma(overdispersion)
-        - math.lgamma(record_depth + overdispersion)
-    )
-
-
-def log_likelihoods_for_counts(
-    allele_depth: int, record_depth: int, constant: float, shapes: Sequence[DosageShape]
-) -> List[float]:
-    """Log-likelihood of each dosage for one sample's read counts.
-
-    ``constant`` is ``count_constant`` for these counts and ``shapes`` is
-    ``dosage_shapes`` for the sample's ploidy.  With no reads at the marker
-    every dosage has likelihood 1 (log 0.0).
-    """
-    if record_depth == 0:
-        return [0.0] * len(shapes)
-    other_depth = record_depth - allele_depth
-    log_likelihoods = []
-    for shape in shapes:
-        if shape.fraction <= 0.0 or shape.fraction >= 1.0:
-            # Only without contamination: a dosage of 0 cannot produce a read of the
-            # allele, and a dosage equal to the ploidy cannot produce any other read.
-            impossible = allele_depth > 0 if shape.fraction <= 0.0 else other_depth > 0
-            log_likelihoods.append(NEGATIVE_INFINITY if impossible else 0.0)
-        else:
-            log_likelihoods.append(
-                constant
-                + math.lgamma(allele_depth + shape.shape_allele)
-                + math.lgamma(other_depth + shape.shape_other)
-                + shape.log_normaliser
-            )
-    return log_likelihoods
-
-
-def allele_log_likelihoods(
-    allele_depth: int,
-    record_depth: int,
-    ploidy: int,
-    allele_frequency: float,
-    settings: ModelSettings,
-    bias: float = 1.0,
-) -> List[float]:
-    """Log-likelihood of each dosage (0 to ``ploidy``) of one allele in one sample.
-
-    ``allele_depth`` reads out of ``record_depth`` showed the allele.  The
-    likelihood is the beta-binomial probability of that count (see
-    ``dosage_shapes``).  This is the likelihood written for one sample; the
-    calling code uses the two functions it is made of, so that samples of a
-    ploidy share their work.
-    """
-    if record_depth == 0:
-        return [0.0] * (ploidy + 1)
-    return log_likelihoods_for_counts(
-        allele_depth,
-        record_depth,
-        count_constant(allele_depth, record_depth, settings.overdispersion),
-        dosage_shapes(ploidy, allele_frequency, settings, bias),
-    )
-
-
-# ---------------------------------------------------------------------------
-# Priors and posteriors
-# ---------------------------------------------------------------------------
-
-
-def uniform_prior(ploidy: int) -> List[float]:
-    """Every dosage from 0 to ``ploidy`` equally probable."""
-    return [1.0 / (ploidy + 1)] * (ploidy + 1)
-
-
-def gamete_dosage_probabilities(parent_dosage: int, ploidy: int) -> List[float]:
-    """Probability that a gamete carries 0, 1, ..., ploidy / 2 copies of an allele.
-
-    The gamete receives half of the parent's chromosome copies, drawn without
-    replacement from the ``parent_dosage`` copies that carry the allele and
-    the rest that do not (polysomic inheritance without double reduction).
-    The values are those of polyRAD's ``.gameteProb``, from the closed form.
-    """
-    gamete_size = ploidy // 2
-    return [
-        math.comb(parent_dosage, copies) * math.comb(ploidy - parent_dosage, gamete_size - copies)
-        / math.comb(ploidy, gamete_size)
-        for copies in range(gamete_size + 1)
-    ]
-
-
-def _solve_linear_system(matrix: Sequence[Sequence[float]], right_hand_side: Sequence[float]) -> List[float]:
-    """Solve ``matrix @ x = right_hand_side`` by Gaussian elimination with row pivoting."""
-    size = len(right_hand_side)
-    rows = [list(matrix[index]) + [right_hand_side[index]] for index in range(size)]
-    for column in range(size):
-        pivot = max(range(column, size), key=lambda index: abs(rows[index][column]))
-        rows[column], rows[pivot] = rows[pivot], rows[column]
-        for index in range(column + 1, size):
-            factor = rows[index][column] / rows[column][column]
-            for position in range(column, size + 1):
-                rows[index][position] -= factor * rows[column][position]
-    solution = [0.0] * size
-    for index in range(size - 1, -1, -1):
-        already_solved = sum(rows[index][position] * solution[position] for position in range(index + 1, size))
-        solution[index] = (rows[index][size] - already_solved) / rows[index][index]
-    return solution
-
-
-@functools.lru_cache(maxsize=None)
-def _selfing_system(ploidy: int, selfing_rate: float) -> Tuple[Tuple[float, ...], ...]:
-    """The matrix ``I - selfing_rate * S`` of ``hwe_prior``'s selfing adjustment.
-
-    ``S[offspring][parent]`` is the probability that self-fertilising a
-    parent of one dosage gives an offspring of another: the offspring's
-    dosage is the sum of two gametes of the same parent.  ``S`` is polyRAD's
-    ``.selfmat``.
-    """
-    size = ploidy + 1
-    selfed = [[0.0] * size for _ in range(size)]
-    for parent_dosage in range(size):
-        gamete = gamete_dosage_probabilities(parent_dosage, ploidy)
-        for first_copies, first_probability in enumerate(gamete):
-            for second_copies, second_probability in enumerate(gamete):
-                selfed[first_copies + second_copies][parent_dosage] += first_probability * second_probability
-    return tuple(
-        tuple((1.0 if row == column else 0.0) - selfing_rate * selfed[row][column] for column in range(size))
-        for row in range(size)
-    )
-
-
-def hwe_prior(ploidy: int, allele_frequency: float, selfing_rate: float = 0.0) -> List[float]:
-    """Dosage probabilities under Hardy-Weinberg proportions, optionally with self-fertilisation.
-
-    With random mating each of the ``ploidy`` chromosome copies carries the
-    allele independently with probability ``allele_frequency``, so the
-    dosage is binomial.
-
-    With a ``selfing_rate`` between 0 and 1, a share of each generation comes
-    from self-fertilisation and the rest from random mating.  The genotype
-    proportions that such a population settles at are those of equation 6 of
-    de Silva et al. (2005, Heredity 95:327-334), as in polyRAD:
-    ``(1 - s) * (I - s * S)^-1 * binomial``.  Selfing moves probability from
-    the intermediate dosages to 0 and ``ploidy``.  With a rate of 1 only
-    those two remain.  As in polyRAD, an odd ploidy is left at random-mating
-    proportions unless the rate is 1, since its gametes cannot carry half
-    the copies.
-    """
-    other_frequency = 1.0 - allele_frequency
-    if selfing_rate >= 1.0:
-        return [other_frequency] + [0.0] * (ploidy - 1) + [allele_frequency]
-    random_mating = [
-        math.comb(ploidy, dosage) * allele_frequency**dosage * other_frequency ** (ploidy - dosage)
-        for dosage in range(ploidy + 1)
-    ]
-    if selfing_rate <= 0.0 or ploidy % 2 != 0:
-        return random_mating
-    settled = _solve_linear_system(_selfing_system(ploidy, selfing_rate), random_mating)
-    return [(1.0 - selfing_rate) * probability for probability in settled]
-
-
-# Limits on the two parameters of the normal-shaped prior, as in updog.  The largest
-# standard deviation makes the prior practically uniform.
-NORMAL_PRIOR_MIN_SD = 1e-8
-NORMAL_PRIOR_MAX_SD = 1000.0
-NORMAL_PRIOR_MEAN_MARGIN = 1.0     # the mean may lie this far below 0 or above the ploidy
-# A ploidy group smaller than this uses the Hardy-Weinberg prior instead: two prior
-# parameters cannot be estimated from a handful of samples.
-FITTED_PRIOR_MIN_SAMPLES = 10
-
-
-def _log_normal_prior(ploidy: int, mean: float, standard_deviation: float) -> List[float]:
-    """Logarithms of ``normal_prior``; finite even where the probability itself rounds to zero."""
-    exponents = [-((dosage - mean) ** 2) / (2.0 * standard_deviation**2) for dosage in range(ploidy + 1)]
-    largest = max(exponents)
-    log_total = largest + math.log(sum(math.exp(exponent - largest) for exponent in exponents))
-    return [exponent - log_total for exponent in exponents]
-
-
-def normal_prior(ploidy: int, mean: float, standard_deviation: float) -> List[float]:
-    """Dosage probabilities proportional to a normal density at 0, 1, ..., ``ploidy``.
-
-    This is updog's ``norm`` genotype distribution (Gerard and Ferrao 2020,
-    Bioinformatics 36:1795-1800).  With two parameters it can be narrower or
-    wider than Hardy-Weinberg proportions, so it does not assume random mating.
-    """
-    return [math.exp(log_probability) for log_probability in _log_normal_prior(ploidy, mean, standard_deviation)]
-
-
-def weighted_log_normal_prior(weights: Sequence[float], ploidy: int, mean: float, standard_deviation: float) -> float:
-    """Sum of ``weight * log(prior)`` over the dosages: what ``fit_normal_prior`` maximises."""
-    log_prior = _log_normal_prior(ploidy, mean, standard_deviation)
-    return sum(weight * log_probability for weight, log_probability in zip(weights, log_prior) if weight > 0.0)
-
-
-def _golden_section_maximum(function, low: float, high: float, tolerance: float = 1e-10) -> float:
-    """The argument between ``low`` and ``high`` at which a single-peaked function is highest."""
-    ratio = (math.sqrt(5.0) - 1.0) / 2.0
-    inner_low, inner_high = high - ratio * (high - low), low + ratio * (high - low)
-    value_low, value_high = function(inner_low), function(inner_high)
-    while high - low > tolerance:
-        if value_low < value_high:
-            low, inner_low, value_low = inner_low, inner_high, value_high
-            inner_high = low + ratio * (high - low)
-            value_high = function(inner_high)
-        else:
-            high, inner_high, value_high = inner_high, inner_low, value_low
-            inner_low = high - ratio * (high - low)
-            value_low = function(inner_low)
-    return (low + high) / 2.0
-
-
-# Range of the amount added to the curvature when a Newton step of the normal-shaped prior's
-# fit overshoots.  The curvature itself is at most a few hundred (the variance of a squared
-# dosage), so the largest amount leaves a step too short to change the fit.
-NEWTON_MIN_DAMPING = 1e-12
-NEWTON_MAX_DAMPING = 1e8
-
-
-def _normal_prior_newton_fit(shares: Sequence[float], ploidy: int, mean: float, standard_deviation: float):
-    """Fit the normal-shaped prior without limits on its parameters, by Newton's method.
-
-    The quantity maximised is updog's (``obj_for_weighted_lnorm``); updog
-    maximises it with L-BFGS-B, and this method is MADCATS's own.
-    The prior is written as ``log probability = a * dosage + b * dosage**2 -
-    constant``, with ``a = mean / sd**2`` and ``b = -1 / (2 * sd**2)``.  In
-    ``a`` and ``b`` the weighted log prior has a single peak, reached where
-    the prior's mean dosage and mean squared dosage equal those of
-    ``shares``.  Returns ``(a, b)``, or None when the iteration does not
-    settle (the shares sit on one or two dosages and the peak is at infinity).
-
-    A Newton step that does not improve the fit is shortened by adding to the
-    diagonal of the curvature (the Levenberg-Marquardt method): the more is
-    added, the shorter the step and the nearer its direction to the
-    gradient's.  A start whose prior is almost entirely on one dosage has
-    next to no curvature, and its plain Newton step is too long by many
-    orders of magnitude; halving such a step does not rescue it.  When no
-    amount added improves the fit, to within rounding, the peak has been
-    reached.
-    """
-    dosages = range(ploidy + 1)
-    target_first = sum(share * dosage for share, dosage in zip(shares, dosages))
-    target_second = sum(share * dosage**2 for share, dosage in zip(shares, dosages))
-    linear, quadratic = mean / standard_deviation**2, -1.0 / (2.0 * standard_deviation**2)
-
-    def prior_and_objective(linear_term: float, quadratic_term: float):
-        exponents = [linear_term * dosage + quadratic_term * dosage**2 for dosage in dosages]
-        largest = max(exponents)
-        unnormalised = [math.exp(exponent - largest) for exponent in exponents]
-        total = sum(unnormalised)
-        objective = linear_term * target_first + quadratic_term * target_second - largest - math.log(total)
-        return [value / total for value in unnormalised], objective
-
-    prior, objective = prior_and_objective(linear, quadratic)
-    for _ in range(100):
-        moments = [
-            sum(probability * dosage**power for probability, dosage in zip(prior, dosages)) for power in (1, 2, 3, 4)
-        ]
-        gradient_first, gradient_second = target_first - moments[0], target_second - moments[1]
-        # Variances and covariance of dosage and squared dosage under the current prior.
-        variance_first = moments[1] - moments[0] ** 2
-        variance_second = moments[3] - moments[1] ** 2
-        covariance = moments[2] - moments[0] * moments[1]
-        damping = 0.0
-        while damping <= NEWTON_MAX_DAMPING:
-            damped_first, damped_second = variance_first + damping, variance_second + damping
-            determinant = damped_first * damped_second - covariance**2
-            if determinant > 1e-300:
-                step_linear = (damped_second * gradient_first - covariance * gradient_second) / determinant
-                step_quadratic = (damped_first * gradient_second - covariance * gradient_first) / determinant
-                candidate = prior_and_objective(linear + step_linear, quadratic + step_quadratic)
-                if candidate[1] >= objective:
-                    break
-            damping = max(NEWTON_MIN_DAMPING, 10.0 * damping)
-        else:
-            return linear, quadratic
-        linear, quadratic = linear + step_linear, quadratic + step_quadratic
-        improvement = candidate[1] - objective
-        prior, objective = candidate
-        if improvement < 1e-14:
-            return linear, quadratic
-    return None
-
-
-def fit_normal_prior(
-    dosage_weights: Sequence[float], ploidy: int, mean: float, standard_deviation: float
-) -> Tuple[float, float]:
-    """The mean and standard deviation of the normal-shaped prior that best fit dosage weights.
-
-    ``dosage_weights[d]`` is the summed posterior probability of dosage ``d``
-    over the samples: the expected number of samples with that dosage.  The
-    fit maximises ``sum(weight * log(prior))``, which is the prior's update
-    in an EM iteration, and is exact because the prior depends on the samples
-    only through these sums.  ``mean`` and ``standard_deviation`` are the
-    starting values, usually the previous fit.
-
-    The parameters are kept within updog's limits: a mean from -1 to
-    ploidy + 1 and a standard deviation up to 1000.  The search first ignores
-    the limits.  If the best fit then lies outside them, the best fit within
-    them lies on their edge, because the function being maximised has a
-    single peak; the two edges for the mean are searched along the standard
-    deviation.  (The third edge, the largest standard deviation, is a
-    practically uniform prior and is where those searches end if nothing
-    fits better.)
-    """
-    total = sum(dosage_weights)
-    shares = [weight / total for weight in dosage_weights]
-    lowest_mean, highest_mean = -NORMAL_PRIOR_MEAN_MARGIN, ploidy + NORMAL_PRIOR_MEAN_MARGIN
-
-    def objective(candidate_mean: float, candidate_sd: float) -> float:
-        return weighted_log_normal_prior(shares, ploidy, candidate_mean, candidate_sd)
-
-    unlimited = _normal_prior_newton_fit(shares, ploidy, mean, standard_deviation)
-    if unlimited is not None and unlimited[1] < 0.0:
-        linear, quadratic = unlimited
-        fitted_sd = math.sqrt(-1.0 / (2.0 * quadratic))
-        fitted_mean = -linear / (2.0 * quadratic)
-        if lowest_mean <= fitted_mean <= highest_mean and NORMAL_PRIOR_MIN_SD <= fitted_sd <= NORMAL_PRIOR_MAX_SD:
-            return fitted_mean, fitted_sd
-
-    # The starting values are a candidate too, so that a fit is never worse than the one before.
-    start_mean = min(highest_mean, max(lowest_mean, mean))
-    start_sd = min(NORMAL_PRIOR_MAX_SD, max(NORMAL_PRIOR_MIN_SD, standard_deviation))
-    candidates = [(objective(start_mean, start_sd), start_mean, start_sd)]
-    for edge_mean in (lowest_mean, highest_mean):
-        log_sd = _golden_section_maximum(
-            lambda value: objective(edge_mean, math.exp(value)),
-            math.log(NORMAL_PRIOR_MIN_SD), math.log(NORMAL_PRIOR_MAX_SD),
-        )
-        candidates.append((objective(edge_mean, math.exp(log_sd)), edge_mean, math.exp(log_sd)))
-    _, best_mean, best_sd = max(candidates)
-    return best_mean, best_sd
-
-
-def log_probability(probability: float) -> float:
-    """Natural log of a probability, with minus infinity for a probability of zero."""
-    return math.log(probability) if probability > 0.0 else NEGATIVE_INFINITY
-
-
-def log_probabilities(probabilities: Sequence[float]) -> List[float]:
-    """``log_probability`` of each of several probabilities."""
-    return [math.log(probability) if probability > 0.0 else NEGATIVE_INFINITY for probability in probabilities]
-
-
-def log_sum_of_exponentials(log_values: Sequence[float]) -> float:
-    """Log of the sum of numbers given by their logs; minus infinity when all of them are zero."""
-    largest = max(log_values)
-    if largest == NEGATIVE_INFINITY:
-        return NEGATIVE_INFINITY
-    return largest + math.log(sum(math.exp(log_value - largest) for log_value in log_values))
-
-
-def dosage_posterior(
-    log_likelihoods: Sequence[float], prior: Sequence[float], log_prior: Optional[Sequence[float]] = None
-) -> List[float]:
-    """Posterior probability of each dosage: prior times likelihood, normalised.
-
-    When the prior gives zero probability to every dosage the reads allow,
-    the product is zero everywhere and cannot be normalised; the prior is
-    returned unchanged, as polyRAD does.  ``log_prior`` can be given when the
-    same prior is used for many samples, to take its logs once.
-    """
-    if log_prior is None:
-        log_prior = log_probabilities(prior)
-    log_products = [log_likelihood + log_value for log_likelihood, log_value in zip(log_likelihoods, log_prior)]
-    largest = max(log_products)
-    if largest == NEGATIVE_INFINITY:
-        return list(prior)
-    # Subtract the largest term before exponentiating so that it becomes exp(0) = 1 and
-    # the sum cannot underflow to zero.
-    scaled = [math.exp(log_product - largest) for log_product in log_products]
-    total = sum(scaled)
-    return [value / total for value in scaled]
-
-
-def posterior_mean_dosage(posterior: Sequence[float]) -> float:
-    """Expected number of copies of the allele (polyRAD's ``GetWeightedMeanGenotypes``, per sample)."""
-    return sum(dosage * probability for dosage, probability in enumerate(posterior))
-
-
-# ---------------------------------------------------------------------------
-# One marker
-# ---------------------------------------------------------------------------
-
-
-def expected_allele_share(posterior: Sequence[float], ploidy: int) -> float:
-    """The share of a sample's chromosome copies expected to carry the allele.
-
-    Shares can be compared and averaged between samples of different ploidy.
-    """
-    return posterior_mean_dosage(posterior) / ploidy
-
-
-def depth_ratio_frequencies(depths: Sequence[Sequence[int]]) -> Optional[List[float]]:
-    """Starting allele frequencies: each allele's mean share of a sample's reads.
-
-    These are polyRAD's starting frequencies (the depth ratios averaged by
-    ``.alleleFreq``).
-    ``depths`` is ``[sample][allele]``.  Samples with no reads at the marker
-    are left out.  Returns None when no sample has a read.
-    """
-    allele_count = len(depths[0])
-    share_totals = [0.0] * allele_count
-    samples_with_reads = 0
-    for sample_depths in depths:
-        record_depth = sum(sample_depths)
-        if record_depth == 0:
-            continue
-        samples_with_reads += 1
-        for allele, allele_depth in enumerate(sample_depths):
-            share_totals[allele] += allele_depth / record_depth
-    if samples_with_reads == 0:
-        return None
-    return [total / samples_with_reads for total in share_totals]
-
-
-# With the structure prior, the record's allele frequency over all samples counts as this
-# many extra neighbours of every sample.  It keeps a sample's frequency off 0 and 1 when
-# all its neighbours agree.
-NEIGHBOUR_RECORD_WEIGHT = 1.0
-
-
-def _frequency_priors(
-    ploidy_groups: Sequence[int], allele_frequencies: Sequence[float], settings: ModelSettings
-) -> Dict[int, List[List[float]]]:
-    """Priors that follow from the allele frequencies alone, as ``[ploidy][allele][dosage]``.
-
-    Uniform for the ``uniform`` prior and Hardy-Weinberg proportions for
-    every other prior: ``hwe`` uses them throughout, the fitted priors start
-    from them (``_fitted_priors``), and ``structure`` uses them until the
-    neighbours take over.  Samples of the same ploidy share a prior.
-    """
-    if settings.prior == PRIOR_UNIFORM:
-        return {ploidy: [uniform_prior(ploidy)] * len(allele_frequencies) for ploidy in ploidy_groups}
-    return {
-        ploidy: [hwe_prior(ploidy, frequency, settings.selfing_rate) for frequency in allele_frequencies]
-        for ploidy in ploidy_groups
-    }
-
-
-def _fitted_priors(
-    posteriors: Sequence[Sequence[Sequence[float]]],
-    ploidies: Sequence[int],
-    allele_frequencies: Sequence[float],
-    previous_parameters: Dict[int, List[Tuple[float, float]]],
-    free: bool,
-) -> Tuple[Dict[int, List[List[float]]], Dict[int, List[Tuple[float, float]]]]:
-    """Priors fitted to the current posteriors, one per ploidy group and allele.
-
-    Returns the priors as ``[ploidy][allele][dosage]`` and, for the
-    normal-shaped prior, their ``(mean, standard deviation)`` as
-    ``[ploidy][allele]``.  With ``free`` the prior of a dosage is simply its
-    share of the summed posteriors, with no shape imposed.  Each ploidy group
-    is fitted on its own samples, because the dosages of one ploidy say
-    nothing about another.  A group with fewer than
-    ``FITTED_PRIOR_MIN_SAMPLES`` samples gets the Hardy-Weinberg prior for
-    the marker's allele frequencies instead, and no parameters.
-    """
-    priors: Dict[int, List[List[float]]] = {}
-    parameters: Dict[int, List[Tuple[float, float]]] = {}
-    for ploidy in set(ploidies):
-        group = [
-            sample_posteriors
-            for sample_posteriors, sample_ploidy in zip(posteriors, ploidies)
-            if sample_ploidy == ploidy
-        ]
-        if len(group) < FITTED_PRIOR_MIN_SAMPLES:
-            priors[ploidy] = [hwe_prior(ploidy, frequency) for frequency in allele_frequencies]
-            continue
-        priors[ploidy] = []
-        if not free:
-            parameters[ploidy] = []
-        for allele, frequency in enumerate(allele_frequencies):
-            dosage_weights = [
-                sum(sample_posteriors[allele][dosage] for sample_posteriors in group) for dosage in range(ploidy + 1)
-            ]
-            if free:
-                priors[ploidy].append([weight / len(group) for weight in dosage_weights])
-                continue
-            if ploidy in previous_parameters:
-                start_mean, start_sd = previous_parameters[ploidy][allele]
-            else:
-                # The first fit starts from the binomial's mean and spread, as updog's does
-                # (flexdog_full); the floor of 0.1 on the spread is added here.
-                start_mean = ploidy * frequency
-                start_sd = max(0.1, math.sqrt(ploidy * frequency * (1.0 - frequency)))
-            mean, standard_deviation = fit_normal_prior(dosage_weights, ploidy, start_mean, start_sd)
-            parameters[ploidy].append((mean, standard_deviation))
-            priors[ploidy].append(normal_prior(ploidy, mean, standard_deviation))
-    return priors, parameters
-
-
-def _neighbourhood_frequencies(
-    posteriors: Sequence[Sequence[Sequence[float]]],
-    ploidies: Sequence[int],
-    record_frequencies: Sequence[float],
-    neighbours: Sequence[Sequence[int]],
-) -> List[List[float]]:
-    """Each sample's allele frequencies among its neighbours, as ``[allele][sample]``.
-
-    A sample's frequency of an allele is the mean share of chromosome copies
-    expected to carry it among the sample's neighbours, with the record's
-    frequency over all samples counted as ``NEIGHBOUR_RECORD_WEIGHT`` more
-    neighbours.  A sample is not among its own neighbours, so its own reads
-    do not enter its own frequency.
-    """
-    frequencies = []
-    for allele, record_frequency in enumerate(record_frequencies):
-        shares = [
-            expected_allele_share(sample_posteriors[allele], ploidy)
-            for sample_posteriors, ploidy in zip(posteriors, ploidies)
-        ]
-        frequencies.append(
-            [
-                (sum(map(shares.__getitem__, sample_neighbours)) + NEIGHBOUR_RECORD_WEIGHT * record_frequency)
-                / (len(sample_neighbours) + NEIGHBOUR_RECORD_WEIGHT)
-                for sample_neighbours in neighbours
-            ]
-        )
-    return frequencies
-
-
-def _neighbour_priors(
-    sample_frequencies: Sequence[Sequence[float]], ploidies: Sequence[int]
-) -> Dict[int, List[List[float]]]:
-    """Hardy-Weinberg priors at each sample's own allele frequencies, as ``[sample][allele][dosage]``.
-
-    This is the form of polyRAD's population-structure prior
-    (``AddGenotypePriorProb_ByTaxa``); where the frequencies come from is
-    different (``find_neighbours``).
-    """
-    return {
-        sample: [hwe_prior(ploidy, of_allele[sample]) for of_allele in sample_frequencies]
-        for sample, ploidy in enumerate(ploidies)
-    }
-
-
-def _log_likelihoods_of_samples(
-    depths: Sequence[Sequence[int]],
-    record_depths: Sequence[int],
-    count_constants: Sequence[Sequence[float]],
-    ploidies: Sequence[int],
-    allele_frequencies: Sequence[float],
-    settings: ModelSettings,
-    biases: Sequence[float],
-) -> List[List[List[float]]]:
-    """Log-likelihood of every dosage for every sample and allele, as ``[sample][allele][dosage]``.
-
-    ``depths`` holds the alleles being computed, which need not be all the
-    alleles of the record; ``record_depths`` is each sample's total over all
-    of them.  ``count_constants`` is ``count_constant`` for every sample and
-    allele, which does not change between passes.  The allele frequencies
-    matter only through the contamination term.
-    """
-    sample_count = len(depths)
-    allele_count = len(allele_frequencies)
-    likelihood_frequencies = [frequency_for_likelihood(frequency, sample_count) for frequency in allele_frequencies]
-    # Samples of the same ploidy share the beta-binomial of each dosage.
-    shapes = {
-        ploidy: [
-            dosage_shapes(ploidy, likelihood_frequencies[allele], settings, biases[allele])
-            for allele in range(allele_count)
-        ]
-        for ploidy in set(ploidies)
-    }
-    return [
-        [
-            log_likelihoods_for_counts(sample_depths[allele], record_depth, constants[allele], shapes[ploidy][allele])
-            for allele in range(allele_count)
-        ]
-        for sample_depths, record_depth, constants, ploidy in zip(depths, record_depths, count_constants, ploidies)
-    ]
-
-
-def _posteriors_of_samples(
-    log_likelihoods: Sequence[Sequence[Sequence[float]]],
-    priors: Dict[int, List[List[float]]],
-    prior_groups: Sequence[int],
-) -> List[List[List[float]]]:
-    """Posterior of every dosage for every sample and allele, as ``[sample][allele][dosage]``.
-
-    ``priors`` is ``[group][allele][dosage]`` and ``prior_groups`` names each
-    sample's group: its ploidy when samples of a ploidy share a prior, or the
-    sample itself under the ``structure`` prior.
-    """
-    # The samples of a group share the prior's logs.
-    log_priors = {group: [log_probabilities(prior) for prior in group_priors] for group, group_priors in priors.items()}
-    return [
-        [
-            dosage_posterior(allele_log_likelihoods, priors[group][allele], log_priors[group][allele])
-            for allele, allele_log_likelihoods in enumerate(sample_log_likelihoods)
-        ]
-        for sample_log_likelihoods, group in zip(log_likelihoods, prior_groups)
-    ]
-
-
-def frequencies_from_posteriors(
-    posteriors: Sequence[Sequence[Sequence[float]]], ploidies: Sequence[int]
-) -> List[float]:
-    """Allele frequencies re-estimated from the posteriors.
-
-    A sample's estimate of an allele's frequency is its posterior mean dosage
-    divided by its ploidy; the marker's estimate is the mean over samples.
-    Every sample counts equally, whatever its ploidy or read depth, as in
-    polyRAD.
-    """
-    allele_count = len(posteriors[0])
-    totals = [0.0] * allele_count
-    for sample_posteriors, ploidy in zip(posteriors, ploidies):
-        for allele, posterior in enumerate(sample_posteriors):
-            totals[allele] += expected_allele_share(posterior, ploidy)
-    return [total / len(posteriors) for total in totals]
-
-
-def _iterate_record(
-    depths: Sequence[Sequence[int]],
-    record_depths: Sequence[int],
-    count_constants: Sequence[Sequence[float]],
-    ploidies: Sequence[int],
-    settings: ModelSettings,
-    frequencies: Sequence[float],
-    biases: Sequence[float],
-    warm_start: Optional[RecordCall] = None,
-    neighbours: Optional[Sequence[Sequence[int]]] = None,
-) -> RecordCall:
-    """Run the passes of ``call_record`` for the alleles in ``depths`` with fixed biases.
-
-    The passes are polyRAD's ``IterateHWE`` for one record, with a limit on
-    their number.  For the ``norm`` prior they are the two steps of an EM
-    iteration, as in updog, but stopped on the change in the frequencies and
-    the prior where updog stops on the change in the log-likelihood.
-
-    Each pass computes the posteriors from the current priors, re-estimates
-    the allele frequencies from them, and renews the priors: from the new
-    frequencies (``hwe``), by a fit to the posteriors (``norm`` and the
-    estimate's free weights), or, when ``neighbours`` is given, from each
-    sample's neighbours.  The passes stop when the quantity the priors follow
-    from has settled: the record's allele frequencies, for the fitted priors
-    also every prior probability, and with neighbours the samples' own
-    frequencies.
-
-    ``warm_start`` is an earlier result for the same alleles.  Without
-    neighbours it is usually the result at a nearby bias, and its allele
-    frequencies and priors replace ``frequencies`` and the priors that follow
-    from them, so that fewer passes are needed.  With neighbours it is the
-    record called with shared priors, which the samples' first frequencies
-    are taken from.
-    """
-    sample_count = len(ploidies)
-    normal_parameters: Dict[int, List[Tuple[float, float]]] = {}
-    sample_frequencies: List[List[float]] = []
-    if neighbours is not None:
-        # One prior per sample.
-        prior_groups = list(range(sample_count))
-        frequencies = list(warm_start.allele_frequencies)
-        sample_frequencies = _neighbourhood_frequencies(warm_start.posteriors, ploidies, frequencies, neighbours)
-        priors = _neighbour_priors(sample_frequencies, ploidies)
-    else:
-        # One prior per ploidy.
-        prior_groups = list(ploidies)
-        if warm_start is None:
-            frequencies = list(frequencies)
-            priors = _frequency_priors(sorted(set(ploidies)), frequencies, settings)
-        else:
-            frequencies = list(warm_start.allele_frequencies)
-            priors = warm_start.priors
-            normal_parameters = warm_start.normal_prior_parameters
-
-    # Only the contamination term makes the likelihood depend on the allele frequencies.
-    # Without it the likelihoods are the same in every pass and are computed once.
-    likelihoods_change = settings.contamination_rate > 0
-    log_likelihoods = _log_likelihoods_of_samples(
-        depths, record_depths, count_constants, ploidies, frequencies, settings, biases
-    )
-    if settings.prior == PRIOR_UNIFORM:
-        posteriors = _posteriors_of_samples(log_likelihoods, priors, prior_groups)
-        return RecordCall(
-            True, frequencies, log_likelihoods, posteriors, iterations=1, priors=priors, prior_groups=prior_groups,
-            allele_biases=list(biases),
-        )
-
-    for iterations in range(1, settings.max_iterations + 1):
-        if likelihoods_change and iterations > 1:
-            log_likelihoods = _log_likelihoods_of_samples(
-                depths, record_depths, count_constants, ploidies, frequencies, settings, biases
-            )
-        posteriors = _posteriors_of_samples(log_likelihoods, priors, prior_groups)
-        new_frequencies = frequencies_from_posteriors(posteriors, ploidies)
-        used_priors, used_sample_frequencies = priors, sample_frequencies
-        if neighbours is not None:
-            sample_frequencies = _neighbourhood_frequencies(posteriors, ploidies, new_frequencies, neighbours)
-            priors = _neighbour_priors(sample_frequencies, ploidies)
-            change = sum(
-                abs(new - old)
-                for new_allele, old_allele in zip(sample_frequencies, used_sample_frequencies)
-                for new, old in zip(new_allele, old_allele)
-            ) / (len(new_frequencies) * sample_count)
-        else:
-            change = sum(abs(new - old) for new, old in zip(new_frequencies, frequencies)) / len(frequencies)
-            if settings.prior in (PRIOR_NORM, PRIOR_FREE):
-                priors, normal_parameters = _fitted_priors(
-                    posteriors, ploidies, new_frequencies, normal_parameters, free=settings.prior == PRIOR_FREE
-                )
-                largest_prior_change = max(
-                    abs(new - old)
-                    for ploidy in priors
-                    for new_prior, old_prior in zip(priors[ploidy], used_priors[ploidy])
-                    for new, old in zip(new_prior, old_prior)
-                )
-                change = max(change, largest_prior_change)
-            else:
-                priors = _frequency_priors(sorted(priors), new_frequencies, settings)
-        frequencies = new_frequencies
-        if change <= settings.tolerance:
-            break
-    return RecordCall(
-        True,
-        frequencies,
-        log_likelihoods,
-        posteriors,
-        iterations=iterations,
-        final_change=change,
-        converged=change <= settings.tolerance,
-        priors=used_priors,
-        prior_groups=prior_groups,
-        normal_prior_parameters=normal_parameters,
-        allele_biases=list(biases),
-        # As [sample][allele], the frequencies the posteriors were computed at.
-        sample_frequencies=[list(of_sample) for of_sample in zip(*used_sample_frequencies)],
-    )
-
-
-# updog's settings for the allelic bias: the five values each fit is started from, and
-# the spread of the normal prior that pulls the log of the bias towards 0 (no bias).
-BIAS_LOG_STARTS = (-1.0, -0.5, 0.0, 0.5, 1.0)
-BIAS_LOG_PRIOR_SD = 0.7
-# The search goes no further than a bias of exp(-2) to exp(2), about 0.14 to 7.4, and
-# stops when the log of the bias is known to this precision (about 1% of the bias).
-BIAS_LOG_LIMIT = 2.0
-BIAS_LOG_TOLERANCE = 0.01
-# With --allele-bias auto a record is called with its fitted bias only when the fit raises
-# the log-likelihood of its read counts, after the prior on the bias, by this much over no
-# bias (``ModelSettings.min_bias_gain``).  The value is MADCATS's own, chosen on potato,
-# delta smelt and polyploids pooled from smelt reads: at 10 the records of biased data are
-# called with their bias and nine in ten records of unbiased data without (docs/DEVELOPMENT.md).
-BIAS_AUTO_MIN_GAIN = 10.0
-# Why a record was called without the bias fitted to it (``BiasFit.rejection``).  A bias at
-# a limit of the search is not used with --allele-bias auto
-# (``ModelSettings.reject_bias_at_limit``): where samples have few heterozygotes, as inbred
-# lines do, and the prior expects them, a bias at the limit makes homozygous samples pass
-# for heterozygous ones and gains far more than the margin (docs/DEVELOPMENT.md).
-BIAS_REJECTED_FOR_GAIN = "gain_below_margin"
-BIAS_REJECTED_AT_LIMIT = "at_search_limit"
-# A warning is given when this share of a run's fitted biases end at a limit of the search.
-# On five real data sets the share was 0.3 to 2.5%; on simulated inbred lines, all of them.
-BIAS_AT_LIMIT_WARNING_SHARE = 0.2
-
-
-class BiasFit(NamedTuple):
-    """How the allelic bias of a two-allele record was fitted.
-
-    ``log_bias`` is the natural log of the alternate allele's fitted bias, and
-    ``objective`` the value that was maximised there: the log-likelihood of
-    the read counts plus the log of the prior on the bias.
-    ``nearest_log_start`` is the log bias of the starting value nearest the
-    result, ``fits`` the number of bias values tried, and ``at_limit``
-    whether the result is the largest or smallest bias the search allows.
-    ``gain`` is how much the fitted bias raised the objective over no bias.
-    ``rejection`` is None when the record's call was made with the bias.
-    Otherwise it says why not, and the record's ``allele_biases`` are 1
-    although a bias was fitted: ``BIAS_REJECTED_FOR_GAIN`` where the gain is
-    less than ``ModelSettings.min_bias_gain``, ``BIAS_REJECTED_AT_LIMIT``
-    where the gain is enough but the bias is at a limit of the search and
-    ``ModelSettings.reject_bias_at_limit`` is set.
-    """
-
-    log_bias: float
-    objective: float
-    nearest_log_start: float
-    fits: int
-    at_limit: bool
-    gain: float
-    rejection: Optional[str] = None
-
-    @property
-    def used(self) -> bool:
-        return self.rejection is None
-
-
-def log_probability_of_counts(log_likelihoods: Sequence[float], log_prior: Sequence[float]) -> float:
-    """Log-probability of one sample's read count of an allele, with the sample's genotype summed out.
-
-    The genotype is unknown, so the probability of the count is the average
-    over the dosages, weighted by their prior probabilities.  Minus infinity
-    when the prior rules out every dosage the count allows.
-    """
-    return log_sum_of_exponentials(
-        [log_likelihood + log_dosage_prior for log_likelihood, log_dosage_prior in zip(log_likelihoods, log_prior)]
-    )
-
-
-def marginal_log_likelihood(
-    log_likelihoods: Sequence[Sequence[Sequence[float]]],
-    priors: Dict[int, List[List[float]]],
-    prior_groups: Sequence[int],
-    allele: int = 0,
-) -> float:
-    """Log-likelihood of the read counts of one allele, with the genotypes summed out.
-
-    The sum over samples of ``log_probability_of_counts``.
-    ``log_likelihoods`` is ``[sample][allele][dosage]``,
-    ``priors`` is ``[group][allele][dosage]`` and ``prior_groups`` gives each
-    sample's group, as in ``RecordCall``.
-    """
-    log_priors = {group: log_probabilities(prior[allele]) for group, prior in priors.items()}
-    total = 0.0
-    for sample_log_likelihoods, group in zip(log_likelihoods, prior_groups):
-        sample_total = log_probability_of_counts(sample_log_likelihoods[allele], log_priors[group])
-        # A sample whose counts the prior rules out entirely is left out, as its posterior
-        # falls back to the prior (see dosage_posterior).
-        if sample_total > NEGATIVE_INFINITY:
-            total += sample_total
-    return total
-
-
-def fit_allele_bias(
-    depths: Sequence[Sequence[int]],
-    record_depths: Sequence[int],
-    count_constants: Sequence[Sequence[float]],
-    ploidies: Sequence[int],
-    settings: ModelSettings,
-    frequencies: Sequence[float],
-) -> RecordCall:
-    """Call one allele of a two-allele record while estimating its allelic bias.
-
-    ``depths`` holds the one allele (``[sample][0]``).  The bias (see
-    ``expected_read_fraction``) is the value that makes the read counts most
-    probable, after a normal prior on its log that pulls it towards 1, as in
-    updog.  For any given bias the record is called as usual
-    (``_iterate_record``), which also fits the allele frequency or the normal
-    prior, and the log-likelihood of the counts is taken from that result.
-
-    The bias, its prior and the starting values are updog's (``flexdog``).
-    The search is MADCATS's own: updog runs its EM, which updates the bias,
-    the sequencing error and the overdispersion together, from each starting
-    value.
-
-    The search has two stages.  The record is first called at each of
-    updog's five starting values, each from scratch, so that a wrong first
-    guess of the genotypes at one bias cannot carry over to another.  Every
-    starting value that scores at least as well as its neighbours is then
-    refined by a golden-section search between them, each call starting from
-    the nearest one already made; an outermost starting value is first moved
-    outwards in the same steps for as long as that improves the fit.  The
-    result is the call with the highest value among all that were made.
-
-    Several starting values are refined, not just the best, because their
-    scores before refinement can mislead.  At a marker where all samples
-    share one or two dosages, the reads fit equally well with every dosage
-    shifted by one and a strong bias; only the prior on the bias tells the
-    two apart, and only once each has been refined to its best bias.
-
-    With ``settings.min_bias_gain`` the best bias is used only when it raises
-    that value by as much over no bias, which is always among the calls made;
-    otherwise the record's result is its call without a bias, and the fitted
-    bias is only reported (``BiasFit``).  A bias fitted to a record that has
-    none follows the noise in its counts, and on reads without bias this cost
-    accuracy, most of all in hexaploids.  With
-    ``settings.reject_bias_at_limit`` a bias at a limit of the search is not
-    used either (see ``BIAS_REJECTED_AT_LIMIT``).  Both rules are MADCATS's
-    own; updog always uses the bias it fits.
-    """
-    tried: Dict[float, Tuple[float, RecordCall]] = {}
-
-    def objective(log_bias: float, from_scratch: bool = False) -> float:
-        if log_bias not in tried:
-            warm_start = None
-            if tried and not from_scratch:
-                warm_start = tried[min(tried, key=lambda other: abs(other - log_bias))][1]
-            result = _iterate_record(
-                depths, record_depths, count_constants, ploidies, settings, frequencies, [math.exp(log_bias)],
-                warm_start,
-            )
-            log_prior = -(log_bias**2) / (2.0 * BIAS_LOG_PRIOR_SD**2)
-            log_likelihood = marginal_log_likelihood(result.log_likelihoods, result.priors, result.prior_groups)
-            tried[log_bias] = (log_likelihood + log_prior, result)
-        return tried[log_bias][0]
-
-    step = BIAS_LOG_STARTS[1] - BIAS_LOG_STARTS[0]
-    start_scores = [objective(log_bias, from_scratch=True) for log_bias in BIAS_LOG_STARTS]
-    last = len(BIAS_LOG_STARTS) - 1
-    for index, centre in enumerate(BIAS_LOG_STARTS):
-        neighbour_scores = [start_scores[other] for other in (index - 1, index + 1) if 0 <= other <= last]
-        if start_scores[index] < max(neighbour_scores):
-            continue
-        if index in (0, last):
-            while abs(centre) + step <= BIAS_LOG_LIMIT + 1e-9:
-                further = centre + math.copysign(step, centre)
-                if objective(further) <= objective(centre):
-                    break
-                centre = further
-        _golden_section_maximum(
-            objective, max(-BIAS_LOG_LIMIT, centre - step), min(BIAS_LOG_LIMIT, centre + step), BIAS_LOG_TOLERANCE
-        )
-    log_bias = max(tried, key=lambda value: tried[value][0])
-    best_objective, result = tried[log_bias]
-    gain = best_objective - tried[0.0][0]
-    at_limit = abs(log_bias) >= BIAS_LOG_LIMIT
-    rejection = None
-    if gain < settings.min_bias_gain:
-        rejection = BIAS_REJECTED_FOR_GAIN
-    elif at_limit and settings.reject_bias_at_limit:
-        rejection = BIAS_REJECTED_AT_LIMIT
-    if rejection is not None:
-        result = tried[0.0][1]
-    # The starting value whose refinement gave the fitted bias: the nearest one.
-    nearest_log_start = min(BIAS_LOG_STARTS, key=lambda start: abs(start - log_bias))
-    result.bias_fit = BiasFit(log_bias, best_objective, nearest_log_start, len(tried), at_limit, gain, rejection)
-    return result
-
-
-def _with_mirrored_reference_allele(alternate: RecordCall) -> RecordCall:
-    """Complete a two-allele record from the result for its alternate allele.
-
-    With two alleles the reference allele's dosage is the ploidy minus the
-    alternate allele's, so everything about it is the alternate allele's
-    result read backwards: its likelihoods, prior and posterior in reverse
-    dosage order, its frequency one minus the other, and its bias the
-    reciprocal.
-    """
-    def both(values: Sequence[float]) -> List[List[float]]:
-        return [list(reversed(values)), list(values)]
-
-    return dataclasses.replace(
-        alternate,
-        allele_frequencies=[1.0 - alternate.allele_frequencies[0], alternate.allele_frequencies[0]],
-        log_likelihoods=[both(sample[0]) for sample in alternate.log_likelihoods],
-        posteriors=[both(sample[0]) for sample in alternate.posteriors],
-        priors={ploidy: both(prior[0]) for ploidy, prior in alternate.priors.items()},
-        normal_prior_parameters={
-            ploidy: [(ploidy - parameters[0][0], parameters[0][1]), parameters[0]]
-            for ploidy, parameters in alternate.normal_prior_parameters.items()
-        },
-        allele_biases=[1.0 / alternate.allele_biases[0], alternate.allele_biases[0]],
-        sample_frequencies=[[1.0 - of_sample[0], of_sample[0]] for of_sample in alternate.sample_frequencies],
-    )
-
-
-def call_record(
-    depths: Sequence[Sequence[int]],
-    ploidies: Sequence[int],
-    settings: ModelSettings = ModelSettings(),
-) -> RecordCall:
-    """Estimate dosage posteriors for every sample and allele of one marker.
-
-    depths: read counts, ``[sample][allele]``.
-    ploidies: one ploidy per sample.
-
-    With the ``uniform`` prior there is one pass, and the allele frequencies
-    are used only by the contamination term.  With the ``hwe`` prior the
-    passes repeat until the frequencies settle (see ``ModelSettings``).  With
-    the ``norm`` prior each pass also re-fits the prior to the posteriors
-    (the two steps of an EM iteration), and the passes repeat until neither
-    the frequencies nor any prior probability changes by more than the
-    tolerance.  With the ``structure`` prior the record is first called with
-    the ``hwe`` prior, and the passes are then run again with each sample's
-    prior taken from its neighbours (``_neighbourhood_frequencies``).
-
-    A record with two alleles is computed for its second (alternate) allele
-    only; the first is its mirror image (``_with_mirrored_reference_allele``).
-    With ``settings.fit_allele_bias`` such a record also gets an allelic bias
-    (``fit_allele_bias``); records with more alleles never do.  A record that
-    is called without a bias, because it has more than two alleles or because
-    its fitted bias is not used, is called with ``settings.without_bias()``:
-    exactly as a run that fits no bias calls it.
-    """
-    if len(depths) != len(ploidies):
-        raise ValueError("depths and ploidies must have one entry per sample")
-    # Without any neighbours the structure prior is the Hardy-Weinberg prior.
-    use_neighbours = settings.prior == PRIOR_STRUCTURE and settings.neighbours is not None and any(settings.neighbours)
-    if use_neighbours and len(settings.neighbours) != len(ploidies):
-        raise ValueError("settings.neighbours must have one entry per sample")
-    frequencies = depth_ratio_frequencies(depths)
-    if frequencies is None:
-        return RecordCall(has_reads=False, allele_frequencies=[], log_likelihoods=[], posteriors=[])
-
-    record_depths = [sum(sample_depths) for sample_depths in depths]
-    two_alleles = len(frequencies) == 2
-    if two_alleles:
-        depths = [[sample_depths[1]] for sample_depths in depths]
-        frequencies = [frequencies[1]]
-    elif settings.fit_allele_bias:
-        settings = settings.without_bias()
-
-    def count_constants_at(overdispersion: float) -> List[List[float]]:
-        return [
-            [count_constant(allele_depth, record_depth, overdispersion) if record_depth else 0.0
-             for allele_depth in sample_depths]
-            for sample_depths, record_depth in zip(depths, record_depths)
-        ]
-
-    count_constants = count_constants_at(settings.overdispersion)
-    if two_alleles and settings.fit_allele_bias:
-        result = fit_allele_bias(depths, record_depths, count_constants, ploidies, settings, frequencies)
-        if not result.bias_fit.used and settings.read_model_without_bias is not None:
-            fit = result.bias_fit
-            settings = settings.without_bias()
-            count_constants = count_constants_at(settings.overdispersion)
-            result = _iterate_record(depths, record_depths, count_constants, ploidies, settings, frequencies, [1.0])
-            result.bias_fit = fit
-    else:
-        # Without neighbours, _iterate_record gives the structure prior Hardy-Weinberg
-        # proportions, which is where its second run starts from.
-        result = _iterate_record(
-            depths, record_depths, count_constants, ploidies, settings, frequencies, [1.0] * len(frequencies)
-        )
-    if use_neighbours:
-        shared = result
-        result = _iterate_record(
-            depths, record_depths, count_constants, ploidies, settings, shared.allele_frequencies,
-            shared.allele_biases, warm_start=shared, neighbours=settings.neighbours,
-        )
-        result.iterations += shared.iterations
-        result.converged = result.converged and shared.converged
-    return _with_mirrored_reference_allele(result) if two_alleles else result
-
-
-# ---------------------------------------------------------------------------
-# From marginal posteriors to one genotype per sample
-# ---------------------------------------------------------------------------
-
-
-def most_probable_dosage(posterior: Sequence[float]) -> Optional[int]:
-    """The dosage with the highest posterior probability, or None when two tie for it.
-
-    polyRAD's ``BestGenos`` takes the first of tied dosages, and compares in
-    single precision, so that it also ties posteriors such as 0.4, 0.4, 0.2.
-    """
-    highest = max(posterior)
-    if sum(1 for probability in posterior if probability == highest) > 1:
-        return None
-    return list(posterior).index(highest)
-
-
-def correct_dosages_to_ploidy(
-    dosages: Sequence[Optional[int]],
-    posteriors: Sequence[Sequence[float]],
-    ploidy: int,
-) -> Optional[List[int]]:
-    """Adjust the dosages of one sample's alleles until they add up to ``ploidy``.
-
-    ``dosages`` holds each allele's most probable dosage and ``posteriors``
-    its dosage posterior.  This is ``CorrectGenos`` of polyRAD 2.0 and later
-    (``GetProbableGenotypes(multiallelic = "correct")``): while the sum
-    is short, add one copy to the allele for which doing so leaves the product
-    of the posteriors of all the dosages highest; while it is over, remove one
-    copy by the same rule.  One copy at a time is fast but not guaranteed to
-    reach the best possible set of dosages; ``best_dosages_summing_to_ploidy``
-    is.
-
-    Returns None (no call) when any allele's dosage is None, or when every
-    possible adjustment has zero probability.
-    """
-    if any(dosage is None for dosage in dosages):
-        return None
-    corrected = [int(dosage) for dosage in dosages]
-    while sum(corrected) != ploidy:
-        step = 1 if sum(corrected) < ploidy else -1
-        best_allele = None
-        best_log_probability = NEGATIVE_INFINITY
-        for allele, dosage in enumerate(corrected):
-            if not 0 <= dosage + step <= ploidy:
-                continue
-            # The log-probability of the whole genotype if this allele takes the step.
-            genotype_log_probability = sum(
-                log_probability(posteriors[other][corrected[other] + (step if other == allele else 0)])
-                for other in range(len(corrected))
-            )
-            if genotype_log_probability > best_log_probability:
-                best_allele, best_log_probability = allele, genotype_log_probability
-        if best_allele is None:
-            return None
-        corrected[best_allele] += step
-    return corrected
-
-
-def best_dosages_summing_to_ploidy(posteriors: Sequence[Sequence[float]], ploidy: int) -> Optional[List[int]]:
-    """The dosages that add up to ``ploidy`` with the highest product of marginal posteriors.
-
-    It maximises the same quantity as ``correct_dosages_to_ploidy`` but over
-    every combination, so its result is never less probable.  polyRAD had an
-    exhaustive search for the same quantity (``BestMultiGeno``, deprecated in
-    2.0); this one is a dynamic programme and is used only to count how often
-    polyRAD's rule falls short of it.  The search goes
-    through the alleles in order, keeping for each number of copies used so
-    far the best assignment that uses that many; the work grows with the
-    number of alleles times the square of the ploidy.
-
-    Returns None when no combination has a probability above zero.
-    """
-    # best_by_copies_used[copies] = (log probability, dosages of the alleles handled so far)
-    best_by_copies_used: Dict[int, Tuple[float, List[int]]] = {0: (0.0, [])}
-    for posterior in posteriors:
-        extended: Dict[int, Tuple[float, List[int]]] = {}
-        for copies_used, (log_probability, chosen) in best_by_copies_used.items():
-            for dosage in range(ploidy - copies_used + 1):
-                if posterior[dosage] <= 0.0:
-                    continue
-                candidate = log_probability + math.log(posterior[dosage])
-                total_copies = copies_used + dosage
-                if total_copies not in extended or candidate > extended[total_copies][0]:
-                    extended[total_copies] = (candidate, chosen + [dosage])
-        best_by_copies_used = extended
-    if ploidy not in best_by_copies_used:
-        return None
-    return best_by_copies_used[ploidy][1]
-
-
-# ---------------------------------------------------------------------------
-# Estimating the read model from the data: overdispersion and background-read rate
-# ---------------------------------------------------------------------------
-
-# Values tried by ``estimate_overdispersion``.  Steps widen as the values grow, because
-# the beta-binomial changes less and less as it approaches the binomial.
-OVERDISPERSION_GRID = (2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 18, 20, 25, 30, 40, 50, 75, 100, 150, 200, 300, 500)
-# The estimate uses this many sample-by-marker cells, so that it stays quick, unless that is
-# fewer markers than ``OVERDISPERSION_MIN_MARKERS``.  Which markers it takes depends on their
-# IDs alone (``_marker_priority``), so the same markers give the same value in whatever order
-# the table lists them, and a marker added to the table or taken out of it changes at most
-# one of them.
-OVERDISPERSION_MAX_CELLS = 20000
-# However many samples there are, at least this many markers are used when the table has
-# them.  Markers differ in how much their reads scatter, so the estimate depends on which
-# markers it is made on until there are enough of them: of 1,000 random draws of 56 markers
-# from a tetraploid table of 356 samples, 38% gave the value all 3,000 markers give and 78%
-# came within one step of the grid; of draws of 224 markers, 60% and 96%
-# (docs/DEVELOPMENT.md).  Beyond 80 samples the estimate therefore takes longer the more
-# samples there are.
-OVERDISPERSION_MIN_MARKERS = 250
-# With fewer sample-by-marker cells that have reads, the estimate would be mostly noise.
-OVERDISPERSION_MIN_CELLS = 100
-# Background-read rates tried by ``estimate_read_model``.
-BACKGROUND_RATE_GRID = (0.0002, 0.0005, 0.001, 0.002, 0.003, 0.005, 0.01, 0.02)
-
-
-@dataclasses.dataclass
-class OverdispersionEstimate:
-    """Result of ``estimate_overdispersion``.
-
-    ``value`` is the chosen overdispersion, or None when fewer than
-    ``OVERDISPERSION_MIN_CELLS`` sample-by-marker cells had reads
-    (``cells_with_reads``), which is too little to estimate from.
-    ``log_likelihood_by_value`` maps every value tried to the log-likelihood
-    of the read counts under it, with the markers called at that value.
-    ``at_limit`` is ``"lowest"`` or ``"highest"`` when the chosen value is an
-    end of the grid, so the best value may lie beyond it.  ``values_visited``
-    is the path of the search, from the value it started at to the chosen
-    one, ``markers_used`` the number of markers the estimate is based on and
-    ``marker_ids`` which they are.
-    """
-
-    value: Optional[float]
-    log_likelihood_by_value: Dict[float, float]
-    markers_used: int
-    values_visited: List[float]
-    at_limit: Optional[str] = None
-    cells_with_reads: int = 0
-    marker_ids: List[str] = dataclasses.field(default_factory=list)
-
-
-def marker_overdispersion_log_likelihoods(
-    depths: Sequence[Sequence[int]], ploidies: Sequence[int], settings: ModelSettings, grid: Sequence[float]
-) -> Optional[List[float]]:
-    """Log-likelihood of one two-allele marker's read counts at each overdispersion in ``grid``.
-
-    depths: ``[sample][allele]`` read counts of the reference and alternate allele.
-
-    The marker is first called with ``settings``.  The allele frequency, the
-    genotype prior and the allelic bias of that call are then held fixed
-    while the overdispersion takes each value of ``grid``, and the
-    log-likelihood of the counts is computed with the genotypes summed out
-    (as in ``marginal_log_likelihood``).  Returns None for a marker without
-    reads.
-    """
-    result = call_record(depths, ploidies, settings)
-    if not result.has_reads:
-        return None
-    frequency = frequency_for_likelihood(result.allele_frequencies[1], len(depths))
-    bias = result.allele_biases[1]
-    log_priors = {group: log_probabilities(prior[1]) for group, prior in result.priors.items()}
-    # The samples with reads, each with the term of count_constant that no overdispersion changes.
-    samples_with_reads = [
-        (alternate_depth, reference_depth + alternate_depth,
-         log_binomial_coefficient(reference_depth + alternate_depth, alternate_depth), ploidy, group)
-        for (reference_depth, alternate_depth), ploidy, group in zip(depths, ploidies, result.prior_groups)
-        if reference_depth + alternate_depth > 0
-    ]
-    totals = []
-    for value in grid:
-        at_value = dataclasses.replace(settings, overdispersion=value)
-        shapes = {ploidy: dosage_shapes(ploidy, frequency, at_value, bias) for ploidy in set(ploidies)}
-        log_gamma_of_value = math.lgamma(value)
-        total = 0.0
-        for alternate_depth, record_depth, log_coefficient, ploidy, group in samples_with_reads:
-            # count_constant, with its terms in the same order.
-            constant = log_coefficient + log_gamma_of_value - math.lgamma(record_depth + value)
-            log_likelihoods = log_likelihoods_for_counts(alternate_depth, record_depth, constant, shapes[ploidy])
-            sample_total = log_probability_of_counts(log_likelihoods, log_priors[group])
-            if sample_total > NEGATIVE_INFINITY:
-                total += sample_total
-        totals.append(total)
-    return totals
-
-
-def _evenly_spaced(items: Sequence, limit: int) -> List:
-    """At most ``limit`` of the items, taken at even spacing."""
-    if len(items) <= limit:
-        return list(items)
-    return [items[index * len(items) // limit] for index in range(limit)]
-
-
-def _marker_priority(marker_id: str) -> bytes:
-    """Where a marker stands in the order markers are taken for an estimate: a hash of its ID.
-
-    The order is as good as random with respect to the genome and the read
-    counts, and a marker has the same place in every table, whatever other
-    markers the table holds and in whatever order.
-    """
-    return hashlib.blake2b(marker_id.encode("utf-8"), digest_size=8).digest()
-
-
-def _markers_for_estimate(
-    depths_by_marker: Sequence[Sequence[Sequence[int]]],
-    sample_count: int,
-    marker_ids: Optional[Sequence[str]] = None,
-) -> Tuple[List[Sequence[Sequence[int]]], int, List[str]]:
-    """The markers the read-model estimate works on, how many of their sample cells have reads, and their IDs.
-
-    Markers without reads are left out, and enough markers to make up
-    ``OVERDISPERSION_MAX_CELLS`` cells are kept, or
-    ``OVERDISPERSION_MIN_MARKERS`` when that is more: those that come first
-    by ``_marker_priority``, in that order.  So the selection does not depend
-    on the order of the table, and adding a marker to the table or taking
-    one out of it replaces at most one of the markers selected.  Selecting
-    from an earlier selection returns it unchanged.
-
-    Without ``marker_ids`` a marker's position in ``depths_by_marker`` stands
-    for its ID; the selection then follows the order of the table.
-    """
-    if marker_ids is None:
-        marker_ids = [str(position) for position in range(len(depths_by_marker))]
-    elif len(marker_ids) != len(depths_by_marker):
-        raise ValueError("marker_ids and depths_by_marker must have the same length")
-    usable = []
-    for marker_id, depths in zip(marker_ids, depths_by_marker):
-        samples_with_reads = sum(1 for sample_depths in depths if sum(sample_depths) > 0)
-        if samples_with_reads > 0:
-            usable.append((_marker_priority(marker_id), marker_id, depths, samples_with_reads))
-    usable.sort(key=lambda marker: marker[:2])
-    marker_limit = max(OVERDISPERSION_MIN_MARKERS, OVERDISPERSION_MAX_CELLS // max(1, sample_count))
-    chosen_markers = usable[:marker_limit]
-    return (
-        [depths for _, _, depths, _ in chosen_markers],
-        sum(count for _, _, _, count in chosen_markers),
-        [marker_id for _, marker_id, _, _ in chosen_markers],
-    )
-
-
-def estimate_overdispersion(
-    depths_by_marker: Sequence[Sequence[Sequence[int]]],
-    ploidies: Sequence[int],
-    settings: ModelSettings = ModelSettings(),
-    grid: Sequence[float] = OVERDISPERSION_GRID,
-    start: float = POLYRAD_OVERDISPERSION,
-    parallel_map=map,
-    marker_ids: Optional[Sequence[str]] = None,
-) -> OverdispersionEstimate:
-    """Choose the overdispersion that makes the observed read counts most probable.
-
-    depths_by_marker: ``[marker][sample][allele]`` read counts of two alleles
-        per marker (the reference-type and alternate-type rows).
-    settings: the model the markers are called with while estimating; its
-        overdispersion is ignored.  The command passes the free-weights prior
-        whatever prior the run uses (``choose_read_model``).
-    parallel_map: a function like ``map``, used to work on the markers; a
-        process pool's ``map`` spreads them over its workers.
-    marker_ids: the markers' IDs, which decide the markers the estimate is
-        made on when there are more than it uses (``_markers_for_estimate``).
-
-    A value of ``grid`` is judged by the log-likelihood of the counts under
-    it, added up over the markers, with each marker's allele frequency,
-    genotype prior and allelic bias fitted at that same value
-    (``marker_overdispersion_log_likelihoods``).  The search starts at the
-    value nearest ``start`` and moves to a neighbouring value for as long as
-    one is more probable.  Every move raises the log-likelihood, so the
-    search always ends, and it ends only where neither neighbour is better.
-
-    Each value has to be judged with its own fit.  With the allele
-    frequencies and dosage weights fitted at one value held fixed while the
-    others are tried, that value looks best: on a hexaploid table of 3,087
-    markers such a search stayed at 30 when started below it and at 40 when
-    started above, while the counts were more probable at 40 by 317 log
-    units once both were fitted (docs/DEVELOPMENT.md).
-
-    This is a maximum-likelihood estimate and MADCATS's own; updog instead
-    fits an overdispersion for every marker.  polyRAD's ``TestOverdispersion``
-    instead tests the read counts of samples that a rough genotype estimate
-    assigns one allele copy.  That works in diploids, but in polyploids the
-    rough estimate assigns the wrong dosage often enough that the counts look
-    more scattered than they are (see docs/DEVELOPMENT.md).
-    """
-    markers, cells_with_reads, chosen_ids = _markers_for_estimate(depths_by_marker, len(ploidies), marker_ids)
-    if cells_with_reads < OVERDISPERSION_MIN_CELLS:
-        return OverdispersionEstimate(
-            None, {}, len(markers), [], cells_with_reads=cells_with_reads, marker_ids=chosen_ids
-        )
-
-    values = sorted(grid)
-    log_likelihood: Dict[float, float] = {}
-
-    def log_likelihood_at(index: int) -> float:
-        value = values[index]
-        if value not in log_likelihood:
-            per_marker = parallel_map(
-                functools.partial(
-                    marker_overdispersion_log_likelihoods,
-                    ploidies=ploidies,
-                    settings=dataclasses.replace(settings, overdispersion=value),
-                    grid=(value,),
-                ),
-                markers,
-            )
-            log_likelihood[value] = sum(totals[0] for totals in per_marker if totals is not None)
-        return log_likelihood[value]
-
-    best = min(range(len(values)), key=lambda index: abs(values[index] - start))
-    values_visited = [values[best]]
-    while True:
-        neighbours = [index for index in (best - 1, best + 1) if 0 <= index < len(values)]
-        better = [index for index in neighbours if log_likelihood_at(index) > log_likelihood_at(best)]
-        if not better:
-            break
-        best = max(better, key=log_likelihood_at)
-        values_visited.append(values[best])
-    log_likelihood_at(best)   # a grid of one value has no neighbour to compare with
-    chosen = values[best]
-    at_limit = "lowest" if chosen == values[0] else "highest" if chosen == values[-1] else None
-    return OverdispersionEstimate(
-        chosen, dict(sorted(log_likelihood.items())), len(markers), values_visited, at_limit, cells_with_reads,
-        chosen_ids,
-    )
-
-
-@dataclasses.dataclass
-class ReadModelEstimate:
-    """Result of ``estimate_read_model``.
-
-    ``background_rate`` is the chosen rate and ``overdispersion_estimate``
-    the overdispersion estimate made at that rate.  ``by_background_rate`` maps
-    every rate tried to the overdispersion chosen at it and the
-    log-likelihood of the read counts there.
-    """
-
-    background_rate: float
-    overdispersion_estimate: OverdispersionEstimate
-    by_background_rate: Dict[float, Tuple[Optional[float], float]]
-
-
-def estimate_read_model(
-    depths_by_marker: Sequence[Sequence[Sequence[int]]],
-    ploidies: Sequence[int],
-    settings: ModelSettings,
-    background_rates: Sequence[float] = BACKGROUND_RATE_GRID,
-    overdispersions: Sequence[float] = OVERDISPERSION_GRID,
-    parallel_map=map,
-    start_background_rate: float = FALLBACK_BACKGROUND_RATE,
-    start_overdispersion: float = POLYRAD_OVERDISPERSION,
-    marker_ids: Optional[Sequence[str]] = None,
-) -> ReadModelEstimate:
-    """Choose the background-read rate and the overdispersion that make the read counts most probable.
-
-    For a given background-read rate the overdispersion is chosen by
-    ``estimate_overdispersion``, which also gives the log-likelihood of the
-    counts at its choice.  The rate with the highest such log-likelihood is
-    found by starting at the rate nearest ``start_background_rate`` and
-    moving to a neighbouring rate for as long as that raises it; the search
-    for the overdispersion at the first rate starts from
-    ``start_overdispersion``.  Give a single value in ``background_rates`` or
-    ``overdispersions`` to hold that parameter fixed.
-
-    The two parameters can be told apart because they act on different
-    samples: reads of an allele in samples that do not carry it show the
-    background rate, and the spread of read fractions among samples that
-    carry both alleles shows the overdispersion.  In simulated diploids and
-    tetraploids with 20 or more reads per sample both were recovered; with 6
-    to 25 reads the rate was still recovered, and the overdispersion was
-    within a factor of two of a simulated 40 and unmeasurable at 150 (see
-    docs/DEVELOPMENT.md).
-    """
-    rates = sorted(background_rates)
-    tried: Dict[float, OverdispersionEstimate] = {}
-    # Every rate is judged on the same markers, selected once.
-    depths_by_marker, _, marker_ids = _markers_for_estimate(depths_by_marker, len(ploidies), marker_ids)
-
-    def log_likelihood_at(index: int) -> float:
-        rate = rates[index]
-        if rate not in tried:
-            # Start each search from the overdispersion chosen at the rate tried before.
-            start = start_overdispersion
-            if tried:
-                previous = tried[min(tried, key=lambda other: abs(other - rate))]
-                start = previous.value if previous.value is not None else start
-            if len(overdispersions) == 1:
-                start = overdispersions[0]
-            tried[rate] = estimate_overdispersion(
-                depths_by_marker, ploidies, dataclasses.replace(settings, background_rate=rate),
-                overdispersions, start, parallel_map, marker_ids,
-            )
-        estimate = tried[rate]
-        if not estimate.log_likelihood_by_value:
-            return NEGATIVE_INFINITY
-        return max(estimate.log_likelihood_by_value.values())
-
-    best = min(range(len(rates)), key=lambda index: abs(rates[index] - start_background_rate))
-    log_likelihood_at(best)
-    while True:
-        neighbours = [index for index in (best - 1, best + 1) if 0 <= index < len(rates)]
-        better = [index for index in neighbours if log_likelihood_at(index) > log_likelihood_at(best)]
-        if not better:
-            break
-        best = max(better, key=log_likelihood_at)
-    return ReadModelEstimate(
-        rates[best],
-        tried[rates[best]],
-        {rate: (estimate.value, log_likelihood_at(rates.index(rate))) for rate, estimate in sorted(tried.items())},
-    )
-
-
-# ---------------------------------------------------------------------------
-# Population structure: the samples most like each sample
-# ---------------------------------------------------------------------------
-
-# The numbers of neighbours tried; 0 is the plain Hardy-Weinberg prior.
-NEIGHBOUR_COUNTS = (0, 5, 10, 20, 40, 80)
-# Samples are compared on at most this many markers, taken at even spacing.
-NEIGHBOUR_MAX_MARKERS = 1000
-# Below these sizes the table is too small to tell which samples are alike.
-NEIGHBOUR_MIN_MARKERS = 100
-NEIGHBOUR_MIN_SAMPLES = 20
-# The number of neighbours is judged on at most this many markers of each half.
-NEIGHBOUR_JUDGED_MARKERS = 250
-# The samples are handed to the worker processes in about this many blocks.
-NEIGHBOUR_BLOCKS = 16
-
-
-@dataclasses.dataclass
-class NeighbourChoice:
-    """Result of ``find_neighbours``.
-
-    ``neighbours`` holds, for each sample, the indices of the samples most
-    like it, nearest first.  Every sample has ``neighbours_per_sample`` of
-    them, which is 0 when neighbours predict a sample no better than the
-    whole table does, or when the table is too small to tell; ``reason``
-    then says which.
-    ``markers_used`` is the number of markers the samples were compared on.
-    ``error_by_count`` maps each number of neighbours tried to the mean
-    squared error with which that many neighbours predicted the samples'
-    allele shares at markers they had not been chosen on.
-    """
-
-    neighbours: Tuple[Tuple[int, ...], ...]
-    neighbours_per_sample: int
-    markers_used: int
-    error_by_count: Dict[int, float]
-    reason: Optional[str] = None
-
-
-def expected_alternate_shares(
-    depths: Sequence[Sequence[int]], ploidies: Sequence[int], settings: ModelSettings
-) -> Optional[List[float]]:
-    """Each sample's expected share of chromosome copies that carry a marker's second allele.
-
-    ``depths`` is ``[sample][allele]`` with two alleles.  The share is the
-    posterior mean dosage divided by the ploidy, so that samples of different
-    ploidy can be compared.  A sample without reads gets the marker's allele
-    frequency.  Returns None when no sample has a read.
-    """
-    result = call_record(depths, ploidies, settings)
-    if not result.has_reads:
-        return None
-    return [
-        expected_allele_share(sample_posteriors[1], ploidy)
-        for sample_posteriors, ploidy in zip(result.posteriors, ploidies)
-    ]
-
-
-def _sum_of_products(first: Sequence[float], second: Sequence[float]) -> float:
-    return sum(map(operator.mul, first, second))
-
-
-if hasattr(math, "sumprod"):          # Python 3.12 and later: several times faster
-    _sum_of_products = math.sumprod   # noqa: F811
-
-
-def _neighbour_candidates(
-    samples: Sequence[int],
-    shares_by_half: Sequence[Sequence[Sequence[float]]],
-    judged_by_half: Sequence[Sequence[Sequence[float]]],
-    judged_means: Sequence[Sequence[float]],
-    neighbour_counts: Sequence[int],
-) -> List[Tuple[List[int], List[float]]]:
-    """For each of ``samples``: the samples most like it, and how well its nearest ones predict it.
-
-    ``shares_by_half[half][sample]`` holds a sample's allele shares at the
-    markers of one half of the table, and ``judged_by_half`` the same for a
-    thinned set of each half's markers, whose means over all samples are
-    ``judged_means``.  Two samples are alike when their shares differ little:
-    the measure is the sum of squared differences over markers.
-
-    Returns, per sample, its ``max(neighbour_counts)`` most similar samples over both
-    halves together, nearest first, and for each entry of ``neighbour_counts``
-    (ascending) the summed squared error of predicting the sample's shares at
-    the judged markers of one half from that many of its nearest samples as
-    found on the other half, both ways round.  The prediction is the one the
-    prior uses: the neighbours' mean with the marker's mean counted as
-    ``NEIGHBOUR_RECORD_WEIGHT`` more of them.
-    """
-    # The rows arrive as compact arrays; products of plain lists are about twice as fast.
-    shares_by_half = [[list(row) for row in half] for half in shares_by_half]
-    sample_count = len(shares_by_half[0])
-    limit = max(neighbour_counts)
-    squared_lengths = [[_sum_of_products(row, row) for row in half] for half in shares_by_half]
-    results = []
-    for sample in samples:
-        others = [other for other in range(sample_count) if other != sample]
-        differences_by_half = []
-        for half, lengths in zip(shares_by_half, squared_lengths):
-            own = half[sample]
-            # |a - b|^2 = |a|^2 + |b|^2 - 2 a.b
-            differences_by_half.append(
-                [lengths[sample] + lengths[other] - 2.0 * _sum_of_products(own, half[other])
-                 for other in range(sample_count)]
-            )
-        errors = [0.0] * len(neighbour_counts)
-        for measured, judged in ((0, 1), (1, 0)):
-            nearest = heapq.nsmallest(limit, others, key=differences_by_half[measured].__getitem__)
-            own = judged_by_half[judged][sample]
-            means = judged_means[judged]
-            neighbour_totals = [0.0] * len(own)
-            included = 0
-            for index, count in enumerate(neighbour_counts):
-                for other in nearest[included:count]:
-                    neighbour_totals = list(map(operator.add, neighbour_totals, judged_by_half[judged][other]))
-                included = count
-                weight = count + NEIGHBOUR_RECORD_WEIGHT
-                errors[index] += sum(
-                    (value - (total + NEIGHBOUR_RECORD_WEIGHT * mean) / weight) ** 2
-                    for value, total, mean in zip(own, neighbour_totals, means)
-                )
-        overall = [first + second for first, second in zip(*differences_by_half)]
-        results.append((heapq.nsmallest(limit, others, key=overall.__getitem__), errors))
-    return results
-
-
-def find_neighbours(
-    depths_by_marker: Sequence[Sequence[Sequence[int]]],
-    ploidies: Sequence[int],
-    settings: ModelSettings,
-    parallel_map=map,
-) -> NeighbourChoice:
-    """Find the samples most like each sample across markers, and how many of them to use.
-
-    This is the one step of the ``structure`` prior that looks at the whole
-    table, and it is MADCATS's own.  polyRAD's population-structure prior
-    (``IteratePopStruct``) gets each sample's allele frequencies from a
-    principal component analysis of all markers and a regression on its
-    axes; here they come from the sample's neighbours.  The prior built from
-    them has polyRAD's form (``_neighbour_priors``).  ``depths_by_marker`` is ``[marker][sample][allele]`` with two
-    alleles per marker (reference and alternate).
-
-    Every marker is called with the ``hwe`` prior, which gives each sample an
-    expected share of alternate copies per marker.  Samples whose shares
-    differ little over the markers are alike: members of one subpopulation,
-    of one family, or close on a cline.  The sum of squared differences used
-    here ranks pairs of samples as a genomic relationship matrix would.
-
-    How many neighbours to use is chosen from ``NEIGHBOUR_COUNTS`` by
-    prediction.  The markers are split in two halves; the neighbours found on
-    one half predict each sample's shares at the other half, and the number
-    with the smallest error wins.  With too many neighbours a small group or
-    family is diluted, and with too few the frequency is noisy.  When no
-    number predicts better than the table's own frequencies (0 neighbours)
-    there is no structure worth modelling and the prior stays Hardy-Weinberg.
-    The halves matter: judged on the markers they were found on, neighbours
-    always look better than they are, because each of those markers helped
-    pick them.
-
-    On simulated groups, clines and families and on thinned potato DArTag
-    counts, the prior built from these lists called as many genotypes
-    correctly as polyRAD's population-structure prior or more (see
-    docs/DEVELOPMENT.md).
-
-    ``parallel_map`` is a replacement for ``map``, for calling the markers and
-    comparing the samples in worker processes.
-    """
-    sample_count = len(ploidies)
-    no_neighbours = tuple(() for _ in ploidies)
-    if sample_count < NEIGHBOUR_MIN_SAMPLES:
-        return NeighbourChoice(no_neighbours, 0, 0, {}, f"fewer than {NEIGHBOUR_MIN_SAMPLES} samples")
-    first_stage = dataclasses.replace(settings, prior=PRIOR_HWE, fit_allele_bias=False, neighbours=None)
-    shares_by_marker = [
-        shares
-        for shares in parallel_map(
-            functools.partial(expected_alternate_shares, ploidies=ploidies, settings=first_stage),
-            _evenly_spaced(depths_by_marker, NEIGHBOUR_MAX_MARKERS),
-        )
-        if shares is not None
-    ]
-    if len(shares_by_marker) < NEIGHBOUR_MIN_MARKERS:
-        return NeighbourChoice(
-            no_neighbours, 0, len(shares_by_marker), {}, f"fewer than {NEIGHBOUR_MIN_MARKERS} markers with reads"
-        )
-
-    def rows_by_sample(markers: Sequence[Sequence[float]]) -> List[array]:
-        """Turn ``[marker][sample]`` into one compact row of shares per sample."""
-        return [array("d", (marker_shares[sample] for marker_shares in markers)) for sample in range(sample_count)]
-
-    halves = (shares_by_marker[0::2], shares_by_marker[1::2])
-    judged_halves = [_evenly_spaced(half, NEIGHBOUR_JUDGED_MARKERS) for half in halves]
-    neighbour_counts = [count for count in NEIGHBOUR_COUNTS if count < sample_count]
-    block_size = -(-sample_count // NEIGHBOUR_BLOCKS)
-    blocks = [range(start, min(start + block_size, sample_count)) for start in range(0, sample_count, block_size)]
-    candidates = [
-        candidate
-        for block_candidates in parallel_map(
-            functools.partial(
-                _neighbour_candidates,
-                shares_by_half=[rows_by_sample(half) for half in halves],
-                judged_by_half=[rows_by_sample(half) for half in judged_halves],
-                judged_means=[[sum(marker_shares) / sample_count for marker_shares in half] for half in judged_halves],
-                neighbour_counts=neighbour_counts,
-            ),
-            blocks,
-        )
-        for candidate in block_candidates
-    ]
-    judged_cells = sample_count * sum(len(half) for half in judged_halves)
-    error_by_count = {
-        count: sum(errors[index] for _, errors in candidates) / judged_cells
-        for index, count in enumerate(neighbour_counts)
-    }
-    best = min(neighbour_counts, key=lambda count: (error_by_count[count], count))
-    reason = None if best else "neighbours predict the samples' allele shares no better than the whole table does"
-    return NeighbourChoice(
-        tuple(tuple(nearest[:best]) for nearest, _ in candidates), best, len(shares_by_marker), error_by_count, reason
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -2131,7 +220,6 @@ CONCRETE_BASES = frozenset("ACGT")
 DEFAULT_PLOIDY = 2
 DEFAULT_MIN_DEPTH = 10
 DEFAULT_MIN_GENOTYPE_QUALITY = 10
-DEFAULT_MIN_MARGINAL_POSTERIOR = 0.9
 MAX_GENOTYPE_QUALITY = 99
 MAX_PHRED_LIKELIHOOD = 99999
 # A record is listed in the QC report when at least this share of its reads was left out.
@@ -2150,6 +238,18 @@ class MadcRow(NamedTuple):
     variants: Optional[str] = None
 
 
+class GenomePosition(NamedTuple):
+    """Where a marker's target lies on the genome: one line of ``--genome-positions``.
+
+    ``position`` is 1-based.  ``reverse`` is True for a marker whose tags are
+    the reverse complement of the genome's forward strand.
+    """
+
+    chromosome: str
+    position: int
+    reverse: bool
+
+
 @dataclasses.dataclass
 class MarkerTask:
     """Everything needed to call one marker.
@@ -2157,6 +257,8 @@ class MarkerTask:
     ``design_ref_tag``, ``design_alt_tag`` and ``declared_target_position``
     (1-based) come from ``--reference-tags`` and are empty or None when the
     marker has no entry there; the Ref and Alt rows are used instead.
+    ``genome_position`` is the marker's line of ``--genome-positions``, or
+    None.
     """
 
     clone_id: str
@@ -2164,50 +266,86 @@ class MarkerTask:
     design_ref_tag: str = ""
     design_alt_tag: str = ""
     declared_target_position: Optional[int] = None
+    genome_position: Optional[GenomePosition] = None
 
 
-def read_count_table(path: Path) -> Tuple[List[str], Dict[str, List[MadcRow]], Dict[str, object]]:
-    """Read a MADC into sample names, rows grouped by marker, and a count-overflow summary.
+MarkerRows = Tuple[str, List[MadcRow]]
 
-    Accepts the layouts ``filter-paralogs`` does: a MADC from ``generate``, a
-    vendor MADC with or without its starred preamble, and HapApp's
-    fixed-allele-ID table.  Sample names are the header row's.  Markers keep
-    the order in which they first appear.
-    """
+
+@dataclasses.dataclass
+class MadcLayout:
+    """Where a MADC keeps what ``call`` reads: the sample names and the positions of the columns."""
+
+    sample_names: List[str]
+    allele_column: int
+    clone_column: int
+    sequence_column: int
+    sample_start: int
+    variants_column: Optional[int]
+
+
+def madc_layout(path: Path) -> MadcLayout:
+    """Read a MADC's header row (it may follow a vendor's starred preamble)."""
     with open_text(path, "rt") as handle:
-        table = list(csv.reader(handle))
-    header_index = find_madc_header(table)
-    header = [cell.strip() for cell in table[header_index]]
+        header = next((cells for cells in csv.reader(handle) if is_madc_header(cells)), None)
+    if header is None:
+        raise MadcError("Could not find an AlleleID header row in MADC file")
+    header = [cell.strip() for cell in header]
     allele_column, clone_column, sequence_column = madc_identity_columns(header, path)
     sample_start = madc_sample_start(header)
     sample_names = header[sample_start:]
-    variants_column = header.index(VARIANTS_HEADER) if VARIANTS_HEADER in header[:sample_start] else None
     if not sample_names or any(not name for name in sample_names):
         raise MadcError(f"MADC has no sample columns, or a sample column without a name: {path}")
     repeated = sorted(name for name, occurrences in Counter(sample_names).items() if occurrences > 1)
     if repeated:
         raise MadcError(f"MADC has repeated sample names ({', '.join(repeated[:5])}): {path}")
+    variants_column = header.index(VARIANTS_HEADER) if VARIANTS_HEADER in header[:sample_start] else None
+    return MadcLayout(sample_names, allele_column, clone_column, sequence_column, sample_start, variants_column)
 
+
+def allele_rows(path: Path, layout: MadcLayout) -> Iterator[Tuple[str, MadcRow]]:
+    """Every allele row of a MADC with its marker's ID, in the order of the file.
+
+    A row's category comes from its AlleleID as ``madcats.allele_type`` reads
+    it.  Rows with an empty sequence are kept, so that a marker whose only
+    rows are such is still seen.
+    """
+    column_count = layout.sample_start + len(layout.sample_names)
+    with open_text(path, "rt") as handle:
+        table = csv.reader(handle)
+        for cells in table:
+            if is_madc_header(cells):
+                break
+        for cells in table:
+            if len(cells) <= layout.allele_column or not cells[layout.allele_column].strip():
+                continue
+            cells = cells + [""] * (column_count - len(cells))
+            allele_id = cells[layout.allele_column].strip()
+            variants = None
+            if layout.variants_column is not None:
+                variants = cells[layout.variants_column].strip() or None
+            counts = madc_read_counts(cells[layout.sample_start : column_count], path)
+            sequence = cells[layout.sequence_column].strip().upper()
+            yield cells[layout.clone_column].strip(), MadcRow(
+                allele_id, allele_type(allele_id), sequence, tuple(counts), variants
+            )
+
+
+def markers_in_file_order(path: Path, layout: MadcLayout) -> Iterator[MarkerRows]:
+    """Each run of consecutive rows of one marker.  A marker whose rows are apart comes more than once."""
+    for clone_id, rows in itertools.groupby(allele_rows(path, layout), key=lambda id_and_row: id_and_row[0]):
+        yield clone_id, [row for _, row in rows]
+
+
+def markers_held_in_memory(path: Path, layout: MadcLayout) -> List[MarkerRows]:
+    """Every marker with all its rows, for a MADC whose markers' rows are not together.
+
+    Markers keep the order in which they first appear.
+    """
     rows_by_marker: Dict[str, List[MadcRow]] = {}
-    overflow = CountOverflowCheck()
-    for cells in table[header_index + 1 :]:
-        if len(cells) <= allele_column or not cells[allele_column].strip():
-            continue
-        padded = list(cells) + [""] * max(0, len(header) - len(cells))
-        clone_id = padded[clone_column].strip()
-        counts = madc_read_counts(padded[sample_start : sample_start + len(sample_names)], path)
-        overflow.add(clone_id, counts)
-        allele_id = padded[allele_column].strip()
-        variants = padded[variants_column].strip() or None if variants_column is not None else None
-        rows_by_marker.setdefault(clone_id, []).append(
-            MadcRow(allele_id, allele_type(allele_id), padded[sequence_column].strip().upper(), tuple(counts), variants)
-        )
-    if not rows_by_marker:
-        raise MadcError(f"MADC has no allele rows: {path}")
-    warning = overflow.warning(path)
-    if warning:
-        print(warning, file=sys.stderr)
-    return sample_names, rows_by_marker, overflow.summary()
+    for clone_id, row in allele_rows(path, layout):
+        rows_by_marker.setdefault(clone_id, []).append(row)
+    return list(rows_by_marker.items())
 
 
 def read_ploidy_table(path: Path) -> Dict[str, int]:
@@ -2235,6 +373,36 @@ def read_ploidy_table(path: Path) -> Dict[str, int]:
                 raise MadcError(f"{path} lists sample {name!r} more than once")
             ploidy_by_sample[name] = int(value)
     return ploidy_by_sample
+
+
+GENOME_POSITION_COLUMNS = ("CloneID", "Chrom", "Pos", "Strand")
+
+
+def read_genome_positions(path: Path) -> Dict[str, GenomePosition]:
+    """Read ``--genome-positions``: a table of CloneID, Chrom, Pos and Strand, tab- or comma-separated.
+
+    Pos is the 1-based position of the marker's target on the forward strand
+    of the genome, as a VCF of the design gives it: the base of a
+    substitution, or the base before an insertion or deletion, which in a
+    repeat is in its leftmost place (as ``bcftools norm`` writes it).  Strand is
+    ``+`` when the marker's tags read along the forward strand and ``-`` when
+    they are its reverse complement.
+    """
+    rows = read_dict_rows(path)
+    require_columns(rows, GENOME_POSITION_COLUMNS, path)
+    positions: Dict[str, GenomePosition] = {}
+    for row in rows:
+        clone_id, chromosome = row["CloneID"], row["Chrom"]
+        if clone_id in positions:
+            raise MadcError(f"{path} lists marker {clone_id!r} more than once")
+        if not chromosome or any(character.isspace() for character in chromosome):
+            raise MadcError(f"{path}: Chrom of marker {clone_id!r} must be a name without spaces")
+        if not row["Pos"].isdigit() or int(row["Pos"]) < 1:
+            raise MadcError(f"{path}: Pos of marker {clone_id!r} must be a whole number of 1 or more")
+        if row["Strand"] not in ("+", "-"):
+            raise MadcError(f"{path}: Strand of marker {clone_id!r} is {row['Strand']!r}; it must be + or -")
+        positions[clone_id] = GenomePosition(chromosome, int(row["Pos"]), row["Strand"] == "-")
+    return positions
 
 
 # ---------------------------------------------------------------------------
@@ -2408,6 +576,96 @@ def vcf_reference_sequence(tag: str) -> str:
     )
 
 
+def left_aligned(sequence: str, index: int, alleles: Sequence[str]) -> Tuple[int, List[str]]:
+    """An insertion or deletion in its leftmost place on ``sequence``, written from the base before it.
+
+    ``index`` is the 0-based place of the alleles' first base.  This is the
+    normalization of Tan A, Abecasis GR, Kang HM (2015) Bioinformatics
+    31(13):2202-2204, doi:10.1093/bioinformatics/btv112: while all alleles
+    end in the same base it is dropped, and when that would empty an allele
+    they are all extended by the base before; then shared first bases are
+    dropped down to one.  At the start of ``sequence`` there is no base
+    before, and the record stays as it is.
+    """
+    alleles = list(alleles)
+    while len({allele[-1] for allele in alleles}) == 1:
+        if min(map(len, alleles)) == 1:
+            if index == 0:
+                break
+            index -= 1
+            alleles = [sequence[index] + allele for allele in alleles]
+        alleles = [allele[:-1] for allele in alleles]
+    while min(map(len, alleles)) > 1 and len({allele[0] for allele in alleles}) == 1:
+        index += 1
+        alleles = [allele[1:] for allele in alleles]
+    return index, alleles
+
+
+class GenomeFrame(NamedTuple):
+    """A marker's Ref tag laid on the forward strand of the genome (``--genome-positions``).
+
+    ``forward_tag`` is the tag as the forward strand reads it (its reverse
+    complement for a marker on the reverse strand) and ``first_base`` the
+    genome position of its first base.  ``target_position`` and
+    ``target_alleles`` are the target's record on the genome.
+    """
+
+    chromosome: str
+    forward_tag: str
+    reverse: bool
+    first_base: int
+    target_position: int
+    target_alleles: List[str]
+
+    def record(self, position: int, alleles: Sequence[str]) -> Tuple[int, List[str]]:
+        """A record of the tag (1-based position and alleles) as a record of the genome."""
+        index, alleles = forward_record(self.forward_tag, self.reverse, position, alleles)
+        return self.first_base + index, alleles
+
+
+def forward_record(forward_tag: str, reverse: bool, position: int, alleles: Sequence[str]) -> Tuple[int, List[str]]:
+    """A record of a tag as the forward strand reads it: the 0-based place of its first base, and its alleles.
+
+    On the reverse strand every allele is reverse-complemented, and the
+    record starts where its reference allele ended on the tag.
+    """
+    if not reverse:
+        return position - 1, list(alleles)
+    index = len(forward_tag) - (position - 1 + len(alleles[0]))
+    return index, [reverse_complement(allele) for allele in alleles]
+
+
+def genome_frame(place: GenomePosition, ref_tag: str, target: TargetVariant) -> GenomeFrame:
+    """Lay a marker's Ref tag on the genome so that its target falls on the position given for it.
+
+    A target that is an insertion or deletion is first put in its leftmost
+    place, where a VCF of the design has it (``left_aligned``); on the
+    reverse strand it would otherwise sit at the other end of a repeat and
+    carry the base after it.
+    """
+    forward_tag = vcf_reference_sequence(ref_tag)
+    if place.reverse:
+        forward_tag = reverse_complement(forward_tag)
+    index, alleles = forward_record(forward_tag, place.reverse, target.position, [target.ref_allele, target.alt_allele])
+    starts_at_the_base_before = True
+    if len(alleles[0]) != len(alleles[1]):
+        index, alleles = left_aligned(forward_tag, index, alleles)
+        # Only at the first base of the tag can the record not reach the base before the event;
+        # the position given for the target is then one base before the record.
+        starts_at_the_base_before = alleles[0][0] == alleles[1][0]
+    first_base = place.position - index + (not starts_at_the_base_before)
+    return GenomeFrame(place.chromosome, forward_tag, place.reverse, first_base, first_base + index, alleles)
+
+
+def record_place(
+    clone_id: str, frame: Optional[GenomeFrame], position: int, alleles: Sequence[str]
+) -> Tuple[str, int, List[str]]:
+    """CHROM, POS and alleles of a record: the marker's own, or the genome's when the marker has a frame."""
+    if frame is None:
+        return clone_id, position, list(alleles)
+    return (frame.chromosome, *frame.record(position, alleles))
+
+
 def _summed_counts(counts_by_row: Sequence[Sequence[int]], row_indices: Sequence[int], sample_count: int) -> List[int]:
     """Per-sample read totals over the given rows."""
     totals = [0] * sample_count
@@ -2456,6 +714,1555 @@ def _without_negative_cells(rows: Sequence[MadcRow]) -> Tuple[List[List[int]], i
 
 
 # ---------------------------------------------------------------------------
+# The model of one marker
+# ---------------------------------------------------------------------------
+
+# Inbreeding F runs from fixed heterozygosity (-1) to nearly fully inbred.
+LOWEST_INBREEDING = -1.0
+HIGHEST_INBREEDING = 0.98
+INBREEDING_TOLERANCE = 0.005  # how closely F is fitted
+# No dosage is ever given a prior of exactly zero: the urn's weight for one
+# more copy of an allele never falls below this share of the allele's frequency.
+PRIOR_FLOOR = 1e-3
+# Prior probability that a sample's reads follow no genotype.  It is not
+# fitted: a fitted share grew to 3-13% on clean simulated tables.
+OUTLIER_SHARE = 1e-3
+# The log-bias is searched between -LOG_BIAS_LIMIT and LOG_BIAS_LIMIT (a
+# 7.4-fold bias either way), first on a grid with this step.
+LOG_BIAS_LIMIT = 2.0
+LOG_BIAS_GRID_STEP = 0.5
+# The search is then refined around this many of the best grid points.  One
+# is not enough: when reads have little overdispersion the right bias, lying
+# between two grid points, can score below a wrong assignment of genotypes
+# that happens to sit on a grid point.  On the simulation of Gerard et al.
+# (2018) without overdispersion, refining around one point left a fifth of
+# the markers at a wrong bias; refining around two found the right one.
+GRID_POINTS_REFINED = 2
+# A table whose bias spread is below this is called without a bias.
+SMALLEST_BIAS_SD = 0.025
+
+Depths = Union[np.ndarray, Sequence[Sequence[int]]]  # read counts as [sample][allele]
+Factors = List[List[float]]  # one prior: a row per allele, indexed [allele][dosage]
+
+
+@dataclasses.dataclass(frozen=True)
+class NormalPrior:
+    """A normal distribution of a per-marker value over the markers of a table."""
+
+    center: float
+    width: float
+
+
+@dataclasses.dataclass(frozen=True)
+class TableModel:
+    """What the markers of one table share (see ``learn_table_model``).
+
+    Both the overdispersion and the background rate must be above zero.
+
+    overdispersion: how tightly read fractions follow the expected fraction;
+        the Dirichlet-multinomial's parameters add up to this value, and
+        larger values mean less spread.
+    background_rate: probability that a read shows one allele although it
+        came from another.
+    log_bias_sd: standard deviation of the log allelic bias over markers.
+        Zero means the table shows no bias and none is fitted.
+    inbreeding_prior: the typical inbreeding F of a marker and how much
+        markers differ in it, or None for no pull on F.
+    """
+
+    overdispersion: float
+    background_rate: float
+    log_bias_sd: float = 0.0
+    inbreeding_prior: Optional[NormalPrior] = None
+
+    def __post_init__(self) -> None:
+        if self.overdispersion <= 0 or self.background_rate <= 0:
+            raise ValueError("the overdispersion and the background rate must be above zero")
+
+
+@dataclasses.dataclass
+class BlockReads:
+    """The samples of one ploidy that have reads at a marker, and all of their read model that no bias changes.
+
+    ``samples`` holds the samples' positions in the table.  An allele's read
+    factors depend on a sample only through its depth of that allele, so
+    they are worked out per distinct depth: ``distinct_depths[allele]``
+    lists the depths and ``depth_position[allele][sample]`` says which of
+    them the sample has.  ``log_constants`` and ``outlier_log_likes`` have
+    one entry per sample.
+    """
+
+    ploidy: int
+    samples: np.ndarray
+    distinct_depths: List[List[int]]
+    depth_position: List[np.ndarray]
+    log_constants: np.ndarray
+    outlier_log_likes: np.ndarray
+
+
+@dataclasses.dataclass
+class Block:
+    """The samples of one ploidy that have reads at a marker, and their reads as the model sees them at one bias.
+
+    ``samples`` holds the samples' positions in the table; the other arrays
+    have one row for each of them.  ``log_read_factors[sample, allele, dosage]``
+    is the logarithm of the allele's part of the Dirichlet-multinomial
+    probability of the sample's reads when it carries ``dosage`` copies of
+    the allele, and ``log_constants`` the logarithm of the part that does
+    not depend on the genotype.
+    """
+
+    ploidy: int
+    samples: np.ndarray
+    log_read_factors: np.ndarray
+    log_constants: np.ndarray
+    outlier_log_likes: np.ndarray
+
+
+@dataclasses.dataclass
+class GenotypeSum:
+    """Result of ``sum_over_genotypes`` for a block of samples.
+
+    ``log_totals[sample]`` is the logarithm of the sample's sum.
+    ``dosage_posteriors[sample, allele, dosage]`` is each allele's share of
+    the sum by dosage.  ``genotypes[sample, allele]`` is the genotype with
+    the largest product and ``genotype_shares[sample]`` its share of the
+    sum; both are None unless asked for.
+    """
+
+    dosage_posteriors: np.ndarray
+    log_totals: np.ndarray
+    genotypes: Optional[np.ndarray] = None
+    genotype_shares: Optional[np.ndarray] = None
+
+
+@dataclasses.dataclass
+class BlockPosterior:
+    """Every sample of a block under its prior (see ``posterior_pass``).
+
+    ``weights[sample]`` is the sample's share that is a genotype and not an
+    outlier.
+    ``log_evidences[sample]`` is the log-probability of the sample's reads,
+    genotype or outlier.
+    """
+
+    genotype_sum: GenotypeSum
+    outlier_probabilities: np.ndarray
+    weights: np.ndarray
+    log_evidences: np.ndarray
+
+
+@dataclasses.dataclass
+class PriorSums:
+    """What the samples under one prior add up to, with their outlier shares left out.
+
+    ``dosage_sums[allele][dosage]`` adds up the samples' dosage posteriors
+    and ``sample_weight`` counts the samples.  The next estimates of the
+    allele frequencies and of the inbreeding need nothing else.
+    """
+
+    ploidy: int
+    dosage_sums: Factors
+    sample_weight: float
+
+
+@dataclasses.dataclass
+class MarkerCall:
+    """The model's result for one marker; arrays hold one row per sample.
+
+    Every sample with reads gets a genotype.  ``genotypes[sample, allele]``
+    is the most probable one (a dosage per allele; -1 without reads) and
+    ``genotype_posteriors[sample]`` the probability that the whole genotype
+    is right (NaN without reads).
+    ``dosage_posteriors[sample, allele, dosage]`` has a column for every
+    dosage up to the highest ploidy and is zero without reads; each allele's
+    row adds up to 1.
+    Both posteriors are given that the sample is not an outlier.  How
+    probable it is that the sample's reads fit no genotype is reported apart,
+    in ``outlier_probabilities[sample]`` (NaN without reads), and it is for
+    the user of the call to decide what to do with a probable outlier.
+    ``log_evidence`` is the log-probability of the marker's reads with the
+    genotypes summed out.
+    """
+
+    genotypes: np.ndarray
+    genotype_posteriors: np.ndarray
+    dosage_posteriors: np.ndarray
+    outlier_probabilities: np.ndarray
+    log_evidence: float
+    allele_frequencies: List[float]
+    inbreeding: float
+    log_bias: float
+
+
+def log_gamma(values: np.ndarray) -> np.ndarray:
+    """The log-gamma function of every entry.
+
+    numpy has none, so ``math.lgamma`` is called once per distinct value;
+    read depths repeat a great deal between samples.
+    """
+    distinct, position = np.unique(values, return_inverse=True)
+    return np.array([math.lgamma(value) for value in distinct.tolist()])[position].reshape(np.shape(values))
+
+
+def log_read_terms(
+    distinct_depths: Sequence[int], fraction: float, allele_count: int, model: TableModel, bias: float = 1.0
+) -> List[float]:
+    """One allele's part of the Dirichlet-multinomial log-probability, for each depth of the allele.
+
+    ``fraction`` is the allele's share of the sample's copies.  Misreads
+    move the expected share of the reads toward an equal share for every
+    allele, and the allelic bias then changes it as in updog: a share s
+    becomes s / (bias (1 - s) + s).
+    """
+    misread_share = model.background_rate * allele_count / (allele_count - 1)
+    share = fraction * (1.0 - misread_share) + misread_share / allele_count
+    if bias != 1.0:
+        share = share / (bias * (1.0 - share) + share)
+    expected = share * model.overdispersion
+    unseen = math.lgamma(expected)
+    return [math.lgamma(depth + expected) - unseen for depth in distinct_depths]
+
+
+def outlier_log_likelihood(depths: np.ndarray) -> np.ndarray:
+    """Log-probability of each sample's reads when every split over the alleles is equally likely.
+
+    It leaves out the same multinomial coefficient that the read factors
+    leave out, so the two can be compared.
+    """
+    allele_count = depths.shape[1]
+    return (
+        math.lgamma(allele_count) - log_gamma(depths.sum(axis=1) + allele_count) + log_gamma(depths + 1).sum(axis=1)
+    )
+
+
+def marker_reads(depths: Depths, ploidies: Sequence[int], model: TableModel) -> List[BlockReads]:
+    """A marker's samples with reads, as one ``BlockReads`` per ploidy in ascending order.
+
+    This is the work that is the same at every allelic bias, so a marker
+    whose bias is searched does it once.
+    """
+    depths = np.asarray(depths)
+    ploidies = np.asarray(ploidies)
+    allele_count = depths.shape[1]
+    if allele_count < 2:
+        raise ValueError("a marker needs at least two alleles")
+    has_reads = depths.sum(axis=1) > 0
+    reads = []
+    for ploidy in np.unique(ploidies[has_reads]).tolist():
+        samples = np.flatnonzero(has_reads & (ploidies == ploidy))
+        block_depths = depths[samples]
+        distinct_depths, depth_position = [], []
+        for allele in range(allele_count):
+            distinct, position = np.unique(block_depths[:, allele], return_inverse=True)
+            distinct_depths.append(distinct.tolist())
+            depth_position.append(position)
+        log_constants = math.lgamma(model.overdispersion) - log_gamma(block_depths.sum(axis=1) + model.overdispersion)
+        reads.append(
+            BlockReads(
+                ploidy, samples, distinct_depths, depth_position, log_constants, outlier_log_likelihood(block_depths)
+            )
+        )
+    return reads
+
+
+def block_at_bias(reads: BlockReads, model: TableModel, log_bias: float) -> Block:
+    """A block's read factors at one allelic bias.
+
+    A positive ``log_bias`` raises the expected read share of the first
+    allele and lowers that of the last; it is meant for two-allele markers,
+    where the two shares still add up to 1.
+    """
+    ploidy = reads.ploidy
+    allele_count = len(reads.distinct_depths)
+    log_factors = np.empty((len(reads.samples), allele_count, ploidy + 1))
+    for allele, (distinct_depths, position) in enumerate(zip(reads.distinct_depths, reads.depth_position)):
+        bias = math.exp(-log_bias if allele == 0 else log_bias) if log_bias else 1.0
+        terms = np.empty((len(distinct_depths), ploidy + 1))
+        for dosage in range(ploidy + 1):
+            terms[:, dosage] = log_read_terms(distinct_depths, dosage / ploidy, allele_count, model, bias)
+        log_factors[:, allele, :] = terms[position]
+    return Block(ploidy, reads.samples, log_factors, reads.log_constants, reads.outlier_log_likes)
+
+
+def read_blocks(depths: Depths, ploidies: Sequence[int], model: TableModel, log_bias: float = 0.0) -> List[Block]:
+    """A marker's samples with reads, as one ``Block`` per ploidy in ascending order, at one allelic bias."""
+    return [block_at_bias(reads, model, log_bias) for reads in marker_reads(depths, ploidies, model)]
+
+
+def urn_step(inbreeding: float, ploidy: int) -> float:
+    """How much one drawn copy of an allele changes the chance of drawing it again.
+
+    The copies of a genotype are drawn one at a time; a copy is allele k with
+    probability proportional to (frequency of k) + step x (copies of k
+    already drawn).  A step of 0 is Hardy-Weinberg.
+
+    Positive inbreeding F gives step F / (1 - F) at every ploidy: a repeat of
+    the same allele is more likely, as under inbreeding, selfing or a mix of
+    groups.
+
+    Negative inbreeding makes a repeat less likely, as when the copies are
+    drawn without replacement from the chromosomes of a few parents.  With n
+    parental genomes the pool holds n x ploidy chromosomes, never fewer than
+    one genotype needs, and the step is -1 / (n x ploidy).  Writing it as
+    F / (1 - F) x 2 / ploidy makes F = -1 / (2n - 1) at every ploidy: -1/3
+    for one F1 family (n = 2) and -1 when every sample is as heterozygous as
+    its ploidy allows (n = 1).
+
+    On the negative side F is therefore a coordinate that means the same
+    pool at every ploidy; it is the inbreeding coefficient of that pool in a
+    diploid.  The coefficient defined through the variance of the dosage at
+    ploidy P would be -1 / (n x P - 1), which differs between ploidies for
+    the same pool.
+    """
+    step = inbreeding / (1.0 - inbreeding)
+    if inbreeding < 0:
+        step *= 2.0 / ploidy
+    return step
+
+
+def prior_factors(allele_frequencies: Sequence[float], inbreeding: float, ploidy: int) -> Factors:
+    """The genotype prior as a product of one factor per allele.
+
+    ``factors[allele][dosage]`` is the urn's weight for drawing the allele
+    ``dosage`` times, divided by ``dosage`` factorial.  The product over
+    alleles is proportional to the prior probability of the genotype, and
+    the expected share of an allele is its frequency whatever F is (except
+    where ``PRIOR_FLOOR`` holds a weight up: below 0, at dosages for which
+    the urn has run out of the allele).
+    """
+    step = urn_step(inbreeding, ploidy)
+    factors: Factors = []
+    for frequency in allele_frequencies:
+        row = [1.0]
+        for copies_drawn in range(ploidy):
+            weight = max(frequency + copies_drawn * step, PRIOR_FLOOR * frequency)
+            row.append(row[-1] * weight / (copies_drawn + 1))
+        factors.append(row)
+    return factors
+
+
+def prior_total(factors: Factors, ploidy: int) -> float:
+    """The sum of a prior's products over all genotypes, which turns ``prior_factors`` into probabilities.
+
+    ``through[used]`` is the total over the alleles so far when they use
+    ``used`` copies between them; each allele is added by one convolution.
+    """
+    through = factors[0]
+    for row in factors[1:]:
+        through = [
+            sum(through[used - dosage] * row[dosage] for dosage in range(used + 1)) for used in range(ploidy + 1)
+        ]
+    return through[ploidy]
+
+
+def log_sum(log_values: np.ndarray, axis: int) -> np.ndarray:
+    """The logarithm of a sum of values given by their logarithms, along one axis."""
+    largest = log_values.max(axis=axis, keepdims=True)
+    largest = np.where(np.isfinite(largest), largest, 0.0)
+    with np.errstate(divide="ignore"):  # a sum of zero has a logarithm of minus infinity
+        total = np.log(np.exp(log_values - largest).sum(axis=axis, keepdims=True)) + largest
+    return total.squeeze(axis)
+
+
+def sum_over_genotypes(log_factors: np.ndarray, want_genotype: bool = False) -> GenotypeSum:
+    """Sum, over all genotypes, the product of the factors of ``[sample, allele, dosage of the allele]``.
+
+    The factors are given by their logarithms.  The genotypes are never
+    listed.  ``through[k][sample, c]`` is the log of the total over the
+    first k + 1 alleles when they use c copies between them, and
+    ``after[k][sample, c]`` that over the alleles after k when c copies are
+    used through k.  Both are built by one convolution per allele, so the
+    work grows linearly with the number of alleles.
+
+    The ploidy is the number of dosage columns less one.
+    """
+    sample_count, allele_count, width = log_factors.shape
+    last = allele_count - 1
+    used = np.arange(width)[:, None]
+    dosage = np.arange(width)[None, :]
+    # A table of [copies used, dosage of one allele]: where the other side's
+    # copies would fall outside 0..ploidy the entry does not exist.
+    copies_before = np.where(dosage <= used, used - dosage, 0)
+    copies_after = np.where(used + dosage < width, used + dosage, 0)
+    missing_before = np.where(dosage <= used, 0.0, -np.inf)
+    missing_after = np.where(used + dosage < width, 0.0, -np.inf)
+
+    through = [log_factors[:, 0, :]]
+    for allele in range(1, last):
+        terms = through[-1][:, copies_before] + log_factors[:, allele, None, :] + missing_before
+        through.append(log_sum(terms, axis=2))
+    after: List[Optional[np.ndarray]] = [None] * last
+    after[-1] = log_factors[:, last, ::-1]
+    for allele in range(last - 2, -1, -1):
+        terms = after[allele + 1][:, copies_after] + log_factors[:, allele + 1, None, :] + missing_after
+        after[allele] = log_sum(terms, axis=2)
+    # Split by the copies used before the last allele, the sum is over ploidy + 1 terms.
+    split = through[-1] + after[-1]
+    largest = split.max(axis=1, keepdims=True)
+    shares = np.exp(split - largest)
+    totals = shares.sum(axis=1, keepdims=True)
+    shares /= totals
+    log_totals = (largest + np.log(totals))[:, 0]
+
+    dosage_posteriors = np.empty_like(log_factors)
+    dosage_posteriors[:, last, :] = shares[:, ::-1]
+    if last == 1:
+        dosage_posteriors[:, 0, :] = shares
+    else:
+        dosage_posteriors[:, 0, :] = np.exp(log_factors[:, 0, :] + after[0] - log_totals[:, None])
+    for allele in range(1, last):
+        # For each dosage of this allele (rows), the other alleles' total over the copies used before it (columns).
+        others = log_sum(through[allele - 1][:, None, :] + after[allele][:, copies_after.T] + missing_after.T, axis=2)
+        dosage_posteriors[:, allele, :] = np.exp(log_factors[:, allele, :] + others - log_totals[:, None])
+    if not want_genotype:
+        return GenotypeSum(dosage_posteriors, log_totals)
+
+    # The same pass with "largest" in place of "sum" finds the best genotype.
+    # ``best[sample, c]`` is the largest product over the alleles so far when
+    # they use c copies, and ``choices`` remembers the dosage that gave it.
+    # On a tie the later allele gets the copies, except the last allele.
+    every_sample = np.arange(sample_count)
+    best = log_factors[:, 0, :]
+    choices = []
+    for allele in range(1, last):
+        terms = best[:, copies_before] + log_factors[:, allele, None, :] + missing_before
+        choice = width - 1 - np.argmax(terms[:, :, ::-1], axis=2)
+        choices.append(choice)
+        best = np.take_along_axis(terms, choice[:, :, None], axis=2)[:, :, 0]
+    complete = best + after[-1]
+    used_before_last = width - 1 - np.argmax(complete[:, ::-1], axis=1)
+    genotypes = np.zeros((sample_count, allele_count), dtype=int)
+    genotypes[:, last] = width - 1 - used_before_last
+    genotype_shares = np.exp(complete[every_sample, used_before_last] - log_totals)
+    copies_left = used_before_last
+    for allele in range(last - 1, 0, -1):
+        genotypes[:, allele] = choices[allele - 1][every_sample, copies_left]
+        copies_left = copies_left - genotypes[:, allele]
+    genotypes[:, 0] = copies_left
+    return GenotypeSum(dosage_posteriors, log_totals, genotypes, genotype_shares)
+
+
+def golden_section_maximum(function: Callable[[float], float], low: float, high: float, tolerance: float) -> float:
+    """The argument between ``low`` and ``high`` at which a single-peaked function is highest."""
+    ratio = (math.sqrt(5) - 1) / 2
+    left = high - ratio * (high - low)
+    right = low + ratio * (high - low)
+    value_left = function(left)
+    value_right = function(right)
+    while high - low > tolerance:
+        if value_left < value_right:
+            low, left, value_left = left, right, value_right
+            right = low + ratio * (high - low)
+            value_right = function(right)
+        else:
+            high, right, value_right = right, left, value_left
+            left = high - ratio * (high - low)
+            value_left = function(left)
+    return (low + high) / 2
+
+
+def outlier_probability(
+    genotype_log_likes: np.ndarray, outlier_log_likes: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Each sample's posterior probability of being an outlier, and the log-probability of its reads either way."""
+    largest = np.maximum(genotype_log_likes, outlier_log_likes)
+    as_genotype = (1.0 - OUTLIER_SHARE) * np.exp(genotype_log_likes - largest)
+    as_outlier = OUTLIER_SHARE * np.exp(outlier_log_likes - largest)
+    return as_outlier / (as_genotype + as_outlier), largest + np.log(as_genotype + as_outlier)
+
+
+def posterior_pass(
+    block: Block, log_prior: np.ndarray, log_prior_totals: Union[float, np.ndarray], want_genotype: bool
+) -> BlockPosterior:
+    """Compute the posterior of every sample of a block.
+
+    ``log_prior`` holds the logarithms of prior factors as ``[allele, dosage]``
+    when the block's samples share one prior, or as
+    ``[sample, allele, dosage]`` when each has its own; ``log_prior_totals``
+    holds the logarithm of the matching total or totals.
+    """
+    genotype_sum = sum_over_genotypes(block.log_read_factors + log_prior, want_genotype)
+    genotype_log_likes = genotype_sum.log_totals - log_prior_totals + block.log_constants
+    outliers, log_evidences = outlier_probability(genotype_log_likes, block.outlier_log_likes)
+    return BlockPosterior(genotype_sum, outliers, 1.0 - outliers, log_evidences)
+
+
+def prior_sums(ploidy: int, posterior: BlockPosterior) -> PriorSums:
+    """Add up a block's posteriors when all its samples share one prior."""
+    weighted = posterior.genotype_sum.dosage_posteriors * posterior.weights[:, None, None]
+    return PriorSums(ploidy, weighted.sum(axis=0).tolist(), float(posterior.weights.sum()))
+
+
+def allele_copies(sums: Sequence[PriorSums]) -> float:
+    """Allele copies carried by the samples behind the sums."""
+    return sum(group.ploidy * group.sample_weight for group in sums)
+
+
+def expected_allele_shares(sums: Sequence[PriorSums], lowest_frequency: float) -> List[float]:
+    """Allele frequencies as the alleles' expected share of copies, kept above ``lowest_frequency``."""
+    copies = allele_copies(sums)
+    frequencies = []
+    for allele in range(len(sums[0].dosage_sums)):
+        expected_copies = sum(
+            dosage * probability for group in sums for dosage, probability in enumerate(group.dosage_sums[allele])
+        )
+        frequencies.append(max(expected_copies / copies, lowest_frequency))
+    return [frequency / sum(frequencies) for frequency in frequencies]
+
+
+def most_probable_inbreeding(
+    sums: Sequence[PriorSums],
+    frequencies_of_sums: Sequence[Sequence[float]],
+    inbreeding_prior: Optional[NormalPrior],
+) -> float:
+    """The inbreeding F at which the priors make the posterior genotypes most probable.
+
+    ``frequencies_of_sums`` gives the allele frequencies of each entry of
+    ``sums``.  With ``inbreeding_prior``, F is also pulled toward the
+    table's typical F.
+
+    The search assumes one peak.  Below 0 the quantity has a corner at
+    every F where the urn runs out of an allele, and in polyploids about a
+    quarter of searches have more than one peak; the search then stops at a
+    lower one in about 1 in 200.  Trying every F on a grid of 0.005 instead
+    cost 5 to 10% more time and left the finished fits no better: 0.03 to
+    0.25% of genotypes changed and the evidence was on balance slightly
+    lower.  So the search stays as it is.
+    """
+
+    def expected_log_prior(inbreeding: float) -> float:
+        total = 0.0
+        if inbreeding_prior:
+            total = -(((inbreeding - inbreeding_prior.center) / inbreeding_prior.width) ** 2) / 2
+        for group, frequencies in zip(sums, frequencies_of_sums):
+            if not group.sample_weight:
+                continue
+            candidate = prior_factors(frequencies, inbreeding, group.ploidy)
+            total -= group.sample_weight * math.log(prior_total(candidate, group.ploidy))
+            total += sum(
+                probability * math.log(factor)
+                for sums_row, factor_row in zip(group.dosage_sums, candidate)
+                for probability, factor in zip(sums_row, factor_row)
+                if probability
+            )
+        return total
+
+    return golden_section_maximum(
+        expected_log_prior, LOWEST_INBREEDING, HIGHEST_INBREEDING, tolerance=INBREEDING_TOLERANCE
+    )
+
+
+def marker_call(
+    sample_count: int,
+    blocks: Sequence[Block],
+    posteriors: Sequence[BlockPosterior],
+    allele_frequencies: Sequence[float],
+    inbreeding: float,
+    log_bias: float,
+) -> MarkerCall:
+    """Turn the final pass into the marker's result."""
+    allele_count = len(allele_frequencies)
+    highest_ploidy = max(block.ploidy for block in blocks)
+    call = MarkerCall(
+        genotypes=np.full((sample_count, allele_count), -1),
+        genotype_posteriors=np.full(sample_count, np.nan),
+        dosage_posteriors=np.zeros((sample_count, allele_count, highest_ploidy + 1)),
+        outlier_probabilities=np.full(sample_count, np.nan),
+        log_evidence=float(sum(posterior.log_evidences.sum() for posterior in posteriors)),
+        allele_frequencies=list(allele_frequencies),
+        inbreeding=inbreeding,
+        log_bias=log_bias,
+    )
+    for block, posterior in zip(blocks, posteriors):
+        genotype_sum = posterior.genotype_sum
+        call.outlier_probabilities[block.samples] = posterior.outlier_probabilities
+        call.genotypes[block.samples] = genotype_sum.genotypes
+        call.genotype_posteriors[block.samples] = genotype_sum.genotype_shares
+        call.dosage_posteriors[block.samples, :, : block.ploidy + 1] = genotype_sum.dosage_posteriors
+    return call
+
+
+def call_marker_at_bias(
+    depths: Depths,
+    ploidies: Sequence[int],
+    model: TableModel,
+    log_bias: float = 0.0,
+    fixed_inbreeding: Optional[float] = None,
+    start: Optional[Tuple[Sequence[float], float]] = None,
+    tolerance: float = 1e-4,
+    max_passes: int = 100,
+    reads: Optional[List[BlockReads]] = None,
+) -> Optional[MarkerCall]:
+    """Call one marker at a given allelic bias.
+
+    Each pass computes every sample's posterior under the current allele
+    frequencies and inbreeding F, then re-estimates both: the frequencies as
+    the alleles' expected share of copies, and F as the value at which the
+    prior makes the posterior genotypes most probable (with the table's
+    typical F as a prior, if the model has one).  Samples of one ploidy share
+    a prior.  Outliers carry no weight in either estimate.
+
+    ``fixed_inbreeding`` holds F at a value instead of fitting it.  ``start``
+    gives starting allele frequencies and F.  ``reads`` is what
+    ``marker_reads`` returns for the marker, when it has been computed
+    already.  Returns None for a marker without reads.
+    """
+    depths = np.asarray(depths)
+    if reads is None:
+        reads = marker_reads(depths, ploidies, model)
+    if not reads:
+        return None
+    blocks = [block_at_bias(block_reads, model, log_bias) for block_reads in reads]
+    lowest_frequency = 0.5 / sum(block.ploidy * len(block.samples) for block in blocks)
+
+    if start:
+        frequencies, inbreeding = start
+    else:
+        allele_totals = depths.sum(axis=0).tolist()
+        frequencies = [max(total / sum(allele_totals), lowest_frequency) for total in allele_totals]
+        inbreeding = 0.0
+    if fixed_inbreeding is not None:
+        inbreeding = fixed_inbreeding
+
+    change = math.inf
+    for pass_number in range(max_passes + 1):
+        final = pass_number == max_passes or (pass_number > 0 and change < tolerance)
+        posteriors = []
+        for block in blocks:
+            prior = prior_factors(frequencies, inbreeding, block.ploidy)
+            log_total = math.log(prior_total(prior, block.ploidy))
+            posteriors.append(posterior_pass(block, np.log(prior), log_total, want_genotype=final))
+        sums = [prior_sums(block.ploidy, posterior) for block, posterior in zip(blocks, posteriors)]
+        if final:
+            break
+        if allele_copies(sums) <= 0.0:  # every sample is an outlier, so there is nothing to estimate from
+            change = 0.0
+            continue
+        new_frequencies = expected_allele_shares(sums, lowest_frequency)
+        if fixed_inbreeding is None:
+            new_inbreeding = most_probable_inbreeding(sums, [new_frequencies] * len(sums), model.inbreeding_prior)
+        else:
+            new_inbreeding = fixed_inbreeding
+        change = max(
+            abs(new_inbreeding - inbreeding) / 10,
+            max(abs(new - old) for new, old in zip(new_frequencies, frequencies)),
+        )
+        frequencies, inbreeding = new_frequencies, new_inbreeding
+    return marker_call(len(depths), blocks, posteriors, frequencies, inbreeding, log_bias)
+
+
+def call_marker(depths: Depths, ploidies: Sequence[int], model: TableModel) -> Optional[MarkerCall]:
+    """Call one marker, fitting its allelic bias where the table shows bias.
+
+    A marker with more than two alleles, or any marker of a table without
+    bias, is called at no bias.  Otherwise the log-bias is scored on a coarse
+    grid, each point fitted from scratch; the search is then refined around
+    the best grid points (``GRID_POINTS_REFINED``), each new value fitted
+    from the nearest fit so far; and the marker is called at the value with
+    the highest log-evidence plus log-prior of the bias.
+    """
+    depths = np.asarray(depths)
+    if depths.shape[1] != 2 or model.log_bias_sd < SMALLEST_BIAS_SD:
+        return call_marker_at_bias(depths, ploidies, model)
+    reads = marker_reads(depths, ploidies, model)
+    fits: Dict[float, Tuple[float, MarkerCall]] = {}
+
+    def score(log_bias: float, warm_start: bool = True) -> float:
+        if log_bias not in fits:
+            start = None
+            if warm_start and fits:
+                nearest = fits[min(fits, key=lambda tried: abs(tried - log_bias))][1]
+                start = (nearest.allele_frequencies, nearest.inbreeding)
+            fit = call_marker_at_bias(depths, ploidies, model, log_bias, start=start, reads=reads)
+            if fit is None:
+                return -math.inf
+            fits[log_bias] = (fit.log_evidence - log_bias**2 / (2 * model.log_bias_sd**2), fit)
+        return fits[log_bias][0]
+
+    steps = int(LOG_BIAS_LIMIT / LOG_BIAS_GRID_STEP)
+    grid = [step * LOG_BIAS_GRID_STEP for step in range(-steps, steps + 1)]
+    best_first = sorted(grid, key=lambda log_bias: score(log_bias, warm_start=False), reverse=True)
+    if not fits:
+        return None
+    for grid_point in best_first[:GRID_POINTS_REFINED]:
+        golden_section_maximum(
+            score,
+            max(-LOG_BIAS_LIMIT, grid_point - LOG_BIAS_GRID_STEP),
+            min(LOG_BIAS_LIMIT, grid_point + LOG_BIAS_GRID_STEP),
+            tolerance=0.05,
+        )
+    return fits[max(fits, key=lambda log_bias: fits[log_bias][0])][1]
+
+
+# ---------------------------------------------------------------------------
+# Values learned from the table
+# ---------------------------------------------------------------------------
+
+MARKERS_SAMPLED = 100
+SAMPLES_SAMPLED = 150
+# A table whose sample holds fewer genotypes (samples with reads at a marker)
+# than this is too small to learn from, and gets the default model.  Simulated
+# tables of 300 genotypes and more gave back an overdispersion of 61 to 156
+# for a true 100; tables of 32 and 96 gave 10 to 165.
+MIN_GENOTYPES_TO_LEARN = 300
+# The default: an overdispersion and a background rate in the middle of what
+# DArTag tables have shown (39 to 101, and 0.0005 to 0.004), no allelic bias,
+# and markers near Hardy-Weinberg proportions.
+DEFAULT_MODEL = TableModel(50.0, 0.002, log_bias_sd=0.0, inbreeding_prior=NormalPrior(0.0, 0.2))
+BACKGROUND_RATES = (0.0003, 0.0005, 0.001, 0.002, 0.003, 0.005, 0.01, 0.02)
+STARTING_BACKGROUND_RATE = 0.003
+OVERDISPERSION_RANGE = (3.0, 1500.0)
+LOG_BIAS_SDS = (0.0, 0.05, 0.1, 0.15, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.85, 1.0, 1.25, 1.5)
+INBREEDING_VALUES = (-1.0, -0.7, -0.5, -0.33, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.45, 0.6, 0.75, 0.9, 0.98)
+INBREEDING_WIDTHS = (0.02, 0.05, 0.1, 0.2, 0.4, 1.0, 10.0)
+# A marker's evidence is traced over its log-bias every 0.5, then halfway
+# between the best point and each neighbor until the evidence averaged over
+# the bias stops changing, and read off every 0.0125.  At high depth the
+# evidence peaks more sharply than a 0.5 grid shows.
+BIAS_PROFILE_STEP = 0.5
+BIAS_PROFILE_TOLERANCE = 0.01
+BIAS_PROFILE_MAX_REFINEMENTS = 8
+BIAS_PROFILE_READ_STEP = 0.0125
+INBREEDING_PROFILE_READ_STEP = 0.02
+
+Profile = Tuple[List[float], List[float]]  # a grid of values and the marker's log-evidence at each
+
+
+@dataclasses.dataclass(frozen=True)
+class NormalFit:
+    """Result of ``most_probable_normal``."""
+
+    center: float
+    width: float
+    log_likelihood: float
+
+
+def interpolate(points: Sequence[float], values: Sequence[float], step: float) -> Profile:
+    """Straight lines through ``(points, values)``, read off every ``step`` from the first point to the last."""
+    read_points = []
+    read_values = []
+    segment = 0
+    for index in range(int(round((points[-1] - points[0]) / step)) + 1):
+        point = min(points[0] + index * step, points[-1])
+        while segment < len(points) - 2 and point > points[segment + 1]:
+            segment += 1
+        slope = (values[segment + 1] - values[segment]) / (points[segment + 1] - points[segment])
+        read_points.append(point)
+        read_values.append(values[segment] + slope * (point - points[segment]))
+    return read_points, read_values
+
+
+def most_probable_normal(
+    grid: Sequence[float],
+    log_evidences: Sequence[Sequence[float]],
+    centers: Sequence[float],
+    widths: Sequence[float],
+) -> NormalFit:
+    """The normal distribution of a per-marker value under which the markers' reads are most probable.
+
+    ``log_evidences[marker][i]`` is the marker's log-evidence with the value
+    at ``grid[i]``.  For each candidate center and width, a marker's
+    likelihood is its evidence averaged over the grid with the normal
+    density as weights.  A width of 0 means every marker has the center value.
+    """
+    largest = [max(marker) for marker in log_evidences]
+    scaled = [[math.exp(value - top) for value in marker] for marker, top in zip(log_evidences, largest)]
+    best: Optional[NormalFit] = None
+    for center in centers:
+        nearest = min(range(len(grid)), key=lambda index: abs(grid[index] - center))
+        for width in widths:
+            if width == 0:
+                weights = [float(index == nearest) for index in range(len(grid))]
+            else:
+                weights = [math.exp(-(((point - center) / width) ** 2) / 2) for point in grid]
+            weight_total = sum(weights)
+            log_likelihood = 0.0
+            for marker, top in zip(scaled, largest):
+                average = sum(weight * evidence for weight, evidence in zip(weights, marker)) / weight_total
+                log_likelihood += top + math.log(max(average, 1e-300))
+            if best is None or log_likelihood > best.log_likelihood:
+                best = NormalFit(center, width, log_likelihood)
+    return best
+
+
+def bias_spread(grid: Sequence[float], log_evidences: Sequence[Sequence[float]]) -> NormalFit:
+    """The spread of the log-bias over markers, or 0 where the table cannot tell.
+
+    A spread above 0 is one more fitted value than no bias at all.  It is
+    kept only if it makes the reads more probable by more than half the
+    logarithm of the number of markers, the usual penalty for one extra
+    value (Schwarz G (1978) Ann Stat 6(2):461-464).  In inbred lines nearly
+    every sample is homozygous, the reads say next to nothing about bias,
+    and the unpenalized spread is noise.
+    """
+    with_bias = most_probable_normal(grid, log_evidences, centers=[0.0], widths=LOG_BIAS_SDS)
+    without_bias = most_probable_normal(grid, log_evidences, centers=[0.0], widths=[0.0])
+    penalty = math.log(len(log_evidences)) / 2
+    if with_bias.log_likelihood - without_bias.log_likelihood > penalty:
+        return with_bias
+    return without_bias
+
+
+def log_mean(log_values: Sequence[float]) -> float:
+    """Logarithm of the mean of values given by their logarithms."""
+    largest = max(log_values)
+    return largest + math.log(sum(math.exp(value - largest) for value in log_values) / len(log_values))
+
+
+def bias_profile(depths: Depths, ploidies: Sequence[int], model: TableModel) -> Optional[Profile]:
+    """One marker's log-evidence over the log allelic bias.
+
+    The marker is fitted at each bias outward from 0, each fit started from
+    its inner neighbor's.  Points are then added halfway between the best
+    point and each of its neighbors until the evidence averaged over the
+    bias changes by less than ``BIAS_PROFILE_TOLERANCE`` on the log scale:
+    numerical integration on a grid that is refined where the evidence
+    peaks.  Returns None for a marker without reads.
+    """
+    reads = marker_reads(depths, ploidies, model)  # the same at every bias
+    center = call_marker_at_bias(depths, ploidies, model, reads=reads)
+    if center is None:
+        return None
+    fits = {0.0: center}
+    for direction in (1, -1):
+        inner = center
+        for step in range(1, int(round(LOG_BIAS_LIMIT / BIAS_PROFILE_STEP)) + 1):
+            log_bias = direction * step * BIAS_PROFILE_STEP
+            inner = call_marker_at_bias(
+                depths, ploidies, model, log_bias, start=(inner.allele_frequencies, inner.inbreeding), reads=reads
+            )
+            fits[log_bias] = inner
+
+    def profile() -> Profile:
+        tried = sorted(fits)
+        return interpolate(tried, [fits[log_bias].log_evidence for log_bias in tried], BIAS_PROFILE_READ_STEP)
+
+    averaged = log_mean(profile()[1])
+    for _ in range(BIAS_PROFILE_MAX_REFINEMENTS):
+        tried = sorted(fits)
+        best = max(range(len(tried)), key=lambda index: fits[tried[index]].log_evidence)
+        best_fit = fits[tried[best]]
+        for neighbor in (best - 1, best + 1):
+            if 0 <= neighbor < len(tried):
+                log_bias = (tried[best] + tried[neighbor]) / 2
+                fits[log_bias] = call_marker_at_bias(
+                    depths,
+                    ploidies,
+                    model,
+                    log_bias,
+                    start=(best_fit.allele_frequencies, best_fit.inbreeding),
+                    reads=reads,
+                )
+        refined = log_mean(profile()[1])
+        if abs(refined - averaged) < BIAS_PROFILE_TOLERANCE:
+            break
+        averaged = refined
+    return profile()
+
+
+def inbreeding_profile(depths: Depths, ploidies: Sequence[int], model: TableModel) -> Optional[Profile]:
+    """One marker's log-evidence over the inbreeding F, at the marker's own best bias."""
+    fit = call_marker(depths, ploidies, model)
+    if fit is None:
+        return None
+    reads = marker_reads(depths, ploidies, model)  # the same at every F
+    log_evidences = [
+        call_marker_at_bias(
+            depths,
+            ploidies,
+            model,
+            fit.log_bias,
+            fixed_inbreeding=inbreeding,
+            start=(fit.allele_frequencies, inbreeding),
+            reads=reads,
+        ).log_evidence
+        for inbreeding in INBREEDING_VALUES
+    ]
+    return interpolate(INBREEDING_VALUES, log_evidences, INBREEDING_PROFILE_READ_STEP)
+
+
+def profiles_of_markers(
+    profile: Callable[..., Optional[Profile]],
+    markers: Sequence[Depths],
+    ploidies: Sequence[int],
+    model: TableModel,
+    workers: int,
+) -> Tuple[List[float], List[List[float]]]:
+    """Run ``profile`` on every marker in worker processes; returns the shared grid and one row per marker with reads."""
+    with Pool(workers) as pool:
+        found = pool.map(functools.partial(profile, ploidies=ploidies, model=model), markers, chunksize=4)
+    found = [marker for marker in found if marker]
+    return found[0][0], [log_evidences for _, log_evidences in found]
+
+
+def learn_table_model(
+    depths_by_marker: Sequence[Depths],
+    ploidies: Sequence[int],
+    markers: int = MARKERS_SAMPLED,
+    samples: int = SAMPLES_SAMPLED,
+    workers: int = 2,
+    report: Optional[Callable[[str], None]] = None,
+) -> TableModel:
+    """Learn the read model, the bias spread and the typical inbreeding from a sample of the table.
+
+    The sample is ``markers`` evenly spaced two-allele markers and, in a
+    table with more samples than that, ``samples`` samples drawn at random.
+    A table whose sample holds fewer than ``MIN_GENOTYPES_TO_LEARN``
+    genotypes gets ``DEFAULT_MODEL`` instead.
+
+    The overdispersion is found by a one-dimensional search at a starting
+    background rate.  The background rate then steps along
+    ``BACKGROUND_RATES`` for as long as a neighboring rate makes the reads
+    more probable, with the overdispersion searched again after each step.
+    The bias spread is the one that goes with the best pair.  The typical
+    inbreeding is learned last, at that read model and bias spread.
+
+    ``report`` receives one line per read model tried.
+    """
+    two_allele = [depths for depths in depths_by_marker if len(depths[0]) == 2]
+    sample = [np.asarray(depths) for depths in two_allele[:: max(1, len(two_allele) // markers)][:markers]]
+    if len(ploidies) > samples:
+        # A random draw, not every k-th sample, which could follow the layout of a plate.
+        kept = sorted(random.Random(0).sample(range(len(ploidies)), samples))
+        sample = [depths[kept] for depths in sample]
+        ploidies = [ploidies[index] for index in kept]
+    if sum(int((depths.sum(axis=1) > 0).sum()) for depths in sample) < MIN_GENOTYPES_TO_LEARN:
+        if report:
+            report("too few genotypes to learn from: the default model is used")
+        return DEFAULT_MODEL
+    tried: Dict[Tuple[float, float], NormalFit] = {}
+
+    def log_likelihood(overdispersion: float, background_rate: float) -> float:
+        key = (round(overdispersion, 6), background_rate)
+        if key not in tried:
+            read_model = TableModel(overdispersion, background_rate)
+            grid, log_evidences = profiles_of_markers(bias_profile, sample, ploidies, read_model, workers)
+            tried[key] = bias_spread(grid, log_evidences)
+            if report:
+                report(
+                    f"overdispersion {overdispersion:8.1f}  background rate {background_rate:<7}"
+                    f"  bias sd {tried[key].width:<5}  log-likelihood {tried[key].log_likelihood:.1f}"
+                )
+        return tried[key].log_likelihood
+
+    def best_overdispersion(background_rate: float, low: float, high: float) -> float:
+        best_log = golden_section_maximum(
+            lambda log_value: log_likelihood(math.exp(log_value), background_rate),
+            math.log(low),
+            math.log(high),
+            tolerance=0.2,
+        )
+        return math.exp(best_log)
+
+    rate_index = BACKGROUND_RATES.index(STARTING_BACKGROUND_RATE)
+    overdispersion = best_overdispersion(BACKGROUND_RATES[rate_index], *OVERDISPERSION_RANGE)
+    while True:
+        here = log_likelihood(overdispersion, BACKGROUND_RATES[rate_index])
+        neighbors = [index for index in (rate_index - 1, rate_index + 1) if 0 <= index < len(BACKGROUND_RATES)]
+        better = max(neighbors, key=lambda index: log_likelihood(overdispersion, BACKGROUND_RATES[index]))
+        if log_likelihood(overdispersion, BACKGROUND_RATES[better]) <= here:
+            break
+        rate_index = better
+        searched = best_overdispersion(
+            BACKGROUND_RATES[rate_index],
+            max(overdispersion / 3, OVERDISPERSION_RANGE[0]),
+            min(overdispersion * 3, OVERDISPERSION_RANGE[1]),
+        )
+        # Keep the overdispersion it came with unless the search found a better one.  Every step then makes
+        # the reads more probable, so the steps cannot go round in a circle.
+        overdispersion = max(
+            (overdispersion, searched), key=lambda value: log_likelihood(value, BACKGROUND_RATES[rate_index])
+        )
+    overdispersion, background_rate = max(tried, key=lambda key: tried[key].log_likelihood)
+    model = TableModel(overdispersion, background_rate, log_bias_sd=tried[overdispersion, background_rate].width)
+
+    grid, log_evidences = profiles_of_markers(inbreeding_profile, sample, ploidies, model, workers)
+    typical = most_probable_normal(grid, log_evidences, centers=grid[::2], widths=INBREEDING_WIDTHS)
+    if report:
+        report(f"typical inbreeding {typical.center:.2f}, width {typical.width}")
+    return dataclasses.replace(model, inbreeding_prior=NormalPrior(typical.center, typical.width))
+
+
+# ---------------------------------------------------------------------------
+# Neighbors: each sample's own allele frequencies
+# ---------------------------------------------------------------------------
+
+NEIGHBOR_COUNTS = (0, 5, 10, 20, 40, 80)
+MARKERS_FOR_RANKING = 1000
+MARKERS_FOR_CHOOSING = 250
+# A sample's frequencies are kept this far from 0 and 1.
+FREQUENCY_LIMIT = 0.0005
+
+
+@dataclasses.dataclass(frozen=True)
+class Neighbors:
+    """Every sample's neighbors as pairs: ``neighbor[i]`` is a neighbor of sample ``owner[i]``.
+
+    A sample that should use the table's own frequencies owns no pair.
+    """
+
+    owner: np.ndarray
+    neighbor: np.ndarray
+
+
+@dataclasses.dataclass(frozen=True)
+class MarkerShares:
+    """One marker called without neighbors, as the neighbor search needs it.
+
+    ``shares[sample]`` is the sample's expected share of the second allele
+    and ``weights[sample]`` what that share counts for among its
+    neighbors (``genotype_weights``).
+    """
+
+    shares: np.ndarray
+    weights: np.ndarray
+    frequency: float
+    inbreeding: float
+    log_bias: float
+    depths: np.ndarray
+
+
+def allele_shares(dosage_posteriors: np.ndarray, ploidies: np.ndarray) -> np.ndarray:
+    """Each sample's expected share of each allele, ``[sample, allele]``, from its dosage posteriors."""
+    dosages = np.arange(dosage_posteriors.shape[2])
+    return (dosage_posteriors * dosages).sum(axis=2) / ploidies[:, None]
+
+
+def genotype_weights(outlier_probabilities: np.ndarray) -> np.ndarray:
+    """What each sample's allele shares at a marker count for among the samples it is a neighbor of.
+
+    It is the probability that the sample's reads come from a genotype: 0
+    for a sample without reads, near 0 for an outlier, near 1 otherwise.
+    """
+    return np.nan_to_num(1.0 - outlier_probabilities, nan=0.0)
+
+
+def expected_shares(depths: Depths, ploidies: Sequence[int], model: TableModel) -> Optional[MarkerShares]:
+    """Call a two-allele marker without neighbors and return each sample's expected share of the second allele."""
+    fit = call_marker(depths, ploidies, model)
+    if fit is None:
+        return None
+    frequency = fit.allele_frequencies[1]
+    shares = allele_shares(fit.dosage_posteriors, np.asarray(ploidies))[:, 1]
+    weights = genotype_weights(fit.outlier_probabilities)
+    return MarkerShares(shares, weights, frequency, fit.inbreeding, fit.log_bias, np.asarray(depths))
+
+
+def rank_neighbors(shares_by_sample: np.ndarray, most: int) -> np.ndarray:
+    """For every sample, the ``most`` other samples whose shares differ least from its own, nearest first.
+
+    ``shares_by_sample`` is ``[sample, marker]``; the result is ``[sample, neighbor]``.
+    """
+    ranked = []
+    for sample, own in enumerate(shares_by_sample):
+        distances = ((shares_by_sample - own) ** 2).sum(axis=1)
+        distances[sample] = np.inf
+        ranked.append(np.argsort(distances, kind="stable")[:most])
+    return np.array(ranked)
+
+
+def shares_by_sample(markers: Sequence[MarkerShares]) -> np.ndarray:
+    """Turn the markers' shares into one row per sample, ``[sample, marker]``, for ranking neighbors.
+
+    A share is drawn toward the table's frequency by as much as its weight
+    falls short of 1, so that a marker where a sample has no reads or is an
+    outlier tells nothing about whom it resembles.
+    """
+    return np.stack(
+        [marker.weights * marker.shares + (1.0 - marker.weights) * marker.frequency for marker in markers], axis=1
+    )
+
+
+def sample_prior_factors(allele_frequencies: np.ndarray, inbreeding: float, ploidy: int) -> np.ndarray:
+    """``prior_factors`` for samples that each have their own frequencies.
+
+    ``allele_frequencies`` is ``[sample, allele]`` and the result
+    ``[sample, allele, dosage]``.
+    """
+    step = urn_step(inbreeding, ploidy)
+    factors = np.ones(allele_frequencies.shape + (ploidy + 1,))
+    for copies_drawn in range(ploidy):
+        weight = np.maximum(allele_frequencies + copies_drawn * step, PRIOR_FLOOR * allele_frequencies)
+        factors[:, :, copies_drawn + 1] = factors[:, :, copies_drawn] * weight / (copies_drawn + 1)
+    return factors
+
+
+def sample_prior_totals(factors: np.ndarray) -> np.ndarray:
+    """``prior_total`` for each row of what ``sample_prior_factors`` returns."""
+    ploidy = factors.shape[2] - 1
+    through = factors[:, 0, :]  # the total over the alleles so far, by the copies they use between them
+    for allele in range(1, factors.shape[1]):
+        with_allele = np.zeros_like(through)
+        for dosage in range(ploidy + 1):
+            with_allele[:, dosage:] += through[:, : ploidy + 1 - dosage] * factors[:, allele, dosage : dosage + 1]
+        through = with_allele
+    return through[:, ploidy]
+
+
+def count_log_likelihoods(
+    judged_markers: Sequence[MarkerShares],
+    ranked: np.ndarray,
+    counts: Sequence[int],
+    ploidies: Sequence[int],
+    model: TableModel,
+) -> np.ndarray:
+    """For every sample and neighbor count, the log-probability of the sample's reads at the judged markers.
+
+    ``ranked`` must come from other markers than the judged ones.  The
+    sample's frequency at a judged marker is the weighted mean share of its
+    nearest ``count`` neighbors, with the table's frequency counted as one
+    more neighbor.  The result is ``[sample, count]``.
+    """
+    log_likelihoods = np.zeros((len(ploidies), len(counts)))
+    for marker in judged_markers:
+        share_sums = np.cumsum((marker.weights * marker.shares)[ranked], axis=1)
+        weight_sums = np.cumsum(marker.weights[ranked], axis=1)
+        for block in read_blocks(marker.depths, ploidies, model, marker.log_bias):
+            for index, count in enumerate(counts):
+                neighbor_sum = share_sums[block.samples, count - 1] if count else 0.0
+                neighbor_weight = weight_sums[block.samples, count - 1] if count else 0.0
+                frequency = np.clip(
+                    (neighbor_sum + marker.frequency) / (neighbor_weight + 1), FREQUENCY_LIMIT, 1 - FREQUENCY_LIMIT
+                )
+                frequency = np.broadcast_to(frequency, block.samples.shape)
+                log_prior = np.log(
+                    sample_prior_factors(np.stack([1 - frequency, frequency], axis=1), marker.inbreeding, block.ploidy)
+                )
+                log_prior_totals = sum_over_genotypes(log_prior).log_totals
+                posterior = posterior_pass(block, log_prior, log_prior_totals, want_genotype=False)
+                log_likelihoods[block.samples, index] += posterior.log_evidences
+    return log_likelihoods
+
+
+def find_neighbors(
+    depths_by_marker: Sequence[Depths], ploidies: Sequence[int], model: TableModel, workers: int = 2
+) -> Neighbors:
+    """Find each sample's neighbors, and how many of them it should use.
+
+    A sample of two-allele markers is called without neighbors.  The markers
+    are split in two halves; neighbors ranked on one half give a sample's
+    frequencies at the other, and for each sample the count under which its
+    reads there are most probable wins.  Judging on the markers the neighbors
+    were ranked on would make them look better than they are.  A sample for
+    which no count beats the table's own frequencies gets no neighbors, and
+    so does every sample of a table with fewer than two usable markers.
+
+    The result holds each sample's chosen number of neighbors, ranked on
+    all the sampled markers.
+    """
+    sample_count = len(ploidies)
+    two_allele = [depths for depths in depths_by_marker if len(depths[0]) == 2]
+    sampled = two_allele[:: max(1, len(two_allele) // MARKERS_FOR_RANKING)][:MARKERS_FOR_RANKING]
+    counts = [count for count in NEIGHBOR_COUNTS if count < sample_count]
+    with Pool(workers) as pool:
+        called = pool.map(functools.partial(expected_shares, ploidies=ploidies, model=model), sampled, chunksize=8)
+    called = [marker for marker in called if marker]
+    if len(called) < 2 or len(counts) < 2:  # no markers to rank on and judge by, or nobody to be a neighbor
+        nobody = np.array([], dtype=int)
+        return Neighbors(nobody, nobody)
+
+    halves = (called[0::2], called[1::2])
+    judged_step = max(1, len(halves[0]) // (MARKERS_FOR_CHOOSING // 2))
+    ranked_on_half = [rank_neighbors(shares_by_sample(half), counts[-1]) for half in halves]
+    log_likelihoods = count_log_likelihoods(halves[1][::judged_step], ranked_on_half[0], counts, ploidies, model)
+    log_likelihoods += count_log_likelihoods(halves[0][::judged_step], ranked_on_half[1], counts, ploidies, model)
+    chosen = np.array(counts)[np.argmax(log_likelihoods, axis=1)]
+
+    ranked = rank_neighbors(shares_by_sample(called), counts[-1])
+    owner = np.repeat(np.arange(sample_count), chosen)
+    neighbor = np.concatenate([ranked[sample, :count] for sample, count in enumerate(chosen)])
+    return Neighbors(owner, neighbor.astype(int))
+
+
+def neighbor_frequencies(
+    shares: np.ndarray, weights: np.ndarray, neighbors: Neighbors, table_frequencies: Sequence[float]
+) -> np.ndarray:
+    """Every sample's allele frequencies: the weighted mean share among its neighbors and the table.
+
+    ``shares`` is ``[sample, allele]`` and ``weights`` what each sample's
+    shares count for (``genotype_weights``).  The table's frequency counts
+    as one more neighbor, so a sample without neighbors gets the table's
+    frequencies.  The frequencies are kept ``FREQUENCY_LIMIT`` from 0 and 1.
+    """
+    sample_count, allele_count = shares.shape
+    weight_of_pair = weights[neighbors.neighbor]
+    weight_sums = np.bincount(neighbors.owner, weights=weight_of_pair, minlength=sample_count)
+    frequencies = np.empty((sample_count, allele_count))
+    for allele in range(allele_count):
+        share_sums = np.bincount(
+            neighbors.owner, weights=weight_of_pair * shares[neighbors.neighbor, allele], minlength=sample_count
+        )
+        frequencies[:, allele] = (share_sums + table_frequencies[allele]) / (weight_sums + 1)
+    frequencies = np.clip(frequencies, FREQUENCY_LIMIT, 1 - FREQUENCY_LIMIT)
+    return frequencies / frequencies.sum(axis=1, keepdims=True)
+
+
+@dataclasses.dataclass
+class BlockPriorSums:
+    """What the search for F needs from one block: each sample's frequencies and weighted dosage posteriors."""
+
+    ploidy: int
+    frequencies: np.ndarray
+    dosage_sums: np.ndarray
+    sample_weights: np.ndarray
+
+
+def most_probable_inbreeding_by_sample(sums: Sequence[BlockPriorSums]) -> float:
+    """``most_probable_inbreeding`` without a prior on F, when every sample has frequencies of its own."""
+
+    def expected_log_prior(inbreeding: float) -> float:
+        total = 0.0
+        for block in sums:
+            factors = sample_prior_factors(block.frequencies, inbreeding, block.ploidy)
+            total += float((block.dosage_sums * np.log(factors)).sum())
+            total -= float(block.sample_weights @ np.log(sample_prior_totals(factors)))
+        return total
+
+    return golden_section_maximum(
+        expected_log_prior, LOWEST_INBREEDING, HIGHEST_INBREEDING, tolerance=INBREEDING_TOLERANCE
+    )
+
+
+def call_marker_with_neighbors(
+    depths: Depths,
+    ploidies: Sequence[int],
+    model: TableModel,
+    neighbors: Neighbors,
+    max_passes: int = 60,
+    first: Optional[MarkerCall] = None,
+) -> Optional[MarkerCall]:
+    """Call one marker with each sample's frequencies taken from its neighbors.
+
+    The marker is first called without neighbors (``call_marker``;
+    pass that call as ``first`` when it has been made already), which also
+    fixes its allelic bias.  Every sample's frequencies are then set, once,
+    to the weighted mean expected share among its neighbors in that call,
+    with the table's frequency counted as one more neighbor.  This is the
+    rule under which each sample's number of neighbors was chosen.
+
+    With the frequencies held, only the inbreeding F is refitted.  It now
+    measures what the neighbors leave unexplained, so the table's prior on
+    F is not used.  This is an EM for F alone: every pass makes the reads
+    more probable, so the passes cannot go round in a circle.  They stop
+    when F moves by less than the tolerance it is fitted to.
+    """
+    if first is None:
+        first = call_marker(depths, ploidies, model)
+    if first is None or not len(neighbors.owner):
+        return first
+    depths = np.asarray(depths)
+    ploidies = np.asarray(ploidies)
+    blocks = read_blocks(depths, ploidies, model, first.log_bias)
+    inbreeding = first.inbreeding
+    frequencies = neighbor_frequencies(
+        allele_shares(first.dosage_posteriors, ploidies),
+        genotype_weights(first.outlier_probabilities),
+        neighbors,
+        first.allele_frequencies,
+    )
+
+    change = math.inf
+    for pass_number in range(max_passes + 1):
+        final = pass_number == max_passes or (pass_number > 0 and change < INBREEDING_TOLERANCE)
+        posteriors, table_sums, sample_sums = [], [], []
+        for block in blocks:
+            priors = sample_prior_factors(frequencies[block.samples], inbreeding, block.ploidy)
+            posterior = posterior_pass(
+                block, np.log(priors), np.log(sample_prior_totals(priors)), want_genotype=final
+            )
+            posteriors.append(posterior)
+            table_sums.append(prior_sums(block.ploidy, posterior))
+            sample_sums.append(
+                BlockPriorSums(
+                    block.ploidy,
+                    frequencies[block.samples],
+                    posterior.genotype_sum.dosage_posteriors * posterior.weights[:, None, None],
+                    posterior.weights,
+                )
+            )
+        if final:
+            break
+        new_inbreeding = most_probable_inbreeding_by_sample(sample_sums)
+        change = abs(new_inbreeding - inbreeding)
+        inbreeding = new_inbreeding
+    copies = allele_copies(table_sums)
+    table_frequencies = first.allele_frequencies
+    if copies > 0.0:
+        table_frequencies = expected_allele_shares(table_sums, lowest_frequency=0.5 / copies)
+    return marker_call(len(depths), blocks, posteriors, table_frequencies, inbreeding, first.log_bias)
+
+
+# ---------------------------------------------------------------------------
+# Flags for markers that do not behave as the samples' ploidy says
+# ---------------------------------------------------------------------------
+
+# EPQ is reported on the phred scale and capped here.
+HIGHEST_QUALITY = 999
+
+
+@dataclasses.dataclass(frozen=True)
+class EffectivePloidy:
+    """Result of ``effective_ploidy``.
+
+    ``ploidy`` is the candidate under which the reads are most probable,
+    stated for a sample of the table's highest ploidy.  ``quality`` is ten
+    times the base-10 logarithm of how many times more probable the reads are
+    under it than under the runner-up.  ``log_evidence`` holds every
+    candidate's value.
+    """
+
+    ploidy: int
+    quality: int
+    log_evidence: Dict[int, float]
+
+
+def candidate_ploidies(ploidies: Sequence[int]) -> List[int]:
+    """Candidate effective ploidies, stated for a sample of the highest ploidy in the table.
+
+    Every even ploidy that divides the highest ploidy: 2 and 4 for a
+    tetraploid, 2 and 6 for a hexaploid, 2, 4 and 8 for an octoploid.  A
+    candidate is kept only if it gives every sample a whole, even number of
+    copies of at least two, so a table that contains diploids has no
+    candidate below its own ploidies.  The genotypes of such a candidate are
+    a subset of the full ploidy's, and no allelic bias makes an ordinary
+    marker look like them.  Twice the ploidy, and four copies in a
+    hexaploid, were tried as candidates and dropped: ordinary simulated
+    markers were given them 6% to 22% of the time.
+    """
+    highest = max(ploidies)
+    candidates = []
+    for candidate in range(2, highest + 1, 2):
+        if highest % candidate != 0:
+            continue
+        scaled = [ploidy * candidate / highest for ploidy in set(ploidies)]
+        if all(value >= 2 and value == int(value) and int(value) % 2 == 0 for value in scaled):
+            candidates.append(candidate)
+    return candidates
+
+
+def effective_ploidy(
+    depths: Depths,
+    ploidies: Sequence[int],
+    model: TableModel,
+    call: Callable[[Depths, Sequence[int], TableModel], Optional[MarkerCall]] = call_marker,
+    call_at_own_ploidy: Optional[MarkerCall] = None,
+) -> Optional[EffectivePloidy]:
+    """The ploidy a marker behaves as: the candidate under which its reads are most probable.
+
+    The marker is called in full at every candidate, with its own allele
+    frequencies, inbreeding and bias, so a candidate is not favored for
+    fitting the bias of another.  ``call_at_own_ploidy`` is the marker's
+    call at the samples' own ploidies when it has been made already, so that
+    it is not made twice.  Returns None for a marker without reads and for a
+    table whose highest ploidy is odd.
+    """
+    highest = max(ploidies)
+    log_evidence: Dict[int, float] = {}
+    for candidate in candidate_ploidies(ploidies):
+        scaled = [ploidy * candidate // highest for ploidy in ploidies]
+        fit = call_at_own_ploidy if candidate == highest and call_at_own_ploidy else call(depths, scaled, model)
+        if fit is None:
+            return None
+        bias_log_prior = 0.0
+        if model.log_bias_sd >= SMALLEST_BIAS_SD:
+            bias_log_prior = -(fit.log_bias**2) / (2 * model.log_bias_sd**2)
+        log_evidence[candidate] = fit.log_evidence + bias_log_prior
+    if not log_evidence:  # an odd ploidy has no candidate
+        return None
+    # On a tie (a marker with a single allele fits every ploidy equally) the higher ploidy wins.
+    ranked = sorted(log_evidence, key=lambda candidate: (round(log_evidence[candidate], 6), candidate), reverse=True)
+    if len(ranked) == 1:
+        return EffectivePloidy(ranked[0], 0, log_evidence)
+    margin = log_evidence[ranked[0]] - log_evidence[ranked[1]]
+    return EffectivePloidy(ranked[0], min(HIGHEST_QUALITY, int(round(10 * margin / math.log(10)))), log_evidence)
+
+
+def hind_he(depths: Depths) -> Optional[float]:
+    """Hind/He of one marker (Clark et al. 2022), averaged over the samples with at least two reads.
+
+    Hind is the probability that two reads drawn without replacement from one
+    sample are of different alleles.  He is the same probability for two
+    reads from different samples, from the mean read share of each allele.
+    For a marker that follows Mendel the expected ratio is
+    (ploidy - 1) / ploidy x (1 - F); two loci read as one push it higher,
+    and so does a tag that reads both subgenomes of an allopolyploid, which
+    this statistic cannot tell from paralogs.
+    """
+    allele_count = len(depths[0])
+    with_reads = [sample for sample in depths if sum(sample) > 0]
+    if not with_reads:
+        return None
+    mean_share = [
+        sum(sample[allele] / sum(sample) for sample in with_reads) / len(with_reads) for allele in range(allele_count)
+    ]
+    expected = 1.0 - sum(share**2 for share in mean_share)
+    if expected <= 0.0:
+        return None
+    ratios = []
+    for sample in depths:
+        total = sum(sample)
+        if total < 2:
+            continue
+        within = 1.0 - sum(depth * (depth - 1) for depth in sample) / (total * (total - 1))
+        ratios.append(within / expected)
+    return sum(ratios) / len(ratios) if ratios else None
+
+
+# ---------------------------------------------------------------------------
+# Pass 1: read the table once and learn the values that all markers share
+# ---------------------------------------------------------------------------
+
+LEARNING_MARKERS = MARKERS_FOR_RANKING
+MARKERS_PER_WORKER_IN_A_BATCH = 16
+
+
+@dataclasses.dataclass
+class TableScan:
+    """What pass 1 keeps.
+
+    ``contigs`` lists every marker that will get records with the length of
+    its Ref tag, for the VCF headers.  ``learning_depths`` holds the target
+    read counts, ``[sample, allele]``, of the markers the table is learned
+    from, in the order of their ``marker_priority``, so that what is learned
+    does not depend on the order of the table.  ``markers_with_reference_tags`` counts
+    the markers found in ``--reference-tags`` and ``has_variants`` says
+    whether any row has a Variants cell.
+    """
+
+    marker_count: int
+    contigs: List[Tuple[str, int]]
+    learning_depths: List[np.ndarray]
+    count_overflow: CountOverflowCheck
+    rows_together: bool
+    markers_with_reference_tags: int
+    has_variants: bool
+
+
+def marker_priority(clone_id: str) -> int:
+    """A number that depends on the marker's ID alone and is spread evenly over the markers."""
+    return int.from_bytes(hashlib.blake2b(clone_id.encode(), digest_size=8).digest(), "big")
+
+
+def target_depths(rows: Sequence[MadcRow], sample_count: int) -> Optional[np.ndarray]:
+    """A marker's reference-type and alternate-type read counts, or None when it has no alternate row."""
+    rows = [row for row in rows if row.sequence]
+    if not any(row.category in ALTERNATE_CATEGORIES for row in rows):
+        return None
+    counts_by_row, _ = _without_negative_cells(rows)
+    return np.array(target_allele_depths(rows, counts_by_row, sample_count)[0], dtype=np.int32)
+
+
+def design_tags(design: Optional[Locus], rows: Sequence[MadcRow]) -> Tuple[str, str, Optional[int]]:
+    """A marker's Ref tag, Alt tag and target position from ``--reference-tags``, or empty without an entry there."""
+    if design is None:
+        return "", "", None
+    return design_as_written(design, rows)
+
+
+def scan_table(markers: Iterable[MarkerRows], sample_count: int, designs: Dict[str, Locus]) -> TableScan:
+    """Pass 1 over the markers.
+
+    The markers to learn from are the ``LEARNING_MARKERS`` with the lowest
+    ``marker_priority`` among those with an alternate row.  Only their
+    counts are held at any time.
+    """
+    contigs = []
+    kept: List[Tuple[int, int, np.ndarray]] = []  # a heap whose first entry has the highest priority number
+    overflow = CountOverflowCheck()
+    seen = set()
+    rows_together = True
+    with_reference_tags = 0
+    has_variants = False
+    for order, (clone_id, rows) in enumerate(markers):
+        if clone_id in seen:
+            rows_together = False
+            break
+        seen.add(clone_id)
+        for row in rows:
+            overflow.add(clone_id, row.counts)
+            has_variants = has_variants or row.variants is not None
+        design = designs.get(clone_id)
+        with_reference_tags += design is not None
+        ref_tag = design_tags(design, rows)[0] or _first_sequence(rows, "Ref")
+        if ref_tag:
+            contigs.append((clone_id, len(ref_tag)))
+        priority = marker_priority(clone_id)
+        if len(kept) < LEARNING_MARKERS or priority < -kept[0][0]:
+            depths = target_depths(rows, sample_count)
+            if depths is not None:
+                heapq.heappush(kept, (-priority, order, depths))
+                if len(kept) > LEARNING_MARKERS:
+                    heapq.heappop(kept)
+    lowest_priority_first = sorted(kept, reverse=True)
+    return TableScan(
+        len(seen), contigs, [depths for _, _, depths in lowest_priority_first], overflow, rows_together,
+        with_reference_tags, has_variants,
+    )
+
+
+def scan_madc(
+    path: Path, layout: MadcLayout, designs: Dict[str, Locus]
+) -> Tuple[TableScan, Callable[[], Iterable[MarkerRows]]]:
+    """Pass 1 over a MADC.  Also returns the way to read its markers again for pass 2.
+
+    A MADC whose markers' rows are not together cannot be read a marker at a
+    time; it is then held in memory, and the user is told.
+    """
+    sample_count = len(layout.sample_names)
+    read_again = functools.partial(markers_in_file_order, path, layout)
+    scan = scan_table(read_again(), sample_count, designs)
+    if scan.rows_together:
+        return scan, read_again
+    print(
+        "note: the rows of some markers are not together in the MADC, so the whole table is held in memory; "
+        "sort it by CloneID to avoid that",
+        file=sys.stderr,
+    )
+    held = markers_held_in_memory(path, layout)
+    return scan_table(held, sample_count, designs), lambda: held
+
+
+@dataclasses.dataclass
+class LearnedTable:
+    """What pass 1 learned: the read model, and each sample's neighbors (None when they are not used)."""
+
+    model: TableModel
+    neighbors: Optional[Neighbors]
+
+    @property
+    def samples_with_neighbors(self) -> int:
+        return len(set(self.neighbors.owner.tolist())) if self.neighbors is not None else 0
+
+
+def learn_table(scan: TableScan, ploidies: Sequence[int], jobs: int, use_neighbors: bool) -> LearnedTable:
+    """Learn the read model and, unless switched off, each sample's neighbors from the markers pass 1 kept.
+
+    A table too small to learn the read model from gets the default model
+    and no neighbors: what is too little to learn the one from is too
+    little to choose the other by.
+    """
+    if not scan.learning_depths:
+        return LearnedTable(DEFAULT_MODEL, None)
+    model = learn_table_model(scan.learning_depths, ploidies, workers=jobs)
+    if model is DEFAULT_MODEL or not use_neighbors:
+        return LearnedTable(model, None)
+    return LearnedTable(model, find_neighbors(scan.learning_depths, ploidies, model, workers=jobs))
+
+
+# The learned table of this process.  It is the same for every marker and can be large (each
+# sample's neighbors), so worker processes are started with it instead of being sent it with
+# every batch.
+_LEARNED: Optional[LearnedTable] = None
+
+
+def set_learned_table(learned: LearnedTable) -> None:
+    """Give this process the learned table.  Worker processes are started with it."""
+    global _LEARNED
+    _LEARNED = learned
+
+
+# ---------------------------------------------------------------------------
 # VCF records
 # ---------------------------------------------------------------------------
 
@@ -2464,15 +2271,13 @@ def _without_negative_cells(rows: Sequence[MadcRow]) -> Tuple[List[List[int]], i
 class CallOptions:
     """Settings of one ``madcats call`` run that the per-marker work needs."""
 
-    settings: ModelSettings
     vcf_types: Tuple[str, ...]
     min_depth: int = DEFAULT_MIN_DEPTH
     min_genotype_quality: int = DEFAULT_MIN_GENOTYPE_QUALITY
-    min_marginal_posterior: float = DEFAULT_MIN_MARGINAL_POSTERIOR
     max_other_fraction: Optional[float] = None
+    max_outlier_probability: Optional[float] = None
     gap_band: int = GAP_BAND_DEFAULT
-    overdispersion_estimated: bool = False
-    background_rate_estimated: bool = False
+    genome_coordinates: bool = False
 
 
 def _decimal(value: float, places: int = 4) -> str:
@@ -2491,98 +2296,33 @@ def genotype_text(dosages: Optional[Sequence[int]], ploidy: int) -> str:
     return "/".join(str(allele) for allele, dosage in enumerate(dosages) for _ in range(dosage))
 
 
-def genotype_quality(posterior: Sequence[float], called_dosage: int) -> int:
-    """Phred-scaled probability that the called dosage is wrong, capped at 99.
+def phred(chance: np.ndarray, highest: int) -> np.ndarray:
+    """Phred-scale probabilities, capped at ``highest``."""
+    with np.errstate(divide="ignore"):
+        scaled = -10.0 * np.log10(chance)
+    return np.minimum(highest, np.round(scaled)).astype(int)
 
-    The VCF 4.3 definition of GQ, applied to the dosage posterior.  polyRAD's
-    VCF export writes no such field.
+
+def phred_scaled_likelihoods(
+    depths: np.ndarray, ploidies: np.ndarray, model: TableModel, log_bias: float
+) -> List[Optional[np.ndarray]]:
+    """VCF PL of a two-allele record: each alternate dosage's likelihood relative to the most likely one.
+
+    Returns one array per sample (None for a sample without reads), with an
+    entry for every dosage up to the sample's ploidy.
     """
-    chance_wrong = sum(probability for dosage, probability in enumerate(posterior) if dosage != called_dosage)
-    if chance_wrong <= 0.0:
-        return MAX_GENOTYPE_QUALITY
-    return min(MAX_GENOTYPE_QUALITY, int(round(-10.0 * math.log10(chance_wrong))))
-
-
-def phred_scaled_likelihoods(log_likelihoods: Sequence[float]) -> List[int]:
-    """VCF PL values (VCF 4.3): each dosage's likelihood relative to the most likely one, Phred-scaled."""
-    best = max(log_likelihoods)
-    scaled = []
-    for log_likelihood in log_likelihoods:
-        if log_likelihood == NEGATIVE_INFINITY:
-            scaled.append(MAX_PHRED_LIKELIHOOD)
-        else:
-            scaled.append(min(MAX_PHRED_LIKELIHOOD, int(round(-10.0 * (log_likelihood - best) / math.log(10.0)))))
-    return scaled
-
-
-def _two_allele_genotype(
-    posteriors: Sequence[Sequence[float]], log_likelihoods: Sequence[Sequence[float]], ploidy: int
-) -> Tuple[Optional[List[int]], Optional[float], List[str]]:
-    """Call a sample at a record with a reference and one alternate allele.
-
-    Returns the allele dosages (None on a tie), the genotype quality, and the
-    GQ, MPP, DS, GP and PL values.  The alternate allele's posterior is the
-    genotype posterior, because the reference dosage is the ploidy minus it.
-    MPP is its largest value (updog's ``maxpostprob``): the probability of the
-    called genotype, which GQ gives on the Phred scale.
-    """
-    alternate_posterior = posteriors[1]
-    alternate_dosage = most_probable_dosage(alternate_posterior)
-    quality = None if alternate_dosage is None else genotype_quality(alternate_posterior, alternate_dosage)
-    values = [
-        "." if quality is None else str(quality),
-        _decimal(max(alternate_posterior)),
-        _decimal(posterior_mean_dosage(alternate_posterior), 3),
-        ",".join(_decimal(probability) for probability in alternate_posterior),
-        ",".join(str(value) for value in phred_scaled_likelihoods(log_likelihoods[1])),
-    ]
-    dosages = None if alternate_dosage is None else [ploidy - alternate_dosage, alternate_dosage]
-    return dosages, quality, values
-
-
-def proportion_misgenotyped(genotype_posteriors: Sequence[Sequence[float]]) -> float:
-    """The share of the samples expected to have a wrong genotype at a record (updog's ``prop_mis``).
-
-    A sample's most probable genotype is wrong with a probability of one
-    minus that genotype's posterior, so the mean of those probabilities over
-    the samples is the expected share of wrong genotypes, as far as the model
-    fits the record.
-
-    updog averages over every sample it was given a depth for, and a sample
-    with a depth of 0 enters at the largest probability of the prior.  The
-    posteriors passed here are those of the samples with reads, which equals
-    updog's value when it is given the other samples as missing.
-    """
-    chance_wrong = [1.0 - max(posterior) for posterior in genotype_posteriors]
-    return sum(chance_wrong) / len(chance_wrong)
-
-
-def _multiallelic_genotype(
-    posteriors: Sequence[Sequence[float]], ploidy: int, tallies: Counter
-) -> Tuple[Optional[List[int]], Optional[float], List[str]]:
-    """Call a sample at a record with any number of alleles from the marginal posteriors.
-
-    Returns the allele dosages (None when there is no call), the lowest
-    marginal posterior among the called dosages (MPC), and the DS and MPC
-    values.  ``tallies`` counts how often the dosages had to be corrected to
-    the ploidy, and how often an exact search would have chosen differently.
-    """
-    most_probable = [most_probable_dosage(posterior) for posterior in posteriors]
-    dosages = correct_dosages_to_ploidy(most_probable, posteriors, ploidy)
-    lowest_posterior = None
-    if dosages is not None:
-        if sum(dosage for dosage in most_probable if dosage is not None) != ploidy:
-            tallies["genotypes_corrected_to_ploidy"] += 1
-            if best_dosages_summing_to_ploidy(posteriors, ploidy) != dosages:
-                tallies["corrections_where_exact_search_differs"] += 1
-        lowest_posterior = min(posterior[dosage] for posterior, dosage in zip(posteriors, dosages))
-    mean_dosages = ",".join(_decimal(posterior_mean_dosage(posterior), 3) for posterior in posteriors[1:])
-    values = [mean_dosages or ".", "." if lowest_posterior is None else _decimal(lowest_posterior)]
-    return dosages, lowest_posterior, values
+    by_sample: List[Optional[np.ndarray]] = [None] * len(depths)
+    for block in read_blocks(depths, ploidies, model, log_bias):
+        # The reference allele has ploidy - d copies when the alternate allele has d.
+        log_likelihoods = block.log_read_factors[:, 0, ::-1] + block.log_read_factors[:, 1, :]
+        relative = np.exp(log_likelihoods - log_likelihoods.max(axis=1, keepdims=True))
+        for sample, row in zip(block.samples.tolist(), phred(relative, MAX_PHRED_LIKELIHOOD)):
+            by_sample[sample] = row
+    return by_sample
 
 
 def format_record(
-    marker: str,
+    chromosome: str,
     position: int,
     record_id: str,
     alleles: Sequence[str],
@@ -2592,132 +2332,145 @@ def format_record(
     options: CallOptions,
     two_allele_model: bool,
     is_target: bool = False,
-) -> Tuple[str, Counter, Optional["BiasRow"]]:
+) -> Tuple[str, Counter]:
     """Call every sample at one record and format its VCF line.
 
-    alleles: the reference allele, then the alternate alleles.
-    depths: ``[sample][allele]`` read counts, in the order of ``alleles``.
-    excluded_depths: reads per sample left out of ``depths`` (written as XD),
-        or None for a record that uses every read.
-    two_allele_model: write GQ, MPP, GP, PL and INFO/PMC from the alternate
-        allele's posterior (requires exactly two alleles); otherwise write MPC.
+    ``chromosome`` and ``position`` are the record's CHROM and POS: the
+    marker and a position on its Ref tag, or those of the genome.
+    ``depths`` is ``[sample][allele]`` in the order of ``alleles``, whose
+    first entry is the reference allele.  ``excluded_depths`` holds, per
+    sample, the reads left out of the record (written as XD); None for a
+    haplotype record, which leaves none out.  Returns the line and its QC
+    tallies.
 
-    A genotype is written as missing, with its AD and DP kept, when the
-    sample has fewer than ``min_depth`` reads, when no single dosage is most
-    probable, when its confidence is below the threshold, or when too large a
-    share of its reads was excluded.  Those thresholds do not enter PMC,
-    which is taken over every sample with reads.  Returns the line, the
-    tallies for the QC report, and a ``BiasRow`` when an allelic bias was
-    fitted (None otherwise).
+    The genotype is the most probable one at the sample's ploidy, whatever
+    the number of alleles, and MPP is the probability that it is right; GQ is
+    the same on the Phred scale.
+
+    ``two_allele_model`` is True for the target and for another position
+    with two alleles.  Such a record has its allelic bias fitted, GP and PL
+    written and the two-allele flags added to INFO.  It is False for a
+    haplotype record, also for one that happens to have two alleles, so that
+    every record of that file is called the same way.
+
+    Every sample with reads gets a genotype.  How probable it is that its
+    reads fit no genotype is written beside it as OP, and GQ, MPP, DS and GP
+    are given that it is not such an outlier.
+
+    A genotype is written as missing, with its other values kept, when the
+    sample has fewer than ``min_depth`` reads, has a GQ below
+    ``min_genotype_quality``, had too large a share of its reads excluded
+    or, only if the user set ``--max-outlier-probability``, has an OP above
+    it.
+
+    INFO carries the number of probable outliers (NOUT), the fitted allele
+    frequencies (AF), the inbreeding F and, with ``two_allele_model``, the
+    allelic bias (BIAS), the effective ploidy (EP, EPQ) and Hind/He (HH).
+    The effective ploidy is found without neighbors.
     """
-    result = call_record(depths, ploidies, options.settings)
+    learned = _LEARNED
+    ploidy_of = np.asarray(ploidies)
+    depths = np.asarray(depths, dtype=np.int64).reshape(len(ploidy_of), len(alleles))
+    depth_of = depths.sum(axis=1)
     tallies: Counter = Counter(records=1)
-    if result.has_reads and not result.converged:
-        tallies["records_not_converged"] += 1
-    used_reads = sum(sum(sample_depths) for sample_depths in depths)
+    tallies["reads_used"] += int(depth_of.sum())
     excluded_reads = sum(excluded_depths) if excluded_depths is not None else 0
-    tallies["reads_used"] += used_reads
     tallies["reads_excluded"] += excluded_reads
-    if excluded_reads and excluded_reads >= NOTABLE_EXCLUDED_READ_SHARE * (used_reads + excluded_reads):
+    if excluded_reads and excluded_reads >= NOTABLE_EXCLUDED_READ_SHARE * (depth_of.sum() + excluded_reads):
         tallies["records_with_many_excluded_reads"] += 1
 
-    # What follows GT, AD, DP and XD in a sample's column, and the confidence a genotype needs.
-    if two_allele_model:
-        value_keys = ["GQ", "MPP", "DS", "GP", "PL"]
-        confidence_threshold = options.min_genotype_quality
-    else:
-        value_keys = ["DS", "MPC"]
-        confidence_threshold = options.min_marginal_posterior
+    without_neighbors = fit = None
+    if len(alleles) > 1:
+        call = call_marker if two_allele_model else call_marker_at_bias
+        without_neighbors = fit = call(depths, ploidies, learned.model)
+        if fit is not None and learned.neighbors is not None:
+            fit = call_marker_with_neighbors(depths, ploidies, learned.model, learned.neighbors, first=fit)
+
+    value_keys = ["GQ", "MPP", "OP", "DS"] + (["GP", "PL"] if two_allele_model else [])
+    if fit is not None:
+        has_reads = depth_of > 0
+        quality = phred(np.where(has_reads, 1.0 - fit.genotype_posteriors, 1.0), MAX_GENOTYPE_QUALITY)
+        mean_dosage = (fit.dosage_posteriors[:, 1:, :] * np.arange(fit.dosage_posteriors.shape[2])).sum(axis=2)
+        if two_allele_model:
+            phred_likelihoods = phred_scaled_likelihoods(depths, ploidy_of, learned.model, fit.log_bias)
     sample_columns = []
-    samples_called = 0
-    genotype_posteriors = []  # of the samples with reads at a two-allele record, for PMC
-    for sample, (sample_depths, ploidy) in enumerate(zip(depths, ploidies)):
-        depth = sum(sample_depths)
+    samples_called = probable_outliers = 0
+    for sample, ploidy in enumerate(ploidies):
+        depth = int(depth_of[sample])
         excluded = excluded_depths[sample] if excluded_depths is not None else 0
         dosages = None
-        if not result.has_reads or depth == 0:
+        outlier_probability = 0.0
+        values = ["."] * len(value_keys)
+        if depth == 0:
             missing_reason = "no_reads"
-            values = ["."] * len(value_keys)
+        elif len(alleles) == 1:
+            # A record with one allele leaves one genotype.
+            dosages, confidence, values = [ploidy], MAX_GENOTYPE_QUALITY, [str(MAX_GENOTYPE_QUALITY), "1", ".", "."]
+            missing_reason = None
         else:
+            dosages = fit.genotypes[sample].tolist()
+            confidence = int(quality[sample])
+            outlier_probability = float(fit.outlier_probabilities[sample])
+            values = [
+                str(confidence),
+                _decimal(float(fit.genotype_posteriors[sample])),
+                _decimal(outlier_probability, 3),
+                ",".join(_decimal(value, 3) for value in mean_dosage[sample].tolist()),
+            ]
             if two_allele_model:
-                dosages, confidence, values = _two_allele_genotype(
-                    result.posteriors[sample], result.log_likelihoods[sample], ploidy
-                )
-                genotype_posteriors.append(result.posteriors[sample][1])
-            else:
-                dosages, confidence, values = _multiallelic_genotype(result.posteriors[sample], ploidy, tallies)
+                genotype_probabilities = fit.dosage_posteriors[sample, 1, : ploidy + 1].tolist()
+                values.append(",".join(_decimal(probability) for probability in genotype_probabilities))
+                values.append(",".join(map(str, phred_likelihoods[sample].tolist())))
+            missing_reason = None
+        if missing_reason is None:
             if depth < options.min_depth:
                 missing_reason = "low_depth"
-            elif dosages is None:
-                missing_reason = "no_single_best_dosage"
-            elif confidence < confidence_threshold:
+            elif confidence < options.min_genotype_quality:
                 missing_reason = "low_confidence"
             elif options.max_other_fraction is not None and excluded > options.max_other_fraction * (depth + excluded):
                 missing_reason = "excluded_read_share"
-            else:
-                missing_reason = None
+            elif (
+                options.max_outlier_probability is not None and outlier_probability > options.max_outlier_probability
+            ):
+                missing_reason = "outlier_probability"
         tallies["genotypes"] += 1
+        probable_outliers += outlier_probability > 0.5
         if missing_reason is None:
             samples_called += 1
             tallies["genotypes_called"] += 1
         else:
             dosages = None
             tallies[f"genotypes_missing_{missing_reason}"] += 1
-        column = [genotype_text(dosages, ploidy), ",".join(str(count) for count in sample_depths), str(depth)]
+        column = [genotype_text(dosages, ploidy), ",".join(map(str, depths[sample].tolist())), str(depth)]
         if excluded_depths is not None:
             column.append(str(excluded))
         sample_columns.append(":".join(column + values))
 
     info = ["TARGET"] if is_target else []
     info.append(f"NS={samples_called}")
-    if result.has_reads and len(alleles) > 1:
-        info.append("AF=" + ",".join(_decimal(frequency) for frequency in result.allele_frequencies[1:]))
-    if genotype_posteriors:
-        info.append("PMC=" + _decimal(proportion_misgenotyped(genotype_posteriors)))
-    bias_row = None
-    if result.bias_fit is not None:
-        # The fitted bias, whether or not the genotypes were called with it.  Written for the
-        # reference allele, which is what updog reports when it is given reference read
-        # counts; the search itself works on the alternate allele.
-        fit = result.bias_fit
-        reference_bias = math.exp(-fit.log_bias)
-        info.append("BIAS=" + _decimal(reference_bias, 3))
-        if not fit.used:
-            info.append("BIASUNUSED")
-        bias_row = BiasRow(
-            position, record_id, reference_bias, fit.objective, fit.gain, fit.rejection,
-            math.exp(-fit.nearest_log_start), fit.fits, result.converged, fit.at_limit,
-        )
+    tallies["genotypes_more_probably_outliers"] += probable_outliers
+    if fit is not None:
+        info.append(f"NOUT={probable_outliers}")
+        info.append("AF=" + ",".join(_decimal(frequency) for frequency in fit.allele_frequencies[1:]))
+        info.append("PMC=" + _decimal(float(1.0 - fit.genotype_posteriors[has_reads].mean())))
+        info.append("F=" + _decimal(fit.inbreeding, 3))
+    if fit is not None and two_allele_model:
+        if learned.model.log_bias_sd >= SMALLEST_BIAS_SD:
+            # Written for the reference allele as updog reports it: below 1 it is over-represented.
+            info.append("BIAS=" + _decimal(math.exp(-fit.log_bias), 3))
+        effective = effective_ploidy(depths, ploidies, learned.model, call_at_own_ploidy=without_neighbors)
+        if effective is not None and len(effective.log_evidence) > 1:  # a diploid has nothing to compare
+            info += [f"EP={effective.ploidy}", f"EPQ={effective.quality}"]
+        ratio = hind_he(depths.tolist())
+        if ratio is not None:
+            info.append("HH=" + _decimal(ratio, 3))
     format_keys = ["GT", "AD", "DP"] + (["XD"] if excluded_depths is not None else []) + value_keys
     line = "\t".join(
-        [marker, str(position), record_id, alleles[0], ",".join(alleles[1:]) or ".", ".", ".", ";".join(info),
+        [chromosome, str(position), record_id, alleles[0], ",".join(alleles[1:]) or ".", ".", ".", ";".join(info),
          ":".join(format_keys)]
         + sample_columns
     )
-    return line, tallies, bias_row
-
-
-class BiasRow(NamedTuple):
-    """One line of the bias table: a record's fitted allelic bias and how the fit went.
-
-    ``bias`` and ``best_start`` are for the reference allele, as in the VCF's
-    BIAS field.  ``objective`` is the log-likelihood of the record's read
-    counts at the fitted bias plus the log of the prior on the bias, ``gain``
-    what the fitted bias added to it over no bias, and ``rejection`` why the
-    genotypes were called without the bias, or None when they were called
-    with it (see ``BiasFit``).
-    """
-
-    position: int
-    record_id: str
-    bias: float
-    objective: float
-    gain: float
-    rejection: Optional[str]
-    best_start: float
-    fits: int
-    converged: bool
-    at_limit: bool
+    return line, tallies
 
 
 @dataclasses.dataclass
@@ -2727,17 +2480,13 @@ class MarkerOutput:
     ``lines`` holds the VCF lines per VCF type, ``tallies`` the QC counts
     keyed by ``(vcf type or "markers", name)``, and ``haplotype_alleles`` one
     ``(allele index, MADC allele IDs, sequence, total reads)`` entry per
-    allele of the haplotype record.  ``bias_rows`` has one entry per record
-    with a fitted allelic bias.  ``tag_length`` is 0 for a marker without a
-    Ref tag, which gets no record.
+    allele of the haplotype record.
     """
 
     clone_id: str
-    tag_length: int = 0
     lines: Dict[str, List[str]] = dataclasses.field(default_factory=dict)
     tallies: Counter = dataclasses.field(default_factory=Counter)
     haplotype_alleles: List[Tuple[int, str, str, int]] = dataclasses.field(default_factory=list)
-    bias_rows: List[BiasRow] = dataclasses.field(default_factory=list)
 
 
 def _first_sequence(rows: Sequence[MadcRow], category: str) -> str:
@@ -2770,7 +2519,6 @@ def process_marker(task: MarkerTask, ploidies: Sequence[int], options: CallOptio
     if not ref_tag:
         output.tallies[("markers", "skipped_no_ref_row")] += 1
         return output
-    output.tag_length = len(ref_tag)
     counts_by_row, samples_cleared = _without_negative_cells(rows)
     output.tallies[("markers", "sample_cells_cleared_for_negative_counts")] += samples_cleared
 
@@ -2779,9 +2527,13 @@ def process_marker(task: MarkerTask, ploidies: Sequence[int], options: CallOptio
         for name, count in tallies.items():
             output.tallies[(vcf_type, name)] += count
 
+    if options.genome_coordinates and task.genome_position is None:
+        output.tallies[("markers", "skipped_no_genome_position")] += 1
+        return output
+
     site_types = [vcf_type for vcf_type in (VCF_TARGET, VCF_ALL) if vcf_type in options.vcf_types]
-    target = None
-    if site_types:
+    target = frame = None
+    if site_types or options.genome_coordinates:   # the target also says where the tag lies on the genome
         # The Alt row's own Variants state the design when they were written against this Ref tag.
         alt_row = next((row for row in rows if row.category == "Alt" and row.sequence == alt_tag), None)
         stated = alt_row is not None and ref_tag == _first_sequence(rows, "Ref")
@@ -2795,31 +2547,34 @@ def process_marker(task: MarkerTask, ploidies: Sequence[int], options: CallOptio
         if target is None:
             for vcf_type in site_types:
                 output.tallies[(vcf_type, f"targets_skipped_{skip_reason}")] += 1
-        else:
+            if options.genome_coordinates:
+                output.tallies[("markers", "skipped_not_placed_without_a_target")] += 1
+                return output
+        elif options.genome_coordinates:
+            frame = genome_frame(task.genome_position, ref_tag, target)
+        if target is not None and site_types:
             depths, other_depths = target_allele_depths(rows, counts_by_row, sample_count)
-            line, tallies, bias_row = format_record(
-                task.clone_id, target.position, task.clone_id, [target.ref_allele, target.alt_allele],
+            chromosome, position, alleles = task.clone_id, target.position, [target.ref_allele, target.alt_allele]
+            if frame is not None:
+                chromosome, position, alleles = frame.chromosome, frame.target_position, frame.target_alleles
+            line, tallies = format_record(
+                chromosome, position, task.clone_id, alleles,
                 depths, other_depths, ploidies, options, two_allele_model=True, is_target=True,
             )
             for vcf_type in site_types:
                 add(vcf_type, line, tallies)
-            if bias_row is not None:
-                output.bias_rows.append(bias_row)
 
     if VCF_ALL in options.vcf_types:
-        for line, tallies, bias_row in _off_target_records(
-            task.clone_id, rows, counts_by_row, ref_tag, alt_tag, target, ploidies, options, output.tallies
+        for line, tallies in _off_target_records(
+            task.clone_id, rows, counts_by_row, ref_tag, alt_tag, target, ploidies, options, output.tallies, frame
         ):
             add(VCF_ALL, line, tallies)
-            if bias_row is not None:
-                output.bias_rows.append(bias_row)
-        output.bias_rows.sort(key=lambda row: row.position)
         # The target was added first; put the marker's records in position order.
         output.lines[VCF_ALL].sort(key=lambda record: int(record.split("\t", 2)[1]))
 
     if VCF_HAPLOTYPE in options.vcf_types:
         line, tallies, output.haplotype_alleles = _haplotype_record(
-            task.clone_id, rows, counts_by_row, ref_tag, ploidies, options
+            task.clone_id, rows, counts_by_row, ref_tag, ploidies, options, frame
         )
         add(VCF_HAPLOTYPE, line, tallies)
     return output
@@ -2835,6 +2590,7 @@ def _off_target_records(
     ploidies: Sequence[int],
     options: CallOptions,
     tallies: Counter,
+    frame: Optional[GenomeFrame] = None,
 ):
     """Yield ``format_record``'s result for each substitution site away from the target.
 
@@ -2892,8 +2648,10 @@ def _off_target_records(
             key=lambda base: (-sum(depth_by_base[base]), base),
         )
         alleles = [reference_base] + alternate_bases
+        # The record's name keeps the position on the tag, whatever the coordinates of the file.
+        chromosome, site_position, record_alleles = record_place(clone_id, frame, position, alleles)
         yield format_record(
-            clone_id, position, f"{clone_id}_{position}", alleles,
+            chromosome, site_position, f"{clone_id}_{position}", record_alleles,
             [[depth_by_base[base][sample] for base in alleles] for sample in range(sample_count)],
             _summed_counts(counts_by_row, rows_not_showing, sample_count),
             ploidies, options, two_allele_model=len(alleles) == 2,
@@ -2907,11 +2665,15 @@ def _haplotype_record(
     ref_tag: str,
     ploidies: Sequence[int],
     options: CallOptions,
+    frame: Optional[GenomeFrame] = None,
 ) -> Tuple[str, Counter, List[Tuple[int, str, str, int]]]:
     """The marker's haplotype record: the Ref tag, then every other tag sequence with reads.
 
     Rows with the same sequence are added together.  Alternate alleles keep
-    the order of their first row in the MADC.
+    the order of their first row in the MADC.  With a ``frame`` the record
+    is written on the genome; the allele table keeps the sequences of the
+    MADC, which for a marker on the reverse strand are the reverse
+    complements of the record's alleles.
     """
     sample_count = len(ploidies)
     reference_sequence = vcf_reference_sequence(ref_tag)
@@ -2927,11 +2689,11 @@ def _haplotype_record(
     ]
     # Haplotype records are called without an allelic bias, including those that happen to
     # have two alleles, so that every record of the file is called the same way.
-    without_bias = dataclasses.replace(options, settings=options.settings.without_bias())
-    line, tallies, _ = format_record(
-        clone_id, 1, clone_id, alleles,
+    chromosome, position, record_alleles = record_place(clone_id, frame, 1, alleles)
+    line, tallies = format_record(
+        chromosome, position, clone_id, record_alleles,
         [[depth_by_sequence[sequence][sample] for sequence in alleles] for sample in range(sample_count)],
-        None, ploidies, without_bias, two_allele_model=False,
+        None, ploidies, options, two_allele_model=False,
     )
     allele_table = [
         (
@@ -2945,141 +2707,117 @@ def _haplotype_record(
     return line, tallies, allele_table
 
 
-def model_description(
-    settings: ModelSettings, overdispersion_estimated: bool, background_rate_estimated: bool
-) -> str:
-    """One sentence stating the genotype model and its inheritance assumption, for the VCF header."""
-    source = ", estimated from the read counts" if overdispersion_estimated else ""
-    background_source = ", estimated from the read counts" if background_rate_estimated else ""
-    if settings.prior == PRIOR_HWE:
-        mating = (
-            f"a selfing rate of {settings.selfing_rate:g}" if settings.selfing_rate > 0 else "random mating"
-        )
-        prior = (
-            "Hardy-Weinberg prior with one allele frequency per record estimated over all samples together; "
-            f"it assumes {mating} and that each chromosome copy is drawn independently "
-            "(polysomic inheritance in polyploids)"
-        )
-    elif settings.prior == PRIOR_STRUCTURE:
-        neighbour_count = len(settings.neighbours[0]) if settings.neighbours else 0
-        if neighbour_count:
-            prior = (
-                "Hardy-Weinberg prior at each sample's own allele frequency, which is the mean over the "
-                f"{neighbour_count} samples most like it across the table's markers and the record's frequency "
-                "counted as one more sample; it assumes random mating among like samples and that each chromosome "
-                "copy is drawn independently (polysomic inheritance in polyploids)"
-            )
-        else:
-            prior = (
-                "Hardy-Weinberg prior with one allele frequency per record estimated over all samples together "
-                "(the structure prior was asked for and found no like samples to use); it assumes random mating "
-                "and that each chromosome copy is drawn independently (polysomic inheritance in polyploids)"
-            )
-    elif settings.prior == PRIOR_NORM:
-        prior = (
-            "normal-shaped prior over dosages (updog's norm; Gerard and Ferrao 2020), with a mean and standard "
-            f"deviation fitted per record and ploidy; a ploidy with fewer than {FITTED_PRIOR_MIN_SAMPLES} samples "
-            "uses Hardy-Weinberg proportions"
-        )
+MARKER_COORDINATES_LINE = (
+    "##madcatsCoordinates=marker-local: CHROM is a marker (CloneID) and POS is a 1-based position on its "
+    "Ref tag. These are not genome coordinates."
+)
+GENOME_COORDINATES_LINE = (
+    "##madcatsCoordinates=genome: CHROM and POS are on the forward strand of the genome, worked out from the "
+    "position and strand given for each marker's target (--genome-positions). The alleles of a marker on the "
+    "reverse strand are the reverse complements of its tags. REF is the allele of the marker's Ref tag, which "
+    "was not compared with a genome. Records are sorted by chromosome, in the order of the table, and position."
+)
+
+
+def model_description(learned: LearnedTable, sample_count: int) -> str:
+    """One line for the VCF header and the QC report that says what the genotypes were called with."""
+    model = learned.model
+    if model is DEFAULT_MODEL:
+        learned_from = "default values, because the table is too small to learn them from"
     else:
-        prior = "uniform prior over dosages"
-    if settings.fit_allele_bias:
-        prior += (
-            "; allelic bias fitted for each record with two alleles (updog's bias; Gerard et al. 2018), with a "
-            f"normal prior of standard deviation {BIAS_LOG_PRIOR_SD:g} on its log"
-        )
-        if settings.min_bias_gain > 0:
-            prior += f", and used where it raises the log-likelihood by {settings.min_bias_gain:g} or more"
-        if settings.reject_bias_at_limit:
-            prior += " and does not end at a limit of the search"
-    without_bias = ""
-    if settings.read_model_without_bias is not None:
-        overdispersion, background_rate = settings.read_model_without_bias
-        without_bias = (
-            f"; for records called without a bias, overdispersion {overdispersion:g} and background-read rate "
-            f"{background_rate:g}"
-        )
+        learned_from = "all learned from this table"
     return (
-        f"beta-binomial read-count likelihood (overdispersion {settings.overdispersion:g}{source}, contamination rate "
-        f"{settings.contamination_rate:g}, background-read rate {settings.background_rate:g}{background_source}"
-        f"{without_bias}) adapted from polyRAD; {prior}"
+        "Dirichlet-multinomial reads; genotype prior from each record's allele frequencies and inbreeding F; "
+        f"an outlier class; {learned_from}: "
+        f"overdispersion={model.overdispersion:.4g}, background_rate={model.background_rate:g}, "
+        f"log_bias_sd={model.log_bias_sd:g}, typical_F={model.inbreeding_prior.center:g} "
+        f"(width {model.inbreeding_prior.width:g}), "
+        f"samples_with_neighbors={learned.samples_with_neighbors} of {sample_count}"
     )
 
 
 def vcf_header(
-    vcf_type: str, sample_names: Sequence[str], contigs: Sequence[Tuple[str, int]], options: CallOptions
+    vcf_type: str,
+    sample_names: Sequence[str],
+    contigs: Sequence[Tuple[str, Optional[int]]],
+    options: CallOptions,
+    learned: LearnedTable,
 ) -> List[str]:
-    """Header lines of one VCF.  It carries no date, so the same input gives the same file."""
-    multiallelic_scope = "this record's alleles" if vcf_type == VCF_HAPLOTYPE else "records with more than two alleles"
+    """Header lines of one VCF.  It carries no date, so the same input gives the same file.
+
+    ``contigs`` are the markers with the lengths of their Ref tags, or with
+    ``--genome-positions`` the chromosomes, whose lengths are not known.
+    """
     other_fraction = "none" if options.max_other_fraction is None else format(options.max_other_fraction, "g")
+    outlier_filter = "none" if options.max_outlier_probability is None else format(options.max_outlier_probability, "g")
+    two_allele_records = vcf_type != VCF_HAPLOTYPE
     lines = [
         "##fileformat=VCFv4.3",
         f"##source=MADCATS call v{__version__}",
         f"##madcatsVcfType={vcf_type}",
-        "##madcatsCoordinates=marker-local: CHROM is a marker (CloneID) and POS is a 1-based position on its "
-        "Ref tag. These are not genome coordinates.",
-        "##madcatsModel="
-        + model_description(options.settings, options.overdispersion_estimated, options.background_rate_estimated),
+        GENOME_COORDINATES_LINE if options.genome_coordinates else MARKER_COORDINATES_LINE,
+        "##madcatsModel=" + model_description(learned, len(sample_names)),
         f"##madcatsFilters=min_dp={options.min_depth}, min_gq={options.min_genotype_quality}, "
-        f"min_marginal_posterior={options.min_marginal_posterior:g}, "
-        f"max_other_fraction={other_fraction}"
-        "; a genotype that fails is written as missing with its AD and DP kept",
+        f"max_other_fraction={other_fraction}, max_outlier_probability={outlier_filter}; "
+        "a genotype that fails is written as missing with its other values kept",
     ]
-    lines += [f"##contig=<ID={marker},length={length}>" for marker, length in contigs]
-    if vcf_type != VCF_HAPLOTYPE:
+    lines += [
+        f"##contig=<ID={name}>" if length is None else f"##contig=<ID={name},length={length}>"
+        for name, length in contigs
+    ]
+    if two_allele_records:
         lines.append('##INFO=<ID=TARGET,Number=0,Type=Flag,Description="The variant the marker was designed for">')
-    if vcf_type != VCF_HAPLOTYPE and options.settings.fit_allele_bias:
-        lines.append(
-            '##INFO=<ID=BIAS,Number=1,Type=Float,Description="Fitted allelic bias of the reference allele, as updog '
-            'reports it for reference read counts: below 1 the reference allele is over-represented among the reads, '
-            'above 1 under-represented (two-allele records)">'
-        )
-        if options.settings.min_bias_gain > 0 or options.settings.reject_bias_at_limit:
-            lines.append(
-                '##INFO=<ID=BIASUNUSED,Number=0,Type=Flag,Description="The genotypes of this record were called '
-                'without its fitted bias, which raised the log-likelihood of the read counts by less than '
-                f'{options.settings.min_bias_gain:g} or ended at a limit of the search (--allele-bias auto)">'
-            )
     lines += [
         '##INFO=<ID=NS,Number=1,Type=Integer,Description="Samples with a called genotype">',
+        '##INFO=<ID=NOUT,Number=1,Type=Integer,Description="Samples that are more probably outliers than any '
+        'genotype (OP above 0.5), whether or not their GT is written. Many at one record point at the record, for '
+        'example alleles that are not read equally or more alleles than the ploidy allows">',
         '##INFO=<ID=AF,Number=A,Type=Float,Description="Estimated frequency of each alternate allele">',
+        '##INFO=<ID=PMC,Number=1,Type=Float,Description="Estimated proportion of samples with a wrong genotype: '
+        'one minus the mean of MPP over the samples with reads, whether or not the genotype passed the filters">',
+        '##INFO=<ID=F,Number=1,Type=Float,Description="Fitted inbreeding of the record: above 0 an excess of '
+        'homozygotes, below 0 an excess of heterozygotes (-0.333 in one F1 family, -1 when every sample is as '
+        'heterozygous as its ploidy allows)">',
     ]
-    if vcf_type != VCF_HAPLOTYPE:
-        lines.append(
-            '##INFO=<ID=PMC,Number=1,Type=Float,Description="Estimated proportion of samples with a wrong genotype: '
-            'one minus the mean of MPP over the samples with reads, whether or not their genotype passed the filters '
-            "(updog's prop_mis; two-allele records)\">"
-        )
+    if two_allele_records:
+        lines += [
+            '##INFO=<ID=BIAS,Number=1,Type=Float,Description="Fitted allelic bias of the reference allele, as updog '
+            'reports it: below 1 the reference allele is over-represented among the reads (two-allele records)">',
+            '##INFO=<ID=EP,Number=1,Type=Integer,Description="Effective ploidy: the ploidy, among those that divide '
+            "the samples' own, under which the record's reads are most probable. A flag only; GT is at the "
+            'sample\'s own ploidy (two-allele records)">',
+            '##INFO=<ID=EPQ,Number=1,Type=Integer,Description="Phred-scaled support for EP over the next best '
+            'ploidy">',
+            '##INFO=<ID=HH,Number=1,Type=Float,Description="Hind/He (Clark et al. 2022): expected near '
+            '(ploidy - 1) / ploidy x (1 - F); higher where two loci are read as one (two-allele records)">',
+        ]
     lines += [
-        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype; allele copies are unphased">',
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Most probable genotype; allele copies are unphased">',
         '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Reads of each allele">',
         '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Reads used for the call (the sum of AD)">',
     ]
-    if vcf_type != VCF_HAPLOTYPE:
-        lines += [
+    if two_allele_records:
+        lines.append(
             '##FORMAT=<ID=XD,Number=1,Type=Integer,Description="Reads left out of AD and DP: Other rows at a target, '
-            'rows that do not show the position elsewhere">',
-            '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Phred-scaled posterior probability that GT is wrong '
-            '(two-allele records)">',
-            '##FORMAT=<ID=MPP,Number=1,Type=Float,Description="Posterior probability of the most probable genotype, '
-            "which is GT when a genotype is called (updog's maxpostprob; two-allele records)\">",
-        ]
-    lines.append(
-        '##FORMAT=<ID=DS,Number=A,Type=Float,Description="Posterior mean number of copies of each alternate allele">'
-    )
-    if vcf_type != VCF_HAPLOTYPE:
+            'rows that do not show the position elsewhere">'
+        )
+    lines += [
+        '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Phred-scaled posterior probability that GT is wrong, '
+        'given that the sample is not an outlier (see OP)">',
+        '##FORMAT=<ID=MPP,Number=1,Type=Float,Description="Posterior probability that the whole genotype is right, '
+        'given that the sample is not an outlier (see OP)">',
+        '##FORMAT=<ID=OP,Number=1,Type=Float,Description="Posterior probability that the sample is an outlier at '
+        'this record: its reads fit none of the genotypes. GT is written all the same unless '
+        '--max-outlier-probability is set">',
+        '##FORMAT=<ID=DS,Number=A,Type=Float,Description="Posterior mean number of copies of each alternate allele">',
+    ]
+    if two_allele_records:
         lines += [
-            '##FORMAT=<ID=GP,Number=G,Type=Float,Description="Posterior probability of each genotype '
-            '(two-allele records)">',
+            '##FORMAT=<ID=GP,Number=G,Type=Float,Description="Posterior probability of each genotype, given that '
+            'the sample is not an outlier (two-allele records)">',
             '##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Phred-scaled likelihood of each genotype, before the '
             'prior (two-allele records)">',
         ]
-    if vcf_type != VCF_TARGET:
-        lines.append(
-            '##FORMAT=<ID=MPC,Number=1,Type=Float,Description="Lowest marginal posterior probability among the called '
-            f"dosages of {multiallelic_scope}. Each allele's dosage is estimated separately, so this is an upper bound "
-            'on the probability that the whole genotype is right, not an estimate of it">'
-        )
     columns = ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT"]
     lines.append("\t".join(columns + list(sample_names)))
     return lines
@@ -3090,6 +2828,39 @@ def vcf_header(
 # ---------------------------------------------------------------------------
 
 
+def sort_vcf_by_position(path: Path, chromosomes: Sequence[str]) -> None:
+    """Put the records of a finished VCF in the order of the genome: ``chromosomes`` as listed, then position.
+
+    The file is not read into memory.  One pass notes where each record
+    starts and how long it is (32 bytes a record), and the records are then
+    copied in order to a new file that takes the place of the old one.
+    Records at the same position keep the order they were written in.
+    """
+    rank_of = {name.encode(): rank for rank, name in enumerate(chromosomes)}
+    ranks, positions, starts, lengths = (array.array("q") for _ in range(4))
+    header_end = 0
+    with path.open("rb") as handle:
+        start = 0
+        for line in handle:
+            if line.startswith(b"#"):
+                header_end = start + len(line)
+            else:
+                chromosome, position, _ = line.split(b"\t", 2)
+                ranks.append(rank_of[chromosome])
+                positions.append(int(position))
+                starts.append(start)
+                lengths.append(len(line))
+            start += len(line)
+    order = np.lexsort((np.frombuffer(positions, dtype=np.int64), np.frombuffer(ranks, dtype=np.int64)))
+    in_order = path.with_name(path.name + ".sorting")
+    with path.open("rb") as handle, in_order.open("wb") as sorted_handle:
+        sorted_handle.write(handle.read(header_end))
+        for record in order.tolist():
+            handle.seek(starts[record])
+            sorted_handle.write(handle.read(lengths[record]))
+    os.replace(in_order, path)
+
+
 def _fraction(value: str) -> float:
     parsed = float(value)
     if not 0 <= parsed <= 1:
@@ -3097,384 +2868,25 @@ def _fraction(value: str) -> float:
     return parsed
 
 
-def _positive_float(value: str) -> float:
-    parsed = float(value)
-    if parsed <= 0:
-        raise argparse.ArgumentTypeError("must be greater than 0")
-    return parsed
-
-
-AUTO = "auto"
-
-
-def _number_or_auto(parse):
-    """An argparse type that accepts ``auto`` or whatever ``parse`` accepts."""
-    def parse_value(value: str):
-        return AUTO if value.strip().lower() == AUTO else parse(value)
-
-    return parse_value
-
-
-def target_depths_by_marker(
-    tasks: Sequence[MarkerTask], sample_count: int
-) -> Tuple[List[str], List[List[List[int]]]]:
-    """Reference-type and alternate-type read counts of every marker that has an alternate row.
-
-    Returns the markers' IDs and their counts, ``[marker][sample][allele]``.
-    These are the counts the target records are called from; the read-model
-    estimate and the search for like samples use them because every marker
-    has them, whatever VCF types were asked for.
-    """
-    marker_ids, depths_by_marker = [], []
-    for task in tasks:
-        rows = [row for row in task.rows if row.sequence]
-        if not any(row.category in ALTERNATE_CATEGORIES for row in rows):
-            continue
-        counts_by_row, _ = _without_negative_cells(rows)
-        marker_ids.append(task.clone_id)
-        depths_by_marker.append(target_allele_depths(rows, counts_by_row, sample_count)[0])
-    return marker_ids, depths_by_marker
-
-
-@dataclasses.dataclass
-class ReadModelChoice:
-    """The overdispersion and background-read rate a run uses, and where each came from.
-
-    ``overdispersion_estimated`` and ``background_rate_estimated`` are False
-    when the value was given on the command line, and also when the estimate
-    could not be used and the fallback value took its place.  The two reports
-    go into the QC JSON.
-
-    ``without_bias`` is set when the settings can leave a record without the
-    bias fitted to it and the read model is estimated: the read model for
-    such records, estimated without a bias.  The values of this object are
-    then for the records called with their bias.
-    """
-
-    overdispersion: float
-    background_rate: float
-    overdispersion_estimated: bool
-    background_rate_estimated: bool
-    overdispersion_report: Dict[str, object]
-    background_report: Dict[str, object]
-    without_bias: Optional["ReadModelChoice"] = None
-
-
-def _read_model_from_estimate(
-    estimate: ReadModelEstimate, requested_overdispersion, requested_background_rate, used_for: Optional[str] = ""
-) -> ReadModelChoice:
-    """The read model a run takes from an estimate, with its reports for the QC JSON.
-
-    A value given on the command line is kept.  A value that could not be
-    estimated is replaced by its fallback: both when the table is too small,
-    and the overdispersion also when its estimate is the lowest value tried.
-    What is used is said on stderr, followed by ``used_for`` when the run has
-    two read models, and nothing is said when ``used_for`` is None.
-    """
-    def say(message: str) -> None:
-        if used_for is not None:
-            print(message + (f", {used_for}" if used_for else ""), file=sys.stderr)
-
-    overdispersion_report: Dict[str, object] = {"requested": requested_overdispersion}
-    background_report: Dict[str, object] = {"requested": requested_background_rate}
-    overdispersion_estimate = estimate.overdispersion_estimate
-    too_small = overdispersion_estimate.value is None
-
-    background_rate = requested_background_rate
-    background_rate_estimated = requested_background_rate == AUTO and not too_small
-    if requested_background_rate == AUTO:
-        background_report["estimate"] = estimate.background_rate if background_rate_estimated else None
-        background_report["by_rate"] = (
-            {
-                format(rate, "g"): {"overdispersion": value, "log_likelihood": round(total, 3)}
-                for rate, (value, total) in estimate.by_background_rate.items()
-            }
-            if background_rate_estimated
-            else {}
-        )
-        background_rate = estimate.background_rate if background_rate_estimated else FALLBACK_BACKGROUND_RATE
-        at_end = background_rate_estimated and background_rate in (
-            min(BACKGROUND_RATE_GRID), max(BACKGROUND_RATE_GRID)
-        )
-        say(
-            f"{'Estimated' if background_rate_estimated else 'Using'} background-read rate: {background_rate:g}"
-            + (" (the end of the range tried)" if at_end else "")
-        )
-    background_report["used"] = background_rate
-
-    overdispersion = requested_overdispersion
-    overdispersion_estimated = False
-    if requested_overdispersion == AUTO:
-        overdispersion_report.update(
-            estimate=overdispersion_estimate.value,
-            markers_used=overdispersion_estimate.markers_used,
-            markers=sorted(overdispersion_estimate.marker_ids),
-            cells_with_reads=overdispersion_estimate.cells_with_reads,
-            values_visited=overdispersion_estimate.values_visited,
-            at_limit=overdispersion_estimate.at_limit,
-            log_likelihood_by_value={
-                format(value, "g"): round(total, 3)
-                for value, total in overdispersion_estimate.log_likelihood_by_value.items()
-            },
-        )
-        if too_small:
-            overdispersion = FALLBACK_OVERDISPERSION
-            say(f"Using overdispersion: {overdispersion:g}")
-        elif overdispersion_estimate.at_limit == "lowest":
-            overdispersion = FALLBACK_OVERDISPERSION
-            say(
-                f"warning: the overdispersion estimate is the lowest value tried ({overdispersion_estimate.value:g}), "
-                "as it is when no sample is heterozygous (inbred lines) and the reads show no scatter to measure. "
-                f"Using {overdispersion:g}; set --overdispersion to a number to choose it yourself."
-            )
-        else:
-            overdispersion = float(overdispersion_estimate.value)
-            overdispersion_estimated = True
-            limit_note = ""
-            if overdispersion_estimate.at_limit == "highest":
-                limit_note = (
-                    "; this is the highest value tried, so the counts scatter no more than random sampling of reads"
-                )
-            say(
-                f"Estimated overdispersion: {overdispersion:g} "
-                f"(from {overdispersion_estimate.markers_used:,} markers{limit_note})"
-            )
-    overdispersion_report["used"] = overdispersion
-    return ReadModelChoice(
-        overdispersion, background_rate, overdispersion_estimated, background_rate_estimated, overdispersion_report,
-        background_report,
-    )
-
-
-def choose_read_model(
-    depths_by_marker: Sequence[Sequence[Sequence[int]]],
-    ploidies: Sequence[int],
-    settings: ModelSettings,
-    requested_overdispersion,
-    requested_background_rate,
-    parallel_map=map,
-    marker_ids: Optional[Sequence[str]] = None,
-) -> ReadModelChoice:
-    """Settle the overdispersion and the background-read rate of a run.
-
-    ``requested_overdispersion`` and ``requested_background_rate`` are
-    numbers or ``auto``.  Whatever is ``auto`` is estimated from each
-    marker's reference-type and alternate-type read counts,
-    ``depths_by_marker`` (``estimate_read_model``), on markers chosen by
-    their ``marker_ids``.
-
-    The estimate is made with the free-weights prior whatever prior the run
-    uses, because the estimate is only as good as the genotype proportions
-    it assumes: with Hardy-Weinberg proportions it was badly off for
-    samples from two subpopulations, and with those or the ``norm`` prior,
-    neither of which can describe an excess of homozygotes, it failed for
-    inbred samples.  An overdispersion that cannot be estimated falls back
-    to ``FALLBACK_OVERDISPERSION``: when the table is too small, and when the
-    best value is the lowest one tried, which is what a table without
-    heterozygous samples and without stray reads gives, since it has no
-    scatter to measure.
-
-    With an allelic bias there are two estimates.  The first is made without
-    a bias, as for a run that fits none.  The second fits every record's bias
-    and keeps it, and its search starts from the first: started from
-    polyRAD's value it stopped at an overdispersion of 10 on a simulated
-    hexaploid table whose counts are far more probable at 20, with or without
-    a bias, because a bias and dosage weights fitted at one overdispersion
-    make that value look best.  The second estimate is the read model of the
-    records called with their bias.  Where the settings can leave a record
-    without its bias (``min_bias_gain``, ``reject_bias_at_limit``), the
-    first is the read model of the records called without one, so that such
-    a record is called exactly as a run without a bias calls it
-    (docs/DEVELOPMENT.md).
-    """
-    if AUTO not in (requested_overdispersion, requested_background_rate):
-        return ReadModelChoice(
-            requested_overdispersion, requested_background_rate, False, False,
-            {"requested": requested_overdispersion, "used": requested_overdispersion},
-            {"requested": requested_background_rate, "used": requested_background_rate},
-        )
-
-    background_rates = BACKGROUND_RATE_GRID if requested_background_rate == AUTO else (requested_background_rate,)
-    overdispersions = OVERDISPERSION_GRID if requested_overdispersion == AUTO else (requested_overdispersion,)
-    estimate_settings = dataclasses.replace(
-        settings, prior=PRIOR_FREE, selfing_rate=0.0, min_bias_gain=0.0, reject_bias_at_limit=False,
-        read_model_without_bias=None,
-    )
-    estimate_without_bias = estimate_read_model(
-        depths_by_marker, ploidies, dataclasses.replace(estimate_settings, fit_allele_bias=False), background_rates,
-        overdispersions, parallel_map, marker_ids=marker_ids,
-    )
-    baseline = estimate_without_bias.overdispersion_estimate
-    if baseline.value is None:
-        print(
-            f"note: too few read counts to estimate the read model ({baseline.cells_with_reads:,} "
-            f"sample-by-marker cells with reads; {OVERDISPERSION_MIN_CELLS} needed).",
-            file=sys.stderr,
-        )
-    if not settings.fit_allele_bias:
-        return _read_model_from_estimate(estimate_without_bias, requested_overdispersion, requested_background_rate)
-
-    some_records_without_bias = settings.min_bias_gain > 0 or settings.reject_bias_at_limit
-    without_bias = _read_model_from_estimate(
-        estimate_without_bias, requested_overdispersion, requested_background_rate,
-        used_for="for records called without a bias" if some_records_without_bias else None,
-    )
-    starts = {}
-    if baseline.value is not None:
-        starts = dict(
-            start_background_rate=estimate_without_bias.background_rate, start_overdispersion=baseline.value
-        )
-    with_bias = _read_model_from_estimate(
-        estimate_read_model(
-            depths_by_marker, ploidies, estimate_settings, background_rates, overdispersions, parallel_map,
-            marker_ids=marker_ids, **starts
-        ),
-        requested_overdispersion, requested_background_rate,
-        used_for="for records called with their bias" if some_records_without_bias else "",
-    )
-    # The estimate without a bias is reported beside the one with it; its "used" is null when
-    # no record is called with it.
-    for report, baseline_report in (
-        (with_bias.overdispersion_report, without_bias.overdispersion_report),
-        (with_bias.background_report, without_bias.background_report),
-    ):
-        if report["requested"] == AUTO:
-            report["without_bias"] = {
-                key: value if key != "used" or some_records_without_bias else None
-                for key, value in baseline_report.items() if key != "requested"
-            }
-    if some_records_without_bias:
-        with_bias.without_bias = without_bias
-    return with_bias
-
-
-def _background_rate(value: str) -> float:
-    parsed = float(value)
-    if not 0 <= parsed < 0.5:
-        raise argparse.ArgumentTypeError("must be at least 0 and below 0.5")
-    return parsed
-
-
-def write_vcfs(
-    prefix: str,
-    vcf_types: Sequence[str],
-    sample_names: Sequence[str],
-    contigs: Sequence[Tuple[str, int]],
-    options: CallOptions,
-    outputs: Sequence[MarkerOutput],
-) -> Dict[str, Path]:
-    """Write one VCF per requested type; return each type's path."""
-    written = {}
-    for vcf_type in vcf_types:
-        vcf_path = Path(prefix + VCF_FILE_SUFFIX[vcf_type])
-        with vcf_path.open("w") as handle:
-            for line in vcf_header(vcf_type, sample_names, contigs, options):
-                handle.write(line + "\n")
-            for output in outputs:
-                for line in output.lines[vcf_type]:
-                    handle.write(line + "\n")
-        written[vcf_type] = vcf_path
-    return written
-
-
-def write_haplotype_allele_table(prefix: str, outputs: Sequence[MarkerOutput]) -> Path:
-    """Write the table that ties each allele number of the haplotype VCF to the MADC rows it was counted from."""
-    alleles_path = Path(prefix + ".haplotypes.alleles.csv")
-    with alleles_path.open("w", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(["CloneID", "AlleleIndex", "AlleleIDs", "AlleleSequence", "TotalReads"])
-        for output in outputs:
-            for allele_index, allele_ids, sequence, total_reads in output.haplotype_alleles:
-                writer.writerow([output.clone_id, allele_index, allele_ids, sequence, total_reads])
-    return alleles_path
-
-
-def write_bias_table(prefix: str, outputs: Sequence[MarkerOutput]) -> Tuple[Optional[Path], Dict[str, object]]:
-    """Write the fitted allelic biases, one row per record; return the path and a summary for the QC JSON.
-
-    Nothing is written, and the summary is empty, when no bias was fitted.
-    The summary counts the records called without their fitted bias by
-    reason, and names those whose bias was rejected for ending at a limit of
-    the search.
-    """
-    bias_rows = [(output.clone_id, row) for output in outputs for row in output.bias_rows]
-    if not bias_rows:
-        return None, {}
-    bias_path = Path(prefix + ".bias.csv")
-    with bias_path.open("w", newline="") as handle:
-        writer = csv.writer(handle)
-        writer.writerow(
-            ["CloneID", "Position", "RecordID", "Bias", "LogLikelihood", "Gain", "Used", "Rejected", "BestStart",
-             "Fits", "Converged", "AtLimit"]
-        )
-        for clone_id, row in bias_rows:
-            writer.writerow(
-                [clone_id, row.position, row.record_id, _decimal(row.bias), _decimal(row.objective, 3),
-                 _decimal(row.gain, 3), int(row.rejection is None), row.rejection or "", _decimal(row.best_start),
-                 row.fits, int(row.converged), int(row.at_limit)]
-            )
-    biases = sorted(row.bias for _, row in bias_rows)
-    summary = {
-        "records_fitted": len(biases),
-        "records_called_with_the_bias": sum(1 for _, row in bias_rows if row.rejection is None),
-        "records_called_without_it": {
-            reason: sum(1 for _, row in bias_rows if row.rejection == reason)
-            for reason in (BIAS_REJECTED_FOR_GAIN, BIAS_REJECTED_AT_LIMIT)
-        },
-        "rejected_at_search_limit": [
-            f"{clone_id}:{row.position}" for clone_id, row in bias_rows if row.rejection == BIAS_REJECTED_AT_LIMIT
-        ],
-        "median": round(biases[len(biases) // 2], 4),
-        "outside_0.8_to_1.25": sum(1 for bias in biases if not 0.8 <= bias <= 1.25),
-        "outside_0.67_to_1.5": sum(1 for bias in biases if not 2 / 3 <= bias <= 1.5),
-        "at_search_limit": sum(1 for _, row in bias_rows if row.at_limit),
-        "not_converged": sum(1 for _, row in bias_rows if not row.converged),
-    }
-    return bias_path, summary
-
-
-def _warn_about_biases_at_limit(bias_summary: Dict[str, object]) -> None:
-    """Say on stderr when fitted biases ended at a limit of the search (``write_bias_table``'s summary)."""
-    fitted = bias_summary.get("records_fitted", 0)
-    at_limit = bias_summary.get("at_search_limit", 0)
-    if not at_limit:
-        return
-    rejected = bias_summary["records_called_without_it"][BIAS_REJECTED_AT_LIMIT]
-    not_used = (
-        f" The {rejected:,} that gained enough to be used were not used: those records were called without a "
-        "bias, are marked in the bias table and are listed in the QC JSON."
-        if rejected else ""
-    )
-    if at_limit >= BIAS_AT_LIMIT_WARNING_SHARE * fitted:
-        print(
-            f"warning: {at_limit:,} of {fitted:,} fitted biases ended at a limit of the search.{not_used} Samples "
-            "with few heterozygotes give this, as inbred lines do, and a bias has nothing to correct in them: call "
-            "them with --allele-bias off, and with --selfing-rate if they are inbred",
-            file=sys.stderr,
-        )
-    elif rejected:
-        print(
-            f"warning: the fitted bias of {rejected:,} of {fitted:,} records ended at a limit of the search and "
-            "was not used; those records were called without a bias. They are marked in the bias table and "
-            "listed in the QC JSON; --allele-bias fit uses such a bias",
-            file=sys.stderr,
-        )
+def batches(items: Iterable, size: int) -> Iterator[List]:
+    """The items in lists of ``size``; the last may be shorter."""
+    items = iter(items)
+    while True:
+        batch = list(itertools.islice(items, size))
+        if not batch:
+            return
+        yield batch
 
 
 def run_call(args: argparse.Namespace) -> int:
-    """Call genotypes from a MADC and write the requested VCFs (see the module docstring)."""
+    """Call genotypes from a MADC in two passes and write the requested VCFs (see the module docstring)."""
     madc = Path(args.madc)
     if not madc.is_file():
         raise MadcError(f"MADC not found: {madc}")
     started = time.time()
     vcf_types = tuple(vcf_type for vcf_type in VCF_TYPES if vcf_type in args.vcf)
-    if args.selfing_rate > 0 and args.prior != PRIOR_HWE:
-        raise MadcError("--selfing-rate applies to --prior hwe only")
-    if args.allele_bias != "off" and args.prior == PRIOR_STRUCTURE:
-        raise MadcError(f"--allele-bias {args.allele_bias} cannot be combined with --prior structure")
-
-    sample_names, rows_by_marker, count_overflow = read_count_table(madc)
-    has_variants = any(row.variants is not None for rows in rows_by_marker.values() for row in rows)
+    layout = madc_layout(madc)
+    sample_names = layout.sample_names
     ploidy_by_sample = read_ploidy_table(Path(args.ploidy_file)) if args.ploidy_file else {}
     ploidies = [ploidy_by_sample.get(name, args.ploidy) for name in sample_names]
     samples_not_in_madc = sorted(set(ploidy_by_sample) - set(sample_names))
@@ -3484,124 +2896,81 @@ def run_call(args: argparse.Namespace) -> int:
             f"(first: {samples_not_in_madc[0]})",
             file=sys.stderr,
         )
-
-    if 0 < args.selfing_rate < 1 and any(ploidy % 2 for ploidy in ploidies):
-        print(
-            "note: --selfing-rate is not applied to samples of odd ploidy; they keep random-mating proportions",
-            file=sys.stderr,
-        )
-
-    small_ploidy_groups = sorted(
-        ploidy for ploidy, count in Counter(ploidies).items() if count < FITTED_PRIOR_MIN_SAMPLES
-    )
-    if args.prior == PRIOR_NORM and small_ploidy_groups:
-        print(
-            f"note: fewer than {FITTED_PRIOR_MIN_SAMPLES} samples have ploidy "
-            f"{', '.join(str(ploidy) for ploidy in small_ploidy_groups)}; --prior norm uses Hardy-Weinberg "
-            "proportions for them",
-            file=sys.stderr,
-        )
-
     designs = {}
     if args.reference_tags:
         designs = {locus.marker: locus for locus in load_reference_tags(Path(args.reference_tags))}
-    tasks = []
-    for clone_id, rows in rows_by_marker.items():
-        design = designs.get(clone_id)
-        if design is None:
-            tasks.append(MarkerTask(clone_id, rows))
-        else:
-            tasks.append(MarkerTask(clone_id, rows, *design_as_written(design, rows)))
+    genome_positions = read_genome_positions(Path(args.genome_positions)) if args.genome_positions else None
 
-    model = ModelSettings(
-        contamination_rate=args.contamination_rate,
-        prior=args.prior,
-        selfing_rate=args.selfing_rate,
-        fit_allele_bias=args.allele_bias != "off",
-        min_bias_gain=BIAS_AUTO_MIN_GAIN if args.allele_bias == "auto" else 0.0,
-        reject_bias_at_limit=args.allele_bias == "auto",
-        tolerance=args.tol,
-        max_iterations=args.max_iterations,
+    scan, markers = scan_madc(madc, layout, designs)
+    if not scan.marker_count:
+        raise MadcError(f"MADC has no allele rows: {madc}")
+    overflow_warning = scan.count_overflow.warning(madc)
+    if overflow_warning:
+        print(overflow_warning, file=sys.stderr)
+    learned = learn_table(scan, ploidies, args.jobs, use_neighbors=not args.no_neighbors)
+    set_learned_table(learned)
+    learned_after = time.time() - started
+    print("Model: " + model_description(learned, len(sample_names)), file=sys.stderr)
+
+    options = CallOptions(
+        vcf_types=vcf_types,
+        min_depth=args.min_dp,
+        min_genotype_quality=args.min_gq,
+        max_other_fraction=args.max_other_fraction,
+        max_outlier_probability=args.max_outlier_probability,
+        gap_band=args.max_indel_length,
+        genome_coordinates=genome_positions is not None,
     )
-    # One pool of worker processes serves the read-model estimate, the search for like
-    # samples and the calling.
-    executor = concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) if args.jobs > 1 else None
-
-    def parallel_map(function, items):
-        if executor is None or len(items) < 2:
-            return list(map(function, items))
-        return list(executor.map(function, items, chunksize=max(1, len(items) // (args.jobs * 8))))
-
-    try:
-        # The read-model estimate and the search for like samples both work on these counts.
-        needs_target_depths = AUTO in (args.overdispersion, args.background_rate) or args.prior == PRIOR_STRUCTURE
-        target_ids, target_depths = target_depths_by_marker(tasks, len(ploidies)) if needs_target_depths else ([], [])
-        read_model = choose_read_model(
-            target_depths, ploidies, model, args.overdispersion, args.background_rate, parallel_map, target_ids
-        )
-        settings = dataclasses.replace(
-            model, overdispersion=read_model.overdispersion, background_rate=read_model.background_rate,
-            read_model_without_bias=(
-                (read_model.without_bias.overdispersion, read_model.without_bias.background_rate)
-                if read_model.without_bias is not None else None
-            ),
-        )
-        structure_report: Dict[str, object] = {}
-        if args.prior == PRIOR_STRUCTURE:
-            choice = find_neighbours(target_depths, ploidies, settings, parallel_map)
-            settings = dataclasses.replace(settings, neighbours=choice.neighbours)
-            structure_report = {
-                "neighbours_per_sample": choice.neighbours_per_sample,
-                "markers_compared": choice.markers_used,
-                "prediction_error_by_neighbours": {
-                    str(count): round(error, 6) for count, error in choice.error_by_count.items()
-                },
-                "reason_none_used": choice.reason,
-            }
-            if choice.neighbours_per_sample:
-                print(
-                    f"Structure prior: each sample's allele frequencies are taken from the "
-                    f"{choice.neighbours_per_sample} samples most like it "
-                    f"(compared on {choice.markers_used:,} markers)",
-                    file=sys.stderr,
-                )
-            else:
-                print(
-                    f"note: --prior structure uses Hardy-Weinberg proportions for the whole table: {choice.reason}",
-                    file=sys.stderr,
-                )
-        del target_depths
-        options = CallOptions(
-            settings=settings,
-            vcf_types=vcf_types,
-            min_depth=args.min_dp,
-            min_genotype_quality=args.min_gq,
-            min_marginal_posterior=args.min_marginal_posterior,
-            max_other_fraction=args.max_other_fraction,
-            gap_band=args.max_indel_length,
-            overdispersion_estimated=read_model.overdispersion_estimated,
-            background_rate_estimated=read_model.background_rate_estimated,
-        )
-        outputs = parallel_map(functools.partial(process_marker, ploidies=ploidies, options=options), tasks)
-    finally:
-        if executor is not None:
-            executor.shutdown()
-
-    contigs = [(output.clone_id, output.tag_length) for output in outputs if output.tag_length]
-    tallies: Counter = Counter()
-    for output in outputs:
-        tallies.update(output.tallies)
-
+    contigs: Sequence[Tuple[str, Optional[int]]] = scan.contigs
+    if genome_positions is not None:
+        # Chromosomes in the order the table first names them.
+        contigs = [(name, None) for name in dict.fromkeys(place.chromosome for place in genome_positions.values())]
     prefix = str(args.output_prefix)
     Path(prefix).parent.mkdir(parents=True, exist_ok=True)
-    written = write_vcfs(prefix, vcf_types, sample_names, contigs, options, outputs)
-    alleles_path = write_haplotype_allele_table(prefix, outputs) if VCF_HAPLOTYPE in vcf_types else None
-    bias_path, bias_summary = write_bias_table(prefix, outputs)
+    paths = {vcf_type: Path(prefix + VCF_FILE_SUFFIX[vcf_type]) for vcf_type in vcf_types}
+    alleles_path = Path(prefix + ".haplotypes.alleles.csv") if VCF_HAPLOTYPE in vcf_types else None
+    tallies: Counter = Counter()
+    process = functools.partial(process_marker, ploidies=ploidies, options=options)
+    tasks = (
+        MarkerTask(
+            clone_id, rows, *design_tags(designs.get(clone_id), rows),
+            genome_position=genome_positions.get(clone_id) if genome_positions else None,
+        )
+        for clone_id, rows in markers()
+    )
+    pool = Pool(args.jobs, initializer=set_learned_table, initargs=(learned,)) if args.jobs > 1 else None
+    handles = {vcf_type: path.open("w", encoding="utf-8") for vcf_type, path in paths.items()}
+    alleles_handle = alleles_path.open("w", newline="", encoding="utf-8") if alleles_path else None
+    try:
+        for vcf_type, handle in handles.items():
+            handle.write("\n".join(vcf_header(vcf_type, sample_names, contigs, options, learned)) + "\n")
+        if alleles_handle:
+            allele_table = csv.writer(alleles_handle)
+            allele_table.writerow(["CloneID", "AlleleIndex", "AlleleIDs", "AlleleSequence", "TotalReads"])
+        # A batch is called and written before the next is read, so memory does not grow with the markers.
+        for batch in batches(tasks, MARKERS_PER_WORKER_IN_A_BATCH * args.jobs):
+            outputs = pool.map(process, batch, chunksize=4) if pool else map(process, batch)
+            for output in outputs:
+                tallies.update(output.tallies)
+                for vcf_type, handle in handles.items():
+                    handle.writelines(line + "\n" for line in output.lines[vcf_type])
+                for entry in output.haplotype_alleles:
+                    allele_table.writerow([output.clone_id, *entry])
+    finally:
+        if pool:
+            pool.terminate()
+        for handle in list(handles.values()) + ([alleles_handle] if alleles_handle else []):
+            handle.close()
+    if genome_positions is not None:
+        # Markers come in the order of the MADC, which need not be that of the genome.
+        for path in paths.values():
+            sort_vcf_by_position(path, [name for name, _ in contigs])
 
     per_type = {
         vcf_type: {name: count for (group, name), count in sorted(tallies.items()) if group == vcf_type}
         for vcf_type in vcf_types
     }
+    model = learned.model
     qc_path = Path(args.qc_output) if args.qc_output else Path(prefix + ".qc.json")
     qc = {
         "pipeline": "MADCATS",
@@ -3611,54 +2980,47 @@ def run_call(args: argparse.Namespace) -> int:
         "inputs": {
             "madc": str(madc.resolve()),
             "reference_tags": str(Path(args.reference_tags).resolve()) if args.reference_tags else None,
+            "genome_positions": str(Path(args.genome_positions).resolve()) if args.genome_positions else None,
             "ploidy_file": str(Path(args.ploidy_file).resolve()) if args.ploidy_file else None,
         },
         "parameters": {
             "vcf": list(vcf_types),
             "ploidy": args.ploidy,
-            "prior": args.prior,
-            "selfing_rate": args.selfing_rate,
-            "allele_bias": args.allele_bias,
-            "overdispersion": args.overdispersion,
-            "contamination_rate": args.contamination_rate,
-            "background_rate": args.background_rate,
-            "tol": args.tol,
-            "max_iterations": args.max_iterations,
+            "no_neighbors": args.no_neighbors,
             "min_dp": args.min_dp,
             "min_gq": args.min_gq,
-            "min_marginal_posterior": args.min_marginal_posterior,
             "max_other_fraction": args.max_other_fraction,
+            "max_outlier_probability": args.max_outlier_probability,
             "max_indel_length": args.max_indel_length,
             "jobs": args.jobs,
         },
-        "model": model_description(
-            options.settings, options.overdispersion_estimated, options.background_rate_estimated
-        ),
-        "overdispersion": read_model.overdispersion_report,
-        "background_rate": read_model.background_report,
-        "structure_prior": structure_report,
-        "coordinates": "marker-local",
+        "model": model_description(learned, len(sample_names)),
+        "learned": {
+            "from_this_table": model is not DEFAULT_MODEL,
+            "markers_learned_from": len(scan.learning_depths),
+            "overdispersion": round(model.overdispersion, 4),
+            "background_rate": model.background_rate,
+            "log_bias_sd": model.log_bias_sd,
+            "typical_inbreeding": model.inbreeding_prior.center,
+            "inbreeding_width": model.inbreeding_prior.width,
+            "samples_with_neighbors": learned.samples_with_neighbors,
+        },
+        "coordinates": "genome" if genome_positions is not None else "marker-local",
         "samples": {
             "count": len(sample_names),
             "by_ploidy": {str(ploidy): count for ploidy, count in sorted(Counter(ploidies).items())},
             "ploidy_file_samples_not_in_madc": len(samples_not_in_madc),
-            "ploidies_using_hwe_under_norm_prior": small_ploidy_groups if args.prior == PRIOR_NORM else [],
         },
         "markers": {
-            "in_madc": len(tasks),
-            "with_reference_tags": sum(1 for task in tasks if task.design_ref_tag),
+            "in_madc": scan.marker_count,
+            "with_reference_tags": scan.markers_with_reference_tags,
+            "rows_together": scan.rows_together,
             **{name: count for (group, name), count in sorted(tallies.items()) if group == "markers"},
         },
-        "count_overflow": count_overflow,
-        "vcfs": {
-            vcf_type: {"path": str(written[vcf_type]), **per_type[vcf_type]} for vcf_type in vcf_types
-        },
-        "allele_bias": bias_summary,
-        "outputs": {
-            "haplotype_alleles": str(alleles_path) if alleles_path else None,
-            "bias_table": str(bias_path) if bias_path else None,
-        },
-        "elapsed_seconds": round(time.time() - started, 1),
+        "count_overflow": scan.count_overflow.summary(),
+        "vcfs": {vcf_type: {"path": str(paths[vcf_type]), **per_type[vcf_type]} for vcf_type in vcf_types},
+        "outputs": {"haplotype_alleles": str(alleles_path) if alleles_path else None},
+        "seconds": {"reading_and_learning": round(learned_after, 1), "total": round(time.time() - started, 1)},
     }
     _write_json(qc_path, qc)
 
@@ -3668,7 +3030,7 @@ def run_call(args: argparse.Namespace) -> int:
         called = counts.get("genotypes_called", 0)
         share = called / genotypes if genotypes else 0.0
         print(
-            f"{written[vcf_type]}: {counts.get('records', 0):,} records, {called:,} of {genotypes:,} genotypes "
+            f"{paths[vcf_type]}: {counts.get('records', 0):,} records, {called:,} of {genotypes:,} genotypes "
             f"called ({share:.1%})",
             file=sys.stderr,
         )
@@ -3686,7 +3048,7 @@ def run_call(args: argparse.Namespace) -> int:
                 "their reads are in XD"
                 + (
                     ""
-                    if has_variants
+                    if scan.has_variants
                     else ". The MADC has no Variants column, which call needs to read such rows: call a table "
                     "written with generate --remove-primers on with its Variants column"
                 ),
@@ -3699,13 +3061,19 @@ def run_call(args: argparse.Namespace) -> int:
                 "were not read; their reads are in XD. Call the table with the madcats version that wrote it",
                 file=sys.stderr,
             )
-        if counts.get("records_not_converged"):
-            print(
-                f"  {counts['records_not_converged']:,} records reached --max-iterations before their allele "
-                "frequencies settled",
-                file=sys.stderr,
-            )
-    _warn_about_biases_at_limit(bias_summary)
+    without_position = tallies.get(("markers", "skipped_no_genome_position"), 0)
+    if without_position:
+        print(
+            f"{without_position:,} markers are not in {args.genome_positions} and have no records",
+            file=sys.stderr,
+        )
+    not_placed = tallies.get(("markers", "skipped_not_placed_without_a_target"), 0)
+    if not_placed:
+        print(
+            f"{not_placed:,} markers have no records because their target could not be identified, and the "
+            "position given is that of the target; give --reference-tags if you have them",
+            file=sys.stderr,
+        )
     print(f"Wrote QC to {qc_path}", file=sys.stderr)
     return 0
 
@@ -3716,9 +3084,11 @@ def add_call_command(subparsers) -> None:
         help="call genotypes from a MADC and write target, all-variant or haplotype VCFs",
         description=(
             "Estimate each sample's genotype from the read counts in a MADC and write one VCF for each record "
-            "type chosen with --vcf. Ploidy can differ between samples. The model is adapted from polyRAD "
-            "(beta-binomial likelihood, Hardy-Weinberg prior) and updog (allelic bias, read-error term, norm "
-            "prior). Coordinates are marker-local: CHROM is the marker and POS a position on its Ref tag."
+            "type chosen with --vcf. Ploidy can differ between samples and is the only thing to tell the "
+            "model: the overdispersion, the background-read rate, the allelic bias, the inbreeding and each "
+            "sample's most similar samples are learned from the table. Coordinates are marker-local (CHROM is "
+            "the marker and POS a position on its Ref tag) unless --genome-positions gives each marker's place "
+            "on a genome."
         ),
     )
 
@@ -3737,8 +3107,7 @@ def add_call_command(subparsers) -> None:
         metavar="PREFIX",
         help=(
             "path prefix of the outputs: PREFIX.targets.vcf, PREFIX.all.vcf and PREFIX.haplotypes.vcf (with "
-            "PREFIX.haplotypes.alleles.csv) as chosen by --vcf, PREFIX.bias.csv when an allelic bias is "
-            "fitted, and PREFIX.qc.json"
+            "PREFIX.haplotypes.alleles.csv) as chosen by --vcf, and PREFIX.qc.json"
         ),
     )
     files.add_argument(
@@ -3773,85 +3142,31 @@ def add_call_command(subparsers) -> None:
         ),
     )
     panel.add_argument(
+        "--genome-positions",
+        help=(
+            "table with the columns CloneID, Chrom, Pos and Strand, tab- or comma-separated: for each marker the "
+            "chromosome and 1-based position of its target (the base of a substitution; the base before an "
+            "insertion or deletion, in its leftmost place) and + or - for the strand its tags are on. The VCFs "
+            "are then written in "
+            "genome coordinates, with the alleles of a marker on the - strand reverse-complemented, and a marker "
+            "that is not in the table gets no record. Records are sorted by chromosome, in the order the table "
+            "first names them, and position. Without the table CHROM is the marker and POS a position on its "
+            "Ref tag"
+        ),
+    )
+    panel.add_argument(
         "--max-indel-length", type=nonnegative_int, default=GAP_BAND_DEFAULT,
         help=(
             "widest insertion or deletion considered when a row is compared with the Ref tag; use the value "
             f"given to generate (default: {GAP_BAND_DEFAULT})"
         ),
     )
-
-    model = calling.add_argument_group("model")
-    model.add_argument(
-        "--prior",
-        choices=PRIOR_CHOICES,
-        default=PRIOR_HWE,
+    panel.add_argument(
+        "--no-neighbors", action="store_true",
         help=(
-            "genotype prior: uniform (every dosage equally probable), hwe (Hardy-Weinberg proportions at "
-            "allele frequencies estimated from all samples; assumes random mating and polysomic inheritance), "
-            "norm (a normal shape over the dosages, fitted per record and ploidy as in updog; does not assume "
-            "random mating) or structure (Hardy-Weinberg proportions at each sample's own allele frequencies, "
-            "estimated from the samples most like it; for subpopulations, clines and families) "
-            f"(default: {PRIOR_HWE})"
-        ),
-    )
-    model.add_argument(
-        "--selfing-rate", type=_fraction, default=0.0,
-        help=(
-            "with --prior hwe, the share of individuals that come from self-fertilisation, from 0 (random "
-            "mating) to 1 (fully inbred lines); it moves prior probability from the intermediate dosages to "
-            "the two homozygous ones (default: 0)"
-        ),
-    )
-    model.add_argument(
-        "--allele-bias",
-        choices=("off", "fit", "auto"),
-        default="off",
-        help=(
-            "allelic bias, where one allele yields more reads per copy than the other: off (none assumed), fit "
-            "(estimated for every record with two alleles, as in updog, and used) or auto (estimated the same "
-            f"way, but used only for records where it raises the log-likelihood by {BIAS_AUTO_MIN_GAIN:g} or "
-            "more and does not end at a limit of the search; the rest are called without it). fit and auto "
-            "take several times as long and cannot be combined with --prior structure (default: off)"
-        ),
-    )
-    model.add_argument(
-        "--overdispersion", type=_number_or_auto(_positive_float), default=AUTO,
-        help=(
-            "beta-binomial overdispersion parameter, as in polyRAD: lower values allow read fractions to stray "
-            "further from the expected fraction. 'auto' estimates it from the read counts by maximum "
-            f"likelihood, and uses {FALLBACK_OVERDISPERSION:g} when it cannot; or give a number "
-            f"(default: {AUTO})"
-        ),
-    )
-    model.add_argument(
-        "--background-rate", type=_number_or_auto(_background_rate), default=AUTO,
-        help=(
-            "probability that a read shows one allele although it came from another: sequencing and "
-            "amplification errors, index hopping and contamination together. 'auto' estimates it from the read "
-            f"counts along with the overdispersion, and uses {FALLBACK_BACKGROUND_RATE:g} when it cannot; or give "
-            f"a number (default: {AUTO})"
-        ),
-    )
-    model.add_argument(
-        "--contamination-rate", type=proper_fraction, default=0.0,
-        help=(
-            "polyRAD's contamination term: the expected share of a sample's reads that come from other "
-            "samples. --background-rate already covers such reads, so this is 0 unless set; polyRAD's own "
-            f"default is {POLYRAD_CONTAMINATION_RATE:g} (default: 0)"
-        ),
-    )
-    model.add_argument(
-        "--tol", type=_positive_float, default=DEFAULT_TOLERANCE,
-        help=(
-            "with --prior hwe, norm or structure, stop iterating a record once its allele frequencies (and, "
-            f"with norm, its prior probabilities) change by no more than this (default: {DEFAULT_TOLERANCE:g})"
-        ),
-    )
-    model.add_argument(
-        "--max-iterations", type=positive_int, default=DEFAULT_MAX_ITERATIONS,
-        help=(
-            "with --prior hwe, norm or structure, the most iterations a record may take; with structure, in "
-            f"each of its two stages (default: {DEFAULT_MAX_ITERATIONS})"
+            "give every sample the table's allele frequencies. By default a sample in a table that mixes "
+            "families, groups or a cline takes its frequencies from the samples most like it, when its own "
+            "reads are more probable that way"
         ),
     )
 
@@ -3862,20 +3177,20 @@ def add_call_command(subparsers) -> None:
     )
     filters.add_argument(
         "--min-gq", type=nonnegative_int, default=DEFAULT_MIN_GENOTYPE_QUALITY,
-        help=f"two-allele records: lowest genotype quality, GQ (default: {DEFAULT_MIN_GENOTYPE_QUALITY})",
-    )
-    filters.add_argument(
-        "--min-marginal-posterior", type=_fraction, default=DEFAULT_MIN_MARGINAL_POSTERIOR,
-        help=(
-            "haplotype records and other records with more than two alleles: lowest MPC, the smallest "
-            f"marginal posterior among the called dosages (default: {DEFAULT_MIN_MARGINAL_POSTERIOR:g})"
-        ),
+        help=f"lowest genotype quality, GQ (default: {DEFAULT_MIN_GENOTYPE_QUALITY})",
     )
     filters.add_argument(
         "--max-other-fraction", type=_fraction, default=None,
         help=(
             "target and all records: largest share of the sample's reads that may be left out of the call, "
             "XD (default: no limit)"
+        ),
+    )
+    filters.add_argument(
+        "--max-outlier-probability", type=_fraction, default=None, metavar="P",
+        help=(
+            "largest outlier probability, OP: the probability that the sample's reads at the record fit no "
+            "genotype (default: no limit; every sample with reads gets its most probable genotype)"
         ),
     )
 

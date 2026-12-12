@@ -21,7 +21,11 @@ REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
 import madcats as mp            # noqa: E402
-import madcats_call as call     # noqa: E402
+try:
+    import madcats_call as call     # noqa: E402
+except ModuleNotFoundError:   # numpy, which only call needs
+    call = None
+NEEDS_CALL = unittest.skipUnless(call, "numpy not installed (pip install 'madcats[call]')")
 
 BAND = 10
 #          0         1         2         3         4         5         6         7         8
@@ -101,7 +105,7 @@ def haplotypes(locus, count, seed):
     """Ref and Alt haplotypes of a marker with one insertion or deletion, some with one more substitution.
 
     Half of the gaps lie within three bases of the target, where the two tags' readings tie most often;
-    inserted bases are copied from the neighbourhood half of the time, which makes repeats."""
+    inserted bases are copied from the neighborhood half of the time, which makes repeats."""
     rng = random.Random(seed)
     rows = set()
     while len(rows) < count:
@@ -231,6 +235,7 @@ class VariantsFollowTheReadingTests(unittest.TestCase):
             self.assertEqual(mp.parse_variants(text, REF, row), mp.variant_events(locus, row, BAND))
             self.assertEqual(mp.marker_type_label(locus, row, BAND), "indel")
 
+    @NEEDS_CALL
     def test_call_reads_a_deletion_without_an_anchor_from_its_first_base(self):
         locus = locus_at(30, "A")
         row = locus.alt_tag[:31] + locus.alt_tag[35:] + "ACGT"

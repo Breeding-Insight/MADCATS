@@ -145,7 +145,7 @@ def main() -> None:
         elif raw_count > 0:
             explanation = "observed_but_not_emitted_other"
         elif sum(dart_counts) == 0:
-            explanation = "catalogue_zero_not_observed"
+            explanation = "catalog_zero_not_observed"
         else:
             explanation = "positive_in_dart_not_in_assigned_exact_tags"
         output.append(

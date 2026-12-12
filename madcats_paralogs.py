@@ -16,7 +16,7 @@ runs without it.  The MADC reading helpers it shares with ``validate``
 check) stay in ``madcats``.
 
 What is minimap2's and what is this module's.  Alignment is minimap2's,
-through its Python binding mappy (MIT licence; https://github.com/lh3/minimap2):
+through its Python binding mappy (MIT license; https://github.com/lh3/minimap2):
 
     Li H (2018) Minimap2: pairwise alignment for nucleotide sequences.
         Bioinformatics 34(18):3094-3100.  doi:10.1093/bioinformatics/bty191
@@ -806,7 +806,7 @@ def filter_paralogs(
     haplotype is aligned to the genome once; each marker is located from its
     Ref row's tag, all of whose equal-best sites are kept (``place_marker``);
     every haplotype is realigned to its own marker's sites
-    (``score_at_sites``) and labelled by ``genome_label``.  Pass 2 streams the
+    (``score_at_sites``) and labeled by ``genome_label``.  Pass 2 streams the
     table again and writes the kept rows unchanged
     (``_write_filtered_table``), so a vendor MADC keeps its preamble,
     statistics and column layout, and a HapApp fixed-allele-ID MADC keeps its

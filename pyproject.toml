@@ -38,9 +38,10 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-# filter-paralogs aligns haplotypes to a reference genome with minimap2; every other command
-# needs only the standard library.
+# filter-paralogs aligns haplotypes to a reference genome with minimap2, and call does its
+# per-sample arithmetic on numpy arrays; every other command needs only the standard library.
 genome = ["mappy>=2.24"]
+call = ["numpy>=1.22"]
 
 [project.urls]
 Homepage = "https://github.com/Breeding-Insight/MADCATS"

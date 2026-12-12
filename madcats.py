@@ -61,8 +61,9 @@ cleans a finished table:
   dropped.
 - ``call`` (in ``madcats_call.py``) estimates each sample's genotype from the
   read counts of a MADC and writes VCFs of the designed targets, of every
-  base substitution in the tags, or of whole tag sequences as alleles.  The
-  model is adapted from polyRAD and ploidy is set per sample.
+  base substitution in the tags, or of whole tag sequences as alleles.
+  Ploidy is set per sample; the rest of the model is learned from the
+  table.  It is the one command that needs numpy.
 
 Pipeline stages (the ``generate`` command; see ``run_generate``):
 
@@ -249,7 +250,7 @@ PARTIAL_TAIL_DEFAULT = 9     # --min-partial-length defaults to --tag-length min
 LEADING_ANCHOR_SEARCH = 40   # --leading-anchor: the anchor must end within this many bases beyond its own length
 LEADING_ANCHOR_MISMATCHES_DEFAULT = 0  # --leading-anchor-mismatches: substitutions tolerated in the anchor
 LEADING_ANCHOR_MISMATCH_MIN_LENGTH = 12  # shortest anchor that may be matched with a substitution (fewer bases match junk by chance)
-DENOISE_LOOKUP_THRESHOLD = 2 # denoiser: look up single-substitution neighbours once centroids exceed this many per tag base
+DENOISE_LOOKUP_THRESHOLD = 2 # denoiser: look up single-substitution neighbors once centroids exceed this many per tag base
 GAP_OPEN_SCALE = 1 << 10     # annotation alignments weigh one edit this much more than one gap opening
 
 
@@ -760,7 +761,7 @@ def fewest_substitution_alignment(read: str, ref: str, band: int):
 
 
 def _three_state_alignment(read: str, ref: str, band: int, open_penalty: int, sub_penalty: int, whole: bool = False):
-    """Start-anchored, end-free banded alignment minimising ``edits * GAP_OPEN_SCALE``
+    """Start-anchored, end-free banded alignment minimizing ``edits * GAP_OPEN_SCALE``
     plus ``open_penalty`` per gap opening and ``sub_penalty`` per substitution.
     ``whole`` anchors the end as well: both sequences are used to their last base."""
     n, m = len(read), len(ref)
@@ -1201,7 +1202,7 @@ def _right_align(ops, read: str, ref: str):
 
 
 def _left_align(ops, read: str, ref: str):
-    """Shift every gap run left across matching bases (VCF-style left normalisation).
+    """Shift every gap run left across matching bases (VCF-style left normalization).
 
     Equivalent placements of an indel inside a repeat then describe it at
     one position, so the same haplotype yields the same tokens whichever
@@ -2419,7 +2420,7 @@ def detect_leading_anchor(fastqs: Sequence[Path], tag_prefixes: Set[str], sample
     file_prefixes: List[Tuple[str, int]] = []   # per file: its prefix, and the shifted reads behind it
     file_offsets: List[int] = []
     search = LEADING_ANCHOR_PREFIX + LEADING_ANCHOR_SEARCH + 20
-    # Spread the sample across the run: neighbouring files often share a
+    # Spread the sample across the run: neighboring files often share a
     # plate and part of their barcode, which must not be read as anchor.
     files = list(fastqs)
     if len(files) > LEADING_ANCHOR_FILES:
@@ -2677,7 +2678,7 @@ def same_tag_window(a: Locus, b: Locus) -> bool:
     True when their Ref tags have the same length and are IUPAC-compatible
     at every position other than the two markers' own variant positions.  That
     is what a DArTag tile looks like: tiles share a left primer (or one
-    primer extends the other), and each tile's tag carries the neighbouring
+    primer extends the other), and each tile's tag carries the neighboring
     tiles' SNPs as ambiguity codes, so every read from the amplicon fits each
     tile's tags equally well.  normalize-reads tiles excise different
     windows of their locus and never pass.
@@ -3471,7 +3472,7 @@ def denoise_counts(
     centroids: Dict[str, int] = {}
     mapping: Dict[str, str] = {}
     # At the default distance of 1 the eligible parents are the sequence's
-    # single-substitution neighbours, which are enumerated and looked up
+    # single-substitution neighbors, which are enumerated and looked up
     # rather than found by scanning every centroid: a paralogous locus can
     # carry thousands of unique sequences per sample, and the scan made the
     # pass quadratic in them.  Both paths select the same parent.
@@ -3482,10 +3483,10 @@ def denoise_counts(
             continue
         best_parent: Optional[Tuple[int, int, str]] = None
         minimum_skew = 2 ** (alpha + 1)
-        # Scanning a few centroids is cheaper than building 4L neighbours;
-        # the lookup pays off once the centroids outnumber the neighbours.
+        # Scanning a few centroids is cheaper than building 4L neighbors;
+        # the lookup pays off once the centroids outnumber the neighbors.
         if max_distance == 1 and len(centroids) > DENOISE_LOOKUP_THRESHOLD * len(sequence):
-            for parent in _substitution_neighbours(sequence):
+            for parent in _substitution_neighbors(sequence):
                 parent_abundance = centroids.get(parent)
                 if parent_abundance is None or parent_abundance < abundance * minimum_skew:
                     continue
@@ -3503,7 +3504,7 @@ def denoise_counts(
                 if parent_abundance < abundance * required_skew:
                     continue
                 # The CLOSEST parent wins, then the deepest: ranking by depth
-                # first could move a distance-1 neighbour of Alt onto a far
+                # first could move a distance-1 neighbor of Alt onto a far
                 # deeper Ref two edits away — a cross-allele dosage error.
                 candidate = (distance, -parent_abundance, parent)
                 if best_parent is None or candidate < best_parent:
@@ -3518,7 +3519,7 @@ def denoise_counts(
     return centroids, mapping
 
 
-def _substitution_neighbours(sequence: str) -> Iterator[str]:
+def _substitution_neighbors(sequence: str) -> Iterator[str]:
     """Every sequence at Hamming distance exactly 1 over A, C, G, T and N."""
     for position, base in enumerate(sequence):
         head, tail = sequence[:position], sequence[position + 1:]
@@ -3920,13 +3921,13 @@ def marker_type_label(locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFA
     """What a row carries beyond its canonical: '.', 'snp', 'indel' or 'both'.
 
     Derived from the row's Variants (variant_events, always against the Ref
-    tag): the Alt row is labelled by the design itself ('snp' for a
+    tag): the Alt row is labeled by the design itself ('snp' for a
     designed SNP, 'indel' for a designed indel), every other row by its
     events once the marker's designed events are removed, so an AltMatch of
     a designed indel that adds one SNP is 'snp' while its Variants list the
     inherited indel and the SNP.  'snp' = substitutions only, 'indel' =
     gaps only, 'both' = gaps plus substitutions, '.' = no concrete event
-    beyond the canonical (the Ref row; a row that merely realises an
+    beyond the canonical (the Ref row; a row that merely realizes an
     ambiguity code), 'unresolved' = the row's end is not read
     (row_decision), whatever the row carries before it: a gap there is
     likely but unverified.  Downstream users can keep or drop undesigned
@@ -4092,7 +4093,7 @@ def variant_events(
     Returns ``(kind, position, ref_allele, alt_allele)`` tuples in tag order:
     ``snp`` (``91, A, T``), ``ins`` and ``del`` anchored VCF-style on the
     preceding reference base (``55, C, CAAAA``; ``70, TAG, T``) and left
-    normalised, then the window geometry a fixed-length row cannot show:
+    normalized, then the window geometry a fixed-length row cannot show:
     ``clip`` (the reference bases an insertion pushed past the window, with
     their first position) and ``overhang`` (the downstream bases a deletion
     pulled in, positioned one past the tag).  The frame is always Ref, so an
@@ -5716,7 +5717,7 @@ def _normalize_learned_windows(
 
 def _predicted_full_coverage(member_cover: Mapping[Tuple[str, int, int], int], marker: str, start: int, tag_length: int) -> Optional[float]:
     """Fraction of a marker's located reads that fully cover the window at ``start``
-    (the quantity auto placement maximises), or ``None`` without observations."""
+    (the quantity auto placement maximizes), or ``None`` without observations."""
     observations = [(offset, length, count) for (m, offset, length), count in member_cover.items() if m == marker]
     total = sum(count for _, _, count in observations)
     if not total:
@@ -7348,10 +7349,34 @@ def build_parser() -> argparse.ArgumentParser:
     import madcats_paralogs  # here, not at the top: it imports this module
 
     madcats_paralogs.add_filter_paralogs_command(subparsers)
-    import madcats_call
-
-    madcats_call.add_call_command(subparsers)
+    try:
+        import madcats_call
+    except ModuleNotFoundError as error:
+        if error.name != "numpy":
+            raise
+        _add_call_command_without_numpy(subparsers)
+    else:
+        madcats_call.add_call_command(subparsers)
     return parser
+
+
+def _add_call_command_without_numpy(subparsers) -> None:
+    """A ``call`` command that says what it needs.
+
+    call is the one command that needs numpy (the ``call`` extra).  Without
+    numpy the other commands still run.
+    """
+
+    def needs_numpy(args: argparse.Namespace) -> int:
+        raise MadcError("call needs numpy, which is not installed: pip install 'madcats[call]' (or pip install numpy)")
+
+    # No character starts an option, so whatever follows "call" is accepted and the message is reached.
+    calling = subparsers.add_parser(
+        "call", help="call genotypes from a MADC (needs numpy, which is not installed)", add_help=False,
+        prefix_chars="\0",
+    )
+    calling.add_argument("arguments", nargs=argparse.REMAINDER)
+    calling.set_defaults(func=needs_numpy)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

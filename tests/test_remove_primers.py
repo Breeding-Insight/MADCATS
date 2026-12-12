@@ -15,9 +15,12 @@ import tempfile
 import unittest
 from collections import Counter, defaultdict
 from pathlib import Path
+import importlib.util
 from unittest import mock
 
 import madcats as mp
+
+HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 
 LEFT, INSERT, RIGHT = 20, 32, 18   # lengths of the three parts of an amplicon
 TAG = 60                           # so a Ref tag holds the first 8 bases of its right primer
@@ -315,7 +318,7 @@ class DescriptionTests(unittest.TestCase):
             self.assertEqual(self.events(self.REF[:12] + self.REF[15:20] + "T" + self.REF[21:], whole), "12:TAGC>T;21:A>T")
 
     def test_end_of_a_row_cut_at_its_primer_is_an_indel_and_of_any_other_row_is_not_shown(self):
-        self.assertEqual(self.events(self.REF[:-2], whole=True), "29:TAC>T")   # the last two bases, left-normalised
+        self.assertEqual(self.events(self.REF[:-2], whole=True), "29:TAC>T")   # the last two bases, left-normalized
         self.assertEqual(self.events(self.REF + "GT", whole=True), "32:A>AGT")
         self.assertEqual(self.events(self.REF[:-2]), "clip=2")
         self.assertEqual(self.events(self.REF + "GT"), "overhang=2")
@@ -577,6 +580,8 @@ class TableTests(unittest.TestCase):
             self.assertEqual((alt_row["Variants"], alt_row["MarkerType"]), (expected, "indel"))
             self.assertRegex(alt_row["Variants"], r"^\d+:[ACGT]>[ACGT]{11};clip=2$")
             self.assertIsNone(mp.events_either_way(insert, alt_insert[: TAG - LEFT], GAP_BAND))
+            if not HAS_NUMPY:
+                self.skipTest("the rest runs call: numpy not installed (pip install 'madcats[call]')")
             # call finds the designed insertion as the target, from the table alone and with the panel.
             tags = Path(directory) / "tags.csv"
             mp.write_reference_tags(tags, loci)

@@ -4,7 +4,7 @@
 
 ### Do I need a vendor MADC to run MADCATS?
 
-No. Generation uses only the FASTQs plus the assay design. You can use a vendor MADC afterwards
+No. Generation uses only the FASTQs plus the assay design. You can use a vendor MADC afterward
 with `madcats validate`, or to bootstrap a panel when the design files are private
 (`scripts/madc_to_reference_tags.py`).
 

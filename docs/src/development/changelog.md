@@ -189,7 +189,7 @@ Notable changes by version. Measurements behind each change are in the
   - `--novel-min-reads-per-sample` / `--novel-min-samples` → `--reproducible-min-reads` /
     `--reproducible-min-samples`
   - `--depth-min-reads` added
-  - `--allele-catalogue` / `--known-only` removed (now downstream HapApp responsibilities)
+  - `--allele-catalog` / `--known-only` removed (now downstream HapApp responsibilities)
 - Per-sample processing 7.1x faster through memoized assignment decisions.
 
 ## Earlier

@@ -24,7 +24,11 @@ sys.path.insert(0, str(REPO))   # the repository's modules, never an installed m
 sys.path.insert(0, str(Path(__file__).resolve().parent))   # the helpers of test_remove_primers
 
 import madcats as mp            # noqa: E402
-import madcats_call as call     # noqa: E402
+try:
+    import madcats_call as call     # noqa: E402
+except ModuleNotFoundError:   # numpy, which only call needs
+    call = None
+NEEDS_CALL = unittest.skipUnless(call, "numpy not installed (pip install 'madcats[call]')")
 
 BAND = 10
 #          0         1         2         3         4         5         6         7         8
@@ -87,7 +91,8 @@ DELETION_THEN_LATE_GAP = "GCTAAAGACAATTACATAACATACATCAGCACGAAACTTGTTGGCCCAGTGTGA
 class DecisionTests(unittest.TestCase):
     def test_the_modules_under_test_are_the_repository_s(self):
         self.assertEqual(Path(mp.__file__).resolve().parent, REPO)
-        self.assertEqual(Path(call.__file__).resolve().parent, REPO)
+        if call:
+            self.assertEqual(Path(call.__file__).resolve().parent, REPO)
 
     def test_target_before_the_unread_end_keeps_its_category(self):
         locus = locus_at(40)
@@ -186,6 +191,7 @@ class DecisionTests(unittest.TestCase):
         self.assertEqual(mp.row_decision(locus, ONE_BASE_DELETION, 0), mp.RowDecision(None, None))
         self.assertNotIn("unresolved", cell(locus, ONE_BASE_DELETION, 0))
 
+    @NEEDS_CALL
     def test_marker_designed_as_an_indel_marks_the_unread_end_in_ref_coordinates(self):
         # The Alt tag lacks base 41, so every row is written through gaps against the Ref tag.
         # A designed deletion does not settle a second gap near the row's end: that end is
@@ -461,6 +467,7 @@ class PooledDenoiserTests(unittest.TestCase):
         self.assertEqual(cell(locus_at(76, alt_base="T"), ONE_BASE_DELETION, 0), mp.format_variants(events))
 
 
+@NEEDS_CALL
 class CallTests(unittest.TestCase):
     """``call`` on a table with an unresolved row: the row gives no reads to sites in its unread end."""
 

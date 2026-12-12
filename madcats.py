@@ -177,7 +177,7 @@ from typing import (
 # ============================================================================
 
 
-__version__ = "0.14.0"
+__version__ = "0.15.0"
 
 # Increment only when the serialized per-sample cache or raw-read processing
 # changes. Output-row filtering does not invalidate reusable FASTQ counts.

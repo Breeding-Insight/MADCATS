@@ -159,7 +159,6 @@ import heapq
 import itertools
 import math
 import os
-import random
 import re
 import sys
 import time
@@ -296,6 +295,9 @@ def madc_layout(path: Path) -> MadcLayout:
     sample_names = header[sample_start:]
     if not sample_names or any(not name for name in sample_names):
         raise MadcError(f"MADC has no sample columns, or a sample column without a name: {path}")
+    broken = [name for name in sample_names if re.search(r"[\t\r\n]", name)]
+    if broken:
+        raise MadcError(f"MADC sample names hold a tab or a line break, which a VCF cannot: {broken[0]!r} in {path}")
     repeated = sorted(name for name, occurrences in Counter(sample_names).items() if occurrences > 1)
     if repeated:
         raise MadcError(f"MADC has repeated sample names ({', '.join(repeated[:5])}): {path}")
@@ -352,9 +354,12 @@ def read_ploidy_table(path: Path) -> Dict[str, int]:
     """Read sample ploidies from a two-column table: sample name, ploidy.
 
     Columns are separated by a tab or a comma.  A first line whose second
-    column is not a whole number is taken as a header and skipped.
+    column holds no digit (``sample,ploidy``) is taken as a header and
+    skipped; any other ploidy that is not a whole number of 1 or more is an
+    error, so that a typo such as ``6x`` or ``-4`` is not read as a header.
     """
     ploidy_by_sample: Dict[str, int] = {}
+    first_line = True
     with open_text(path, "rt") as handle:
         for line_number, line in enumerate(handle, start=1):
             fields = [field.strip() for field in re.split(r"[\t,]", line.rstrip("\r\n"))]
@@ -363,9 +368,11 @@ def read_ploidy_table(path: Path) -> Dict[str, int]:
             if len(fields) < 2:
                 raise MadcError(f"{path} line {line_number}: expected a sample name and a ploidy")
             name, value = fields[0], fields[1]
+            is_header = first_line and not re.search(r"\d", value)
+            first_line = False
+            if is_header:
+                continue
             if not re.fullmatch(r"\d+", value):
-                if line_number == 1:
-                    continue
                 raise MadcError(f"{path} line {line_number}: ploidy {value!r} is not a whole number")
             if int(value) < 1:
                 raise MadcError(f"{path} line {line_number}: ploidy must be at least 1")
@@ -376,6 +383,17 @@ def read_ploidy_table(path: Path) -> Dict[str, int]:
 
 
 GENOME_POSITION_COLUMNS = ("CloneID", "Chrom", "Pos", "Strand")
+# A name VCF 4.3 allows as CHROM (section 1.4.7); an ID may hold anything but whitespace and semicolons.
+VCF_CHROMOSOME_NAME = re.compile(r"[0-9A-Za-z!#$%&+./:;?@^_|~-][0-9A-Za-z!#$%&*+./:;=?@^_|~-]*")
+
+
+def vcf_name_problem(name: str, as_chromosome: bool) -> Optional[str]:
+    """Why a marker or chromosome name cannot be written in a VCF, or None when it can."""
+    if as_chromosome and not VCF_CHROMOSOME_NAME.fullmatch(name):
+        return "VCF does not allow it as CHROM (no commas, brackets, quotes or whitespace; not starting with * or =)"
+    if not name or ";" in name or any(character.isspace() for character in name):
+        return "VCF does not allow it as ID (no whitespace or semicolons)"
+    return None
 
 
 def read_genome_positions(path: Path) -> Dict[str, GenomePosition]:
@@ -395,8 +413,11 @@ def read_genome_positions(path: Path) -> Dict[str, GenomePosition]:
         clone_id, chromosome = row["CloneID"], row["Chrom"]
         if clone_id in positions:
             raise MadcError(f"{path} lists marker {clone_id!r} more than once")
-        if not chromosome or any(character.isspace() for character in chromosome):
-            raise MadcError(f"{path}: Chrom of marker {clone_id!r} must be a name without spaces")
+        if not VCF_CHROMOSOME_NAME.fullmatch(chromosome):
+            raise MadcError(
+                f"{path}: Chrom {chromosome!r} of marker {clone_id!r} cannot be written in a VCF: "
+                + vcf_name_problem(chromosome, as_chromosome=True)
+            )
         if not row["Pos"].isdigit() or int(row["Pos"]) < 1:
             raise MadcError(f"{path}: Pos of marker {clone_id!r} must be a whole number of 1 or more")
         if row["Strand"] not in ("+", "-"):
@@ -533,9 +554,32 @@ def table_events(row: MadcRow, ref_tag: str):
     if row.variants is None:
         return None
     try:
-        return parse_variants(row.variants, ref_tag, row.sequence)
+        events = parse_variants(row.variants, ref_tag, row.sequence)
     except ValueError:
         return NOT_UNDERSTOOD
+    if not all(event_fits(event, ref_tag, row.sequence) for event in events):
+        return NOT_UNDERSTOOD
+    return events
+
+
+def event_fits(event, ref_tag: str, sequence: str) -> bool:
+    """Whether an event of a Variants cell fits the Ref tag it was read against.
+
+    Its place must be on the tag (an insertion may also follow the last
+    base) and its reference bases must be the tag's own there.  A cell that
+    does not fit was written against another Ref tag or edited by hand, and
+    reading it would put reads on the wrong bases.
+    """
+    kind, position, ref_allele, _ = event
+    if kind == "clip":
+        return 1 <= position <= len(ref_tag) + 1
+    if kind in ("overhang", "unresolved"):
+        return True  # parse_variants checks an unresolved end against the row; an overhang is not read
+    removed = ref_allele.strip(".")
+    last_place = len(ref_tag) + (1 if not removed else 0)
+    if not 1 <= position <= last_place:
+        return False
+    return ref_tag[position - 1 : position - 1 + len(removed)] == removed
 
 
 def read_row(locus: Locus, row: MadcRow, gap_band: int, use_variants: bool = True) -> RowReading:
@@ -565,18 +609,23 @@ def read_row(locus: Locus, row: MadcRow, gap_band: int, use_variants: bool = Tru
     return RowReading(locus.ref_tag, variant_events(locus, row.sequence, gap_band))
 
 
-def vcf_reference_sequence(tag: str) -> str:
-    """A tag as a VCF REF allele.
+def vcf_sequence(tag: str, reverse: bool = False) -> str:
+    """A tag as a VCF allele, read on the reverse strand when ``reverse``.
 
-    VCF allows only A, C, G, T and N in REF, and says to replace any other
-    ambiguity code by the alphabetically first base it stands for.
+    VCF allows only A, C, G, T and N in an allele, and says to replace any
+    other ambiguity code in REF by the alphabetically first base it stands
+    for (VCF 4.3, section 1.6.1); every allele is written the same way here.
+    The base is chosen on the strand the VCF is written on, so ``R`` (A or
+    G) of a tag on the reverse strand is read as ``Y`` and written ``C``.
     """
+    if reverse:
+        tag = reverse_complement(tag)
     return "".join(
         base if base in CONCRETE_BASES or base == "N" else min(IUPAC_BASES.get(base, "N")) for base in tag
     )
 
 
-def left_aligned(sequence: str, index: int, alleles: Sequence[str]) -> Tuple[int, List[str]]:
+def left_aligned(sequence: str, index: int, alleles: Sequence[str]) -> Optional[Tuple[int, List[str]]]:
     """An insertion or deletion in its leftmost place on ``sequence``, written from the base before it.
 
     ``index`` is the 0-based place of the alleles' first base.  This is the
@@ -584,14 +633,15 @@ def left_aligned(sequence: str, index: int, alleles: Sequence[str]) -> Tuple[int
     31(13):2202-2204, doi:10.1093/bioinformatics/btv112: while all alleles
     end in the same base it is dropped, and when that would empty an allele
     they are all extended by the base before; then shared first bases are
-    dropped down to one.  At the start of ``sequence`` there is no base
-    before, and the record stays as it is.
+    dropped down to one.  Returns None when the event reaches the start of
+    ``sequence`` and would need the base before it: whether it moves further
+    left depends on bases that are not there.
     """
     alleles = list(alleles)
     while len({allele[-1] for allele in alleles}) == 1:
         if min(map(len, alleles)) == 1:
             if index == 0:
-                break
+                return None
             index -= 1
             alleles = [sequence[index] + allele for allele in alleles]
         alleles = [allele[:-1] for allele in alleles]
@@ -635,26 +685,29 @@ def forward_record(forward_tag: str, reverse: bool, position: int, alleles: Sequ
     return index, [reverse_complement(allele) for allele in alleles]
 
 
-def genome_frame(place: GenomePosition, ref_tag: str, target: TargetVariant) -> GenomeFrame:
+def genome_frame(place: GenomePosition, ref_tag: str, target: TargetVariant) -> Tuple[Optional[GenomeFrame], str]:
     """Lay a marker's Ref tag on the genome so that its target falls on the position given for it.
 
     A target that is an insertion or deletion is first put in its leftmost
     place, where a VCF of the design has it (``left_aligned``); on the
     reverse strand it would otherwise sit at the other end of a repeat and
-    carry the base after it.
+    carry the base after it.  Returns ``(frame, "")``, or ``(None, reason)``
+    when the tag cannot be placed: the target's leftmost place depends on
+    bases before the tag (``target_needs_bases_before_the_tag``), or the
+    tag would start before the chromosome (``tag_before_chromosome_start``),
+    which means the position or strand given does not fit the marker.
     """
-    forward_tag = vcf_reference_sequence(ref_tag)
-    if place.reverse:
-        forward_tag = reverse_complement(forward_tag)
+    forward_tag = vcf_sequence(ref_tag, place.reverse)
     index, alleles = forward_record(forward_tag, place.reverse, target.position, [target.ref_allele, target.alt_allele])
-    starts_at_the_base_before = True
     if len(alleles[0]) != len(alleles[1]):
-        index, alleles = left_aligned(forward_tag, index, alleles)
-        # Only at the first base of the tag can the record not reach the base before the event;
-        # the position given for the target is then one base before the record.
-        starts_at_the_base_before = alleles[0][0] == alleles[1][0]
-    first_base = place.position - index + (not starts_at_the_base_before)
-    return GenomeFrame(place.chromosome, forward_tag, place.reverse, first_base, first_base + index, alleles)
+        aligned = left_aligned(forward_tag, index, alleles)
+        if aligned is None:
+            return None, "target_needs_bases_before_the_tag"
+        index, alleles = aligned
+    first_base = place.position - index
+    if first_base < 1:
+        return None, "tag_before_chromosome_start"
+    return GenomeFrame(place.chromosome, forward_tag, place.reverse, first_base, place.position, alleles), ""
 
 
 def record_place(
@@ -740,9 +793,12 @@ LOG_BIAS_GRID_STEP = 0.5
 GRID_POINTS_REFINED = 2
 # A table whose bias spread is below this is called without a bias.
 SMALLEST_BIAS_SD = 0.025
+# A step of the allele frequencies that would make the fit worse is halved
+# up to this many times (to 1/1024 of the step) before it is not taken.
+STEP_HALVINGS = 10
 
 Depths = Union[np.ndarray, Sequence[Sequence[int]]]  # read counts as [sample][allele]
-Factors = List[List[float]]  # one prior: a row per allele, indexed [allele][dosage]
+Factors = List[List[float]]  # a row per allele, indexed [allele][dosage]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1002,18 +1058,18 @@ def urn_step(inbreeding: float, ploidy: int) -> float:
     groups.
 
     Negative inbreeding makes a repeat less likely, as when the copies are
-    drawn without replacement from the chromosomes of a few parents.  With n
-    parental genomes the pool holds n x ploidy chromosomes, never fewer than
-    one genotype needs, and the step is -1 / (n x ploidy).  Writing it as
-    F / (1 - F) x 2 / ploidy makes F = -1 / (2n - 1) at every ploidy: -1/3
-    for one F1 family (n = 2) and -1 when every sample is as heterozygous as
-    its ploidy allows (n = 1).
+    drawn without replacement from a small pool: with a pool of n x ploidy
+    copies the step is -1 / (n x ploidy).  Writing it as
+    F / (1 - F) x 2 / ploidy makes F = -1 / (2n - 1) at every ploidy, and
+    F = -1 (n = 1) gives every sample as many different alleles as its
+    ploidy allows.
 
-    On the negative side F is therefore a coordinate that means the same
-    pool at every ploidy; it is the inbreeding coefficient of that pool in a
-    diploid.  The coefficient defined through the variance of the dosage at
-    ploidy P would be -1 / (n x P - 1), which differs between ploidies for
-    the same pool.
+    On the negative side F is therefore a measure of how evenly a sample's
+    copies are spread over the alleles, the same at every ploidy.  It is
+    not a model of a family: drawing two copies from the pool of an AA x BB
+    cross gives AB two times in three, while Mendel gives AB every time.
+    The coefficient defined through the variance of the dosage at ploidy P
+    would be -1 / (n x P - 1), which differs between ploidies.
     """
     step = inbreeding / (1.0 - inbreeding)
     if inbreeding < 0:
@@ -1021,39 +1077,54 @@ def urn_step(inbreeding: float, ploidy: int) -> float:
     return step
 
 
-def prior_factors(allele_frequencies: Sequence[float], inbreeding: float, ploidy: int) -> Factors:
-    """The genotype prior as a product of one factor per allele.
+def log_prior_factors(allele_frequencies: Sequence[float], inbreeding: float, ploidy: int) -> Factors:
+    """The genotype prior as a product of one factor per allele, given by the factors' logarithms.
 
-    ``factors[allele][dosage]`` is the urn's weight for drawing the allele
-    ``dosage`` times, divided by ``dosage`` factorial.  The product over
-    alleles is proportional to the prior probability of the genotype, and
-    the expected share of an allele is its frequency whatever F is (except
-    where ``PRIOR_FLOOR`` holds a weight up: below 0, at dosages for which
-    the urn has run out of the allele).
+    ``factors[allele][dosage]`` is the logarithm of the urn's weight for
+    drawing the allele ``dosage`` times, divided by ``dosage`` factorial.
+    The product over alleles is proportional to the prior probability of
+    the genotype.  At F of 0 and above the expected share of an allele is
+    its frequency.  Below 0 it is not quite, where ``PRIOR_FLOOR`` holds up
+    the weight of a dosage for which the urn has run out of the allele: at
+    ploidy 4, F of -1 and frequency 0.1 the expected share is 0.18.  So
+    below 0 the frequency is the urn's own and F a measure of how evenly the
+    copies are spread, not a model of any one kind of family.
+
+    Kept as logarithms, so that a high ploidy's small weights do not round
+    to zero.
     """
     step = urn_step(inbreeding, ploidy)
     factors: Factors = []
     for frequency in allele_frequencies:
-        row = [1.0]
+        row = [0.0]
         for copies_drawn in range(ploidy):
             weight = max(frequency + copies_drawn * step, PRIOR_FLOOR * frequency)
-            row.append(row[-1] * weight / (copies_drawn + 1))
+            row.append(row[-1] + math.log(weight / (copies_drawn + 1)))
         factors.append(row)
     return factors
 
 
-def prior_total(factors: Factors, ploidy: int) -> float:
-    """The sum of a prior's products over all genotypes, which turns ``prior_factors`` into probabilities.
+def log_prior_total(log_factors: Factors, ploidy: int) -> float:
+    """The logarithm of the sum of a prior's products over all genotypes: what turns them into probabilities.
 
-    ``through[used]`` is the total over the alleles so far when they use
-    ``used`` copies between them; each allele is added by one convolution.
+    Each allele's row is scaled by its largest entry and the sums are then
+    made on the ordinary scale: ``through[used]`` is the total over the
+    alleles so far when they use ``used`` copies between them, each allele
+    added by one convolution.  Of the last allele only the total that uses
+    all ``ploidy`` copies is needed.
     """
-    through = factors[0]
-    for row in factors[1:]:
+    shifts = [max(row) for row in log_factors]
+    rows = [[math.exp(value - shift) for value in row] for row, shift in zip(log_factors, shifts)]
+    through = rows[0]
+    for row in rows[1:-1]:
         through = [
             sum(through[used - dosage] * row[dosage] for dosage in range(used + 1)) for used in range(ploidy + 1)
         ]
-    return through[ploidy]
+    if len(rows) == 1:
+        total = through[ploidy]
+    else:
+        total = sum(through[ploidy - dosage] * rows[-1][dosage] for dosage in range(ploidy + 1))
+    return math.log(total) + sum(shifts)
 
 
 def log_sum(log_values: np.ndarray, axis: int) -> np.ndarray:
@@ -1164,12 +1235,17 @@ def golden_section_maximum(function: Callable[[float], float], low: float, high:
 
 def outlier_probability(
     genotype_log_likes: np.ndarray, outlier_log_likes: np.ndarray
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Each sample's posterior probability of being an outlier, and the log-probability of its reads either way."""
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Each sample's posterior probabilities of being an outlier and of not being one, and of its reads.
+
+    The second is worked out on its own, not as one minus the first, so
+    that a small chance of being a genotype is not lost to rounding.
+    """
     largest = np.maximum(genotype_log_likes, outlier_log_likes)
     as_genotype = (1.0 - OUTLIER_SHARE) * np.exp(genotype_log_likes - largest)
     as_outlier = OUTLIER_SHARE * np.exp(outlier_log_likes - largest)
-    return as_outlier / (as_genotype + as_outlier), largest + np.log(as_genotype + as_outlier)
+    either = as_genotype + as_outlier
+    return as_outlier / either, as_genotype / either, largest + np.log(either)
 
 
 def posterior_pass(
@@ -1184,8 +1260,7 @@ def posterior_pass(
     """
     genotype_sum = sum_over_genotypes(block.log_read_factors + log_prior, want_genotype)
     genotype_log_likes = genotype_sum.log_totals - log_prior_totals + block.log_constants
-    outliers, log_evidences = outlier_probability(genotype_log_likes, block.outlier_log_likes)
-    return BlockPosterior(genotype_sum, outliers, 1.0 - outliers, log_evidences)
+    return BlockPosterior(genotype_sum, *outlier_probability(genotype_log_likes, block.outlier_log_likes))
 
 
 def prior_sums(ploidy: int, posterior: BlockPosterior) -> PriorSums:
@@ -1211,46 +1286,82 @@ def expected_allele_shares(sums: Sequence[PriorSums], lowest_frequency: float) -
     return [frequency / sum(frequencies) for frequency in frequencies]
 
 
+def inbreeding_log_prior(inbreeding: float, inbreeding_prior: Optional[NormalPrior]) -> float:
+    """The log-density of F under the table's typical F, less its constant; 0 without one."""
+    if inbreeding_prior is None:
+        return 0.0
+    return -(((inbreeding - inbreeding_prior.center) / inbreeding_prior.width) ** 2) / 2
+
+
+def expected_log_prior(
+    sums: Sequence[PriorSums],
+    frequencies_of_sums: Sequence[Sequence[float]],
+    inbreeding: float,
+    inbreeding_prior: Optional[NormalPrior],
+) -> float:
+    """What one pass of the fit maximizes: the expected log-prior of the posterior genotypes, plus that of F.
+
+    This is the part of EM's Q function (Dempster et al. 1977) that the
+    allele frequencies and F change; the read model is fixed.
+    ``frequencies_of_sums`` gives the allele frequencies of each entry of
+    ``sums``.
+    """
+    total = inbreeding_log_prior(inbreeding, inbreeding_prior)
+    for group, frequencies in zip(sums, frequencies_of_sums):
+        if not group.sample_weight:
+            continue
+        candidate = log_prior_factors(frequencies, inbreeding, group.ploidy)
+        total -= group.sample_weight * log_prior_total(candidate, group.ploidy)
+        total += sum(
+            probability * log_factor
+            for sums_row, factor_row in zip(group.dosage_sums, candidate)
+            for probability, log_factor in zip(sums_row, factor_row)
+            if probability
+        )
+    return total
+
+
 def most_probable_inbreeding(
     sums: Sequence[PriorSums],
     frequencies_of_sums: Sequence[Sequence[float]],
     inbreeding_prior: Optional[NormalPrior],
 ) -> float:
-    """The inbreeding F at which the priors make the posterior genotypes most probable.
+    """The inbreeding F at which the priors make the posterior genotypes most probable (``expected_log_prior``).
 
-    ``frequencies_of_sums`` gives the allele frequencies of each entry of
-    ``sums``.  With ``inbreeding_prior``, F is also pulled toward the
-    table's typical F.
+    With ``inbreeding_prior``, F is also pulled toward the table's typical F.
 
     The search assumes one peak.  Below 0 the quantity has a corner at
     every F where the urn runs out of an allele, and in polyploids about a
     quarter of searches have more than one peak; the search then stops at a
-    lower one in about 1 in 200.  Trying every F on a grid of 0.005 instead
-    cost 5 to 10% more time and left the finished fits no better: 0.03 to
-    0.25% of genotypes changed and the evidence was on balance slightly
-    lower.  So the search stays as it is.
+    lower one in about 1 in 200.  The caller keeps its current F when the F
+    found is worse.
     """
-
-    def expected_log_prior(inbreeding: float) -> float:
-        total = 0.0
-        if inbreeding_prior:
-            total = -(((inbreeding - inbreeding_prior.center) / inbreeding_prior.width) ** 2) / 2
-        for group, frequencies in zip(sums, frequencies_of_sums):
-            if not group.sample_weight:
-                continue
-            candidate = prior_factors(frequencies, inbreeding, group.ploidy)
-            total -= group.sample_weight * math.log(prior_total(candidate, group.ploidy))
-            total += sum(
-                probability * math.log(factor)
-                for sums_row, factor_row in zip(group.dosage_sums, candidate)
-                for probability, factor in zip(sums_row, factor_row)
-                if probability
-            )
-        return total
-
     return golden_section_maximum(
-        expected_log_prior, LOWEST_INBREEDING, HIGHEST_INBREEDING, tolerance=INBREEDING_TOLERANCE
+        lambda inbreeding: expected_log_prior(sums, frequencies_of_sums, inbreeding, inbreeding_prior),
+        LOWEST_INBREEDING,
+        HIGHEST_INBREEDING,
+        tolerance=INBREEDING_TOLERANCE,
     )
+
+
+def step_that_does_not_lower(
+    objective: Callable[[List[float]], float], current: Sequence[float], proposed: Sequence[float]
+) -> List[float]:
+    """The proposed values, or the nearest point toward them from ``current`` that does not lower ``objective``.
+
+    A generalized EM step (Dempster et al. 1977): when every step keeps or
+    raises the expected log-prior, every pass keeps or raises the
+    probability of the reads.  The way to the proposal is halved up to
+    ``STEP_HALVINGS`` times before the current values are kept.
+    """
+    lowest = objective(list(current))
+    share = 1.0
+    for _ in range(STEP_HALVINGS + 1):
+        candidate = [old + share * (new - old) for old, new in zip(current, proposed)]
+        if objective(candidate) >= lowest:
+            return candidate
+        share /= 2
+    return list(current)
 
 
 def marker_call(
@@ -1297,11 +1408,13 @@ def call_marker_at_bias(
     """Call one marker at a given allelic bias.
 
     Each pass computes every sample's posterior under the current allele
-    frequencies and inbreeding F, then re-estimates both: the frequencies as
-    the alleles' expected share of copies, and F as the value at which the
-    prior makes the posterior genotypes most probable (with the table's
-    typical F as a prior, if the model has one).  Samples of one ploidy share
-    a prior.  Outliers carry no weight in either estimate.
+    frequencies and inbreeding F, then re-estimates both: the frequencies
+    toward the alleles' expected share of copies, and F as the value at
+    which the prior makes the posterior genotypes most probable (with the
+    table's typical F as a prior, if the model has one).  A new value is
+    taken only where it does not lower ``expected_log_prior``, so no pass
+    makes the reads less probable.  Samples of one ploidy share a prior.
+    Outliers carry no weight in either estimate.
 
     ``fixed_inbreeding`` holds F at a value instead of fitting it.  ``start``
     gives starting allele frequencies and F.  ``reads`` is what
@@ -1321,7 +1434,10 @@ def call_marker_at_bias(
     else:
         allele_totals = depths.sum(axis=0).tolist()
         frequencies = [max(total / sum(allele_totals), lowest_frequency) for total in allele_totals]
+        frequencies = [frequency / sum(frequencies) for frequency in frequencies]
         inbreeding = 0.0
+    if all(block.ploidy == 1 for block in blocks):
+        fixed_inbreeding = 0.0  # a haploid carries one copy, so F has nothing to act on
     if fixed_inbreeding is not None:
         inbreeding = fixed_inbreeding
 
@@ -1330,26 +1446,48 @@ def call_marker_at_bias(
         final = pass_number == max_passes or (pass_number > 0 and change < tolerance)
         posteriors = []
         for block in blocks:
-            prior = prior_factors(frequencies, inbreeding, block.ploidy)
-            log_total = math.log(prior_total(prior, block.ploidy))
-            posteriors.append(posterior_pass(block, np.log(prior), log_total, want_genotype=final))
+            log_prior = log_prior_factors(frequencies, inbreeding, block.ploidy)
+            log_total = log_prior_total(log_prior, block.ploidy)
+            posteriors.append(posterior_pass(block, np.array(log_prior), log_total, want_genotype=final))
         sums = [prior_sums(block.ploidy, posterior) for block, posterior in zip(blocks, posteriors)]
         if final:
             break
         if allele_copies(sums) <= 0.0:  # every sample is an outlier, so there is nothing to estimate from
             change = 0.0
             continue
-        new_frequencies = expected_allele_shares(sums, lowest_frequency)
+
+        def objective(candidate_frequencies: Sequence[float], candidate_inbreeding: float) -> float:
+            frequencies_of_sums = [candidate_frequencies] * len(sums)
+            return expected_log_prior(sums, frequencies_of_sums, candidate_inbreeding, model.inbreeding_prior)
+
+        # The expected share of copies is the best frequency when F is 0; at other F it is only a proposal.
+        proposed = expected_allele_shares(sums, lowest_frequency)
+        new_frequencies = step_that_does_not_lower(
+            lambda candidate: objective(candidate, inbreeding), frequencies, proposed
+        )
+        new_inbreeding = inbreeding
         if fixed_inbreeding is None:
-            new_inbreeding = most_probable_inbreeding(sums, [new_frequencies] * len(sums), model.inbreeding_prior)
-        else:
-            new_inbreeding = fixed_inbreeding
+            found = most_probable_inbreeding(sums, [new_frequencies] * len(sums), model.inbreeding_prior)
+            if objective(new_frequencies, found) >= objective(new_frequencies, inbreeding):
+                new_inbreeding = found
         change = max(
             abs(new_inbreeding - inbreeding) / 10,
             max(abs(new - old) for new, old in zip(new_frequencies, frequencies)),
         )
         frequencies, inbreeding = new_frequencies, new_inbreeding
     return marker_call(len(depths), blocks, posteriors, frequencies, inbreeding, log_bias)
+
+
+def penalized_log_evidence(fit: MarkerCall, model: TableModel) -> float:
+    """What two fits of one marker are compared by: the log-evidence plus the log-priors of its F and bias.
+
+    The same quantity the fit at one bias maximizes, so fits at different
+    biases or ploidies are judged as each was fitted.
+    """
+    score = fit.log_evidence + inbreeding_log_prior(fit.inbreeding, model.inbreeding_prior)
+    if model.log_bias_sd >= SMALLEST_BIAS_SD:
+        score -= fit.log_bias**2 / (2 * model.log_bias_sd**2)
+    return score
 
 
 def call_marker(depths: Depths, ploidies: Sequence[int], model: TableModel) -> Optional[MarkerCall]:
@@ -1360,7 +1498,7 @@ def call_marker(depths: Depths, ploidies: Sequence[int], model: TableModel) -> O
     grid, each point fitted from scratch; the search is then refined around
     the best grid points (``GRID_POINTS_REFINED``), each new value fitted
     from the nearest fit so far; and the marker is called at the value with
-    the highest log-evidence plus log-prior of the bias.
+    the highest ``penalized_log_evidence``.
     """
     depths = np.asarray(depths)
     if depths.shape[1] != 2 or model.log_bias_sd < SMALLEST_BIAS_SD:
@@ -1377,7 +1515,7 @@ def call_marker(depths: Depths, ploidies: Sequence[int], model: TableModel) -> O
             fit = call_marker_at_bias(depths, ploidies, model, log_bias, start=start, reads=reads)
             if fit is None:
                 return -math.inf
-            fits[log_bias] = (fit.log_evidence - log_bias**2 / (2 * model.log_bias_sd**2), fit)
+            fits[log_bias] = (penalized_log_evidence(fit, model), fit)
         return fits[log_bias][0]
 
     steps = int(LOG_BIAS_LIMIT / LOG_BIAS_GRID_STEP)
@@ -1401,10 +1539,10 @@ def call_marker(depths: Depths, ploidies: Sequence[int], model: TableModel) -> O
 
 MARKERS_SAMPLED = 100
 SAMPLES_SAMPLED = 150
-# A table whose sample holds fewer genotypes (samples with reads at a marker)
-# than this is too small to learn from, and gets the default model.  Simulated
-# tables of 300 genotypes and more gave back an overdispersion of 61 to 156
-# for a true 100; tables of 32 and 96 gave 10 to 165.
+# A table whose sample holds fewer genotypes (samples with two reads or more at
+# a marker) than this is too small to learn from, and gets the default model.
+# Simulated tables of 300 genotypes and more gave back an overdispersion of 61
+# to 156 for a true 100; tables of 32 and 96 gave 10 to 165.
 MIN_GENOTYPES_TO_LEARN = 300
 # The default: an overdispersion and a background rate in the middle of what
 # DArTag tables have shown (39 to 101, and 0.0005 to 0.004), no allelic bias,
@@ -1587,13 +1725,44 @@ def profiles_of_markers(
     markers: Sequence[Depths],
     ploidies: Sequence[int],
     model: TableModel,
-    workers: int,
+    pool,
 ) -> Tuple[List[float], List[List[float]]]:
-    """Run ``profile`` on every marker in worker processes; returns the shared grid and one row per marker with reads."""
-    with Pool(workers) as pool:
-        found = pool.map(functools.partial(profile, ploidies=ploidies, model=model), markers, chunksize=4)
+    """Run ``profile`` on every marker in the worker processes of ``pool``.
+
+    Returns the shared grid and one row per marker with reads.
+    """
+    found = pool.map(functools.partial(profile, ploidies=ploidies, model=model), markers, chunksize=4)
     found = [marker for marker in found if marker]
     return found[0][0], [log_evidences for _, log_evidences in found]
+
+
+def name_priority(name: str) -> int:
+    """A number that depends on a marker's or sample's name alone and is spread evenly over names."""
+    return int.from_bytes(hashlib.blake2b(name.encode(), digest_size=8).digest(), "big")
+
+
+def order_of_names(names: Sequence[str]) -> List[int]:
+    """Positions of ``names`` by their ``name_priority``: an order that does not depend on the order given.
+
+    Two names with the same priority are ordered by the names themselves.
+    """
+    return sorted(range(len(names)), key=lambda index: (name_priority(names[index]), names[index]))
+
+
+def informative_genotypes(depths_by_marker: Sequence[np.ndarray]) -> int:
+    """Samples with at least two reads, summed over markers.
+
+    One read cannot tell the overdispersion or F from the allele frequency:
+    its chance of showing an allele is about the allele's frequency whatever
+    they are.
+    """
+    return sum(int((depths.sum(axis=1) >= 2).sum()) for depths in depths_by_marker)
+
+
+def learning_markers(depths_by_marker: Sequence[Depths], markers: int) -> List[np.ndarray]:
+    """The markers the read model is learned from: ``markers`` two-allele markers evenly spaced in the list."""
+    two_allele = [depths for depths in depths_by_marker if len(depths[0]) == 2]
+    return [np.asarray(depths) for depths in two_allele[:: max(1, len(two_allele) // markers)][:markers]]
 
 
 def learn_table_model(
@@ -1603,13 +1772,17 @@ def learn_table_model(
     samples: int = SAMPLES_SAMPLED,
     workers: int = 2,
     report: Optional[Callable[[str], None]] = None,
+    sample_names: Optional[Sequence[str]] = None,
 ) -> TableModel:
     """Learn the read model, the bias spread and the typical inbreeding from a sample of the table.
 
-    The sample is ``markers`` evenly spaced two-allele markers and, in a
-    table with more samples than that, ``samples`` samples drawn at random.
-    A table whose sample holds fewer than ``MIN_GENOTYPES_TO_LEARN``
-    genotypes gets ``DEFAULT_MODEL`` instead.
+    The sample is ``markers`` evenly spaced two-allele markers and the
+    ``samples`` samples first in ``order_of_names`` (of their positions when
+    no names are given), in that order, so that what is learned does not
+    depend on the order of the table's columns.  A
+    table whose sample holds fewer than ``MIN_GENOTYPES_TO_LEARN`` samples
+    with two reads or more (``informative_genotypes``) gets
+    ``DEFAULT_MODEL`` instead.
 
     The overdispersion is found by a one-dimensional search at a starting
     background rate.  The background rate then steps along
@@ -1620,68 +1793,68 @@ def learn_table_model(
 
     ``report`` receives one line per read model tried.
     """
-    two_allele = [depths for depths in depths_by_marker if len(depths[0]) == 2]
-    sample = [np.asarray(depths) for depths in two_allele[:: max(1, len(two_allele) // markers)][:markers]]
-    if len(ploidies) > samples:
-        # A random draw, not every k-th sample, which could follow the layout of a plate.
-        kept = sorted(random.Random(0).sample(range(len(ploidies)), samples))
-        sample = [depths[kept] for depths in sample]
-        ploidies = [ploidies[index] for index in kept]
-    if sum(int((depths.sum(axis=1) > 0).sum()) for depths in sample) < MIN_GENOTYPES_TO_LEARN:
+    sample = learning_markers(depths_by_marker, markers)
+    # Samples are taken in the order of their names, which neither the columns nor a plate's layout sets.
+    names = sample_names if sample_names is not None else [str(index) for index in range(len(ploidies))]
+    kept = order_of_names(names)[:samples]
+    sample = [depths[kept] for depths in sample]
+    ploidies = [ploidies[index] for index in kept]
+    if informative_genotypes(sample) < MIN_GENOTYPES_TO_LEARN:
         if report:
             report("too few genotypes to learn from: the default model is used")
         return DEFAULT_MODEL
-    tried: Dict[Tuple[float, float], NormalFit] = {}
+    with Pool(workers) as pool:   # one set of worker processes for every read model tried
+        tried: Dict[Tuple[float, float], NormalFit] = {}
 
-    def log_likelihood(overdispersion: float, background_rate: float) -> float:
-        key = (round(overdispersion, 6), background_rate)
-        if key not in tried:
-            read_model = TableModel(overdispersion, background_rate)
-            grid, log_evidences = profiles_of_markers(bias_profile, sample, ploidies, read_model, workers)
-            tried[key] = bias_spread(grid, log_evidences)
-            if report:
-                report(
-                    f"overdispersion {overdispersion:8.1f}  background rate {background_rate:<7}"
-                    f"  bias sd {tried[key].width:<5}  log-likelihood {tried[key].log_likelihood:.1f}"
-                )
-        return tried[key].log_likelihood
+        def log_likelihood(overdispersion: float, background_rate: float) -> float:
+            key = (round(overdispersion, 6), background_rate)
+            if key not in tried:
+                read_model = TableModel(overdispersion, background_rate)
+                grid, log_evidences = profiles_of_markers(bias_profile, sample, ploidies, read_model, pool)
+                tried[key] = bias_spread(grid, log_evidences)
+                if report:
+                    report(
+                        f"overdispersion {overdispersion:8.1f}  background rate {background_rate:<7}"
+                        f"  bias sd {tried[key].width:<5}  log-likelihood {tried[key].log_likelihood:.1f}"
+                    )
+            return tried[key].log_likelihood
 
-    def best_overdispersion(background_rate: float, low: float, high: float) -> float:
-        best_log = golden_section_maximum(
-            lambda log_value: log_likelihood(math.exp(log_value), background_rate),
-            math.log(low),
-            math.log(high),
-            tolerance=0.2,
-        )
-        return math.exp(best_log)
+        def best_overdispersion(background_rate: float, low: float, high: float) -> float:
+            best_log = golden_section_maximum(
+                lambda log_value: log_likelihood(math.exp(log_value), background_rate),
+                math.log(low),
+                math.log(high),
+                tolerance=0.2,
+            )
+            return math.exp(best_log)
 
-    rate_index = BACKGROUND_RATES.index(STARTING_BACKGROUND_RATE)
-    overdispersion = best_overdispersion(BACKGROUND_RATES[rate_index], *OVERDISPERSION_RANGE)
-    while True:
-        here = log_likelihood(overdispersion, BACKGROUND_RATES[rate_index])
-        neighbors = [index for index in (rate_index - 1, rate_index + 1) if 0 <= index < len(BACKGROUND_RATES)]
-        better = max(neighbors, key=lambda index: log_likelihood(overdispersion, BACKGROUND_RATES[index]))
-        if log_likelihood(overdispersion, BACKGROUND_RATES[better]) <= here:
-            break
-        rate_index = better
-        searched = best_overdispersion(
-            BACKGROUND_RATES[rate_index],
-            max(overdispersion / 3, OVERDISPERSION_RANGE[0]),
-            min(overdispersion * 3, OVERDISPERSION_RANGE[1]),
-        )
-        # Keep the overdispersion it came with unless the search found a better one.  Every step then makes
-        # the reads more probable, so the steps cannot go round in a circle.
-        overdispersion = max(
-            (overdispersion, searched), key=lambda value: log_likelihood(value, BACKGROUND_RATES[rate_index])
-        )
-    overdispersion, background_rate = max(tried, key=lambda key: tried[key].log_likelihood)
-    model = TableModel(overdispersion, background_rate, log_bias_sd=tried[overdispersion, background_rate].width)
+        rate_index = BACKGROUND_RATES.index(STARTING_BACKGROUND_RATE)
+        overdispersion = best_overdispersion(BACKGROUND_RATES[rate_index], *OVERDISPERSION_RANGE)
+        while True:
+            here = log_likelihood(overdispersion, BACKGROUND_RATES[rate_index])
+            neighbors = [index for index in (rate_index - 1, rate_index + 1) if 0 <= index < len(BACKGROUND_RATES)]
+            better = max(neighbors, key=lambda index: log_likelihood(overdispersion, BACKGROUND_RATES[index]))
+            if log_likelihood(overdispersion, BACKGROUND_RATES[better]) <= here:
+                break
+            rate_index = better
+            searched = best_overdispersion(
+                BACKGROUND_RATES[rate_index],
+                max(overdispersion / 3, OVERDISPERSION_RANGE[0]),
+                min(overdispersion * 3, OVERDISPERSION_RANGE[1]),
+            )
+            # Keep the overdispersion it came with unless the search found a better one.  Every step then makes
+            # the reads more probable, so the steps cannot go round in a circle.
+            overdispersion = max(
+                (overdispersion, searched), key=lambda value: log_likelihood(value, BACKGROUND_RATES[rate_index])
+            )
+        overdispersion, background_rate = max(tried, key=lambda key: tried[key].log_likelihood)
+        model = TableModel(overdispersion, background_rate, log_bias_sd=tried[overdispersion, background_rate].width)
 
-    grid, log_evidences = profiles_of_markers(inbreeding_profile, sample, ploidies, model, workers)
-    typical = most_probable_normal(grid, log_evidences, centers=grid[::2], widths=INBREEDING_WIDTHS)
-    if report:
-        report(f"typical inbreeding {typical.center:.2f}, width {typical.width}")
-    return dataclasses.replace(model, inbreeding_prior=NormalPrior(typical.center, typical.width))
+        grid, log_evidences = profiles_of_markers(inbreeding_profile, sample, ploidies, model, pool)
+        typical = most_probable_normal(grid, log_evidences, centers=grid[::2], widths=INBREEDING_WIDTHS)
+        if report:
+            report(f"typical inbreeding {typical.center:.2f}, width {typical.width}")
+        return dataclasses.replace(model, inbreeding_prior=NormalPrior(typical.center, typical.width))
 
 
 # ---------------------------------------------------------------------------
@@ -1700,10 +1873,12 @@ class Neighbors:
     """Every sample's neighbors as pairs: ``neighbor[i]`` is a neighbor of sample ``owner[i]``.
 
     A sample that should use the table's own frequencies owns no pair.
+    ``markers_ranked_on`` counts the markers with reads they were found from.
     """
 
     owner: np.ndarray
     neighbor: np.ndarray
+    markers_ranked_on: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1753,6 +1928,7 @@ def rank_neighbors(shares_by_sample: np.ndarray, most: int) -> np.ndarray:
     """For every sample, the ``most`` other samples whose shares differ least from its own, nearest first.
 
     ``shares_by_sample`` is ``[sample, marker]``; the result is ``[sample, neighbor]``.
+    Samples at the same distance are taken in the order of the rows.
     """
     ranked = []
     for sample, own in enumerate(shares_by_sample):
@@ -1774,30 +1950,36 @@ def shares_by_sample(markers: Sequence[MarkerShares]) -> np.ndarray:
     )
 
 
-def sample_prior_factors(allele_frequencies: np.ndarray, inbreeding: float, ploidy: int) -> np.ndarray:
-    """``prior_factors`` for samples that each have their own frequencies.
+def log_sample_prior_factors(allele_frequencies: np.ndarray, inbreeding: float, ploidy: int) -> np.ndarray:
+    """``log_prior_factors`` for samples that each have their own frequencies.
 
     ``allele_frequencies`` is ``[sample, allele]`` and the result
     ``[sample, allele, dosage]``.
     """
     step = urn_step(inbreeding, ploidy)
-    factors = np.ones(allele_frequencies.shape + (ploidy + 1,))
+    log_factors = np.zeros(allele_frequencies.shape + (ploidy + 1,))
     for copies_drawn in range(ploidy):
         weight = np.maximum(allele_frequencies + copies_drawn * step, PRIOR_FLOOR * allele_frequencies)
-        factors[:, :, copies_drawn + 1] = factors[:, :, copies_drawn] * weight / (copies_drawn + 1)
-    return factors
+        log_factors[:, :, copies_drawn + 1] = log_factors[:, :, copies_drawn] + np.log(weight / (copies_drawn + 1))
+    return log_factors
 
 
-def sample_prior_totals(factors: np.ndarray) -> np.ndarray:
-    """``prior_total`` for each row of what ``sample_prior_factors`` returns."""
-    ploidy = factors.shape[2] - 1
+def log_sample_prior_totals(log_factors: np.ndarray) -> np.ndarray:
+    """``log_prior_total`` for each sample of what ``log_sample_prior_factors`` returns."""
+    ploidy = log_factors.shape[2] - 1
+    shifts = log_factors.max(axis=2)
+    factors = np.exp(log_factors - shifts[:, :, None])
     through = factors[:, 0, :]  # the total over the alleles so far, by the copies they use between them
-    for allele in range(1, factors.shape[1]):
+    for allele in range(1, factors.shape[1] - 1):
         with_allele = np.zeros_like(through)
         for dosage in range(ploidy + 1):
             with_allele[:, dosage:] += through[:, : ploidy + 1 - dosage] * factors[:, allele, dosage : dosage + 1]
         through = with_allele
-    return through[:, ploidy]
+    if factors.shape[1] == 1:
+        total = through[:, ploidy]
+    else:
+        total = (through[:, ::-1] * factors[:, -1, :]).sum(axis=1)
+    return np.log(total) + shifts.sum(axis=1)
 
 
 def count_log_likelihoods(
@@ -1826,17 +2008,21 @@ def count_log_likelihoods(
                     (neighbor_sum + marker.frequency) / (neighbor_weight + 1), FREQUENCY_LIMIT, 1 - FREQUENCY_LIMIT
                 )
                 frequency = np.broadcast_to(frequency, block.samples.shape)
-                log_prior = np.log(
-                    sample_prior_factors(np.stack([1 - frequency, frequency], axis=1), marker.inbreeding, block.ploidy)
+                log_prior = log_sample_prior_factors(
+                    np.stack([1 - frequency, frequency], axis=1), marker.inbreeding, block.ploidy
                 )
-                log_prior_totals = sum_over_genotypes(log_prior).log_totals
+                log_prior_totals = log_sample_prior_totals(log_prior)
                 posterior = posterior_pass(block, log_prior, log_prior_totals, want_genotype=False)
                 log_likelihoods[block.samples, index] += posterior.log_evidences
     return log_likelihoods
 
 
 def find_neighbors(
-    depths_by_marker: Sequence[Depths], ploidies: Sequence[int], model: TableModel, workers: int = 2
+    depths_by_marker: Sequence[Depths],
+    ploidies: Sequence[int],
+    model: TableModel,
+    workers: int = 2,
+    sample_names: Optional[Sequence[str]] = None,
 ) -> Neighbors:
     """Find each sample's neighbors, and how many of them it should use.
 
@@ -1849,10 +2035,17 @@ def find_neighbors(
     so does every sample of a table with fewer than two usable markers.
 
     The result holds each sample's chosen number of neighbors, ranked on
-    all the sampled markers.
+    all the sampled markers.  ``sample_names`` (positions when not given)
+    set the order the samples are worked on in, which breaks ties between
+    samples at the same distance.
     """
     sample_count = len(ploidies)
-    two_allele = [depths for depths in depths_by_marker if len(depths[0]) == 2]
+    # The work is done with the samples in the order of their names, so that its result does not depend on
+    # the order of the table's columns; the pairs found are then put back in that order.
+    names = sample_names if sample_names is not None else [str(index) for index in range(sample_count)]
+    order = np.array(order_of_names(names), dtype=int)
+    ploidies = [ploidies[index] for index in order]
+    two_allele = [np.asarray(depths)[order] for depths in depths_by_marker if len(depths[0]) == 2]
     sampled = two_allele[:: max(1, len(two_allele) // MARKERS_FOR_RANKING)][:MARKERS_FOR_RANKING]
     counts = [count for count in NEIGHBOR_COUNTS if count < sample_count]
     with Pool(workers) as pool:
@@ -1860,7 +2053,7 @@ def find_neighbors(
     called = [marker for marker in called if marker]
     if len(called) < 2 or len(counts) < 2:  # no markers to rank on and judge by, or nobody to be a neighbor
         nobody = np.array([], dtype=int)
-        return Neighbors(nobody, nobody)
+        return Neighbors(nobody, nobody, len(called))
 
     halves = (called[0::2], called[1::2])
     judged_step = max(1, len(halves[0]) // (MARKERS_FOR_CHOOSING // 2))
@@ -1871,8 +2064,8 @@ def find_neighbors(
 
     ranked = rank_neighbors(shares_by_sample(called), counts[-1])
     owner = np.repeat(np.arange(sample_count), chosen)
-    neighbor = np.concatenate([ranked[sample, :count] for sample, count in enumerate(chosen)])
-    return Neighbors(owner, neighbor.astype(int))
+    neighbor = np.concatenate([ranked[sample, :count] for sample, count in enumerate(chosen)]).astype(int)
+    return Neighbors(order[owner], order[neighbor], len(called))
 
 
 def neighbor_frequencies(
@@ -1908,19 +2101,23 @@ class BlockPriorSums:
     sample_weights: np.ndarray
 
 
+def expected_log_prior_by_sample(sums: Sequence[BlockPriorSums], inbreeding: float) -> float:
+    """``expected_log_prior`` without a prior on F, when every sample has frequencies of its own."""
+    total = 0.0
+    for block in sums:
+        log_factors = log_sample_prior_factors(block.frequencies, inbreeding, block.ploidy)
+        total += float((block.dosage_sums * log_factors).sum())
+        total -= float(block.sample_weights @ log_sample_prior_totals(log_factors))
+    return total
+
+
 def most_probable_inbreeding_by_sample(sums: Sequence[BlockPriorSums]) -> float:
     """``most_probable_inbreeding`` without a prior on F, when every sample has frequencies of its own."""
-
-    def expected_log_prior(inbreeding: float) -> float:
-        total = 0.0
-        for block in sums:
-            factors = sample_prior_factors(block.frequencies, inbreeding, block.ploidy)
-            total += float((block.dosage_sums * np.log(factors)).sum())
-            total -= float(block.sample_weights @ np.log(sample_prior_totals(factors)))
-        return total
-
     return golden_section_maximum(
-        expected_log_prior, LOWEST_INBREEDING, HIGHEST_INBREEDING, tolerance=INBREEDING_TOLERANCE
+        lambda inbreeding: expected_log_prior_by_sample(sums, inbreeding),
+        LOWEST_INBREEDING,
+        HIGHEST_INBREEDING,
+        tolerance=INBREEDING_TOLERANCE,
     )
 
 
@@ -1953,6 +2150,7 @@ def call_marker_with_neighbors(
         return first
     depths = np.asarray(depths)
     ploidies = np.asarray(ploidies)
+    refit_inbreeding = bool((ploidies[depths.sum(axis=1) > 0] > 1).any())   # F means nothing to haploids
     blocks = read_blocks(depths, ploidies, model, first.log_bias)
     inbreeding = first.inbreeding
     frequencies = neighbor_frequencies(
@@ -1967,10 +2165,8 @@ def call_marker_with_neighbors(
         final = pass_number == max_passes or (pass_number > 0 and change < INBREEDING_TOLERANCE)
         posteriors, table_sums, sample_sums = [], [], []
         for block in blocks:
-            priors = sample_prior_factors(frequencies[block.samples], inbreeding, block.ploidy)
-            posterior = posterior_pass(
-                block, np.log(priors), np.log(sample_prior_totals(priors)), want_genotype=final
-            )
+            log_priors = log_sample_prior_factors(frequencies[block.samples], inbreeding, block.ploidy)
+            posterior = posterior_pass(block, log_priors, log_sample_prior_totals(log_priors), want_genotype=final)
             posteriors.append(posterior)
             table_sums.append(prior_sums(block.ploidy, posterior))
             sample_sums.append(
@@ -1983,9 +2179,14 @@ def call_marker_with_neighbors(
             )
         if final:
             break
-        new_inbreeding = most_probable_inbreeding_by_sample(sample_sums)
-        change = abs(new_inbreeding - inbreeding)
-        inbreeding = new_inbreeding
+        if not refit_inbreeding:
+            change = 0.0
+            continue
+        found = most_probable_inbreeding_by_sample(sample_sums)
+        if expected_log_prior_by_sample(sample_sums, found) < expected_log_prior_by_sample(sample_sums, inbreeding):
+            found = inbreeding  # the search stopped at a lower peak
+        change = abs(found - inbreeding)
+        inbreeding = found
     copies = allele_copies(table_sums)
     table_frequencies = first.allele_frequencies
     if copies > 0.0:
@@ -2064,10 +2265,7 @@ def effective_ploidy(
         fit = call_at_own_ploidy if candidate == highest and call_at_own_ploidy else call(depths, scaled, model)
         if fit is None:
             return None
-        bias_log_prior = 0.0
-        if model.log_bias_sd >= SMALLEST_BIAS_SD:
-            bias_log_prior = -(fit.log_bias**2) / (2 * model.log_bias_sd**2)
-        log_evidence[candidate] = fit.log_evidence + bias_log_prior
+        log_evidence[candidate] = penalized_log_evidence(fit, model)
     if not log_evidence:  # an odd ploidy has no candidate
         return None
     # On a tie (a marker with a single allele fits every ploidy equally) the higher ploidy wins.
@@ -2124,7 +2322,7 @@ class TableScan:
     ``contigs`` lists every marker that will get records with the length of
     its Ref tag, for the VCF headers.  ``learning_depths`` holds the target
     read counts, ``[sample, allele]``, of the markers the table is learned
-    from, in the order of their ``marker_priority``, so that what is learned
+    from, in the order of their ``name_priority``, so that what is learned
     does not depend on the order of the table.  ``markers_with_reference_tags`` counts
     the markers found in ``--reference-tags`` and ``has_variants`` says
     whether any row has a Variants cell.
@@ -2137,11 +2335,6 @@ class TableScan:
     rows_together: bool
     markers_with_reference_tags: int
     has_variants: bool
-
-
-def marker_priority(clone_id: str) -> int:
-    """A number that depends on the marker's ID alone and is spread evenly over the markers."""
-    return int.from_bytes(hashlib.blake2b(clone_id.encode(), digest_size=8).digest(), "big")
 
 
 def target_depths(rows: Sequence[MadcRow], sample_count: int) -> Optional[np.ndarray]:
@@ -2164,7 +2357,7 @@ def scan_table(markers: Iterable[MarkerRows], sample_count: int, designs: Dict[s
     """Pass 1 over the markers.
 
     The markers to learn from are the ``LEARNING_MARKERS`` with the lowest
-    ``marker_priority`` among those with an alternate row.  Only their
+    ``name_priority`` among those with an alternate row.  Only their
     counts are held at any time.
     """
     contigs = []
@@ -2187,7 +2380,7 @@ def scan_table(markers: Iterable[MarkerRows], sample_count: int, designs: Dict[s
         ref_tag = design_tags(design, rows)[0] or _first_sequence(rows, "Ref")
         if ref_tag:
             contigs.append((clone_id, len(ref_tag)))
-        priority = marker_priority(clone_id)
+        priority = name_priority(clone_id)
         if len(kept) < LEARNING_MARKERS or priority < -kept[0][0]:
             depths = target_depths(rows, sample_count)
             if depths is not None:
@@ -2225,29 +2418,41 @@ def scan_madc(
 
 @dataclasses.dataclass
 class LearnedTable:
-    """What pass 1 learned: the read model, and each sample's neighbors (None when they are not used)."""
+    """What pass 1 learned: the read model, and each sample's neighbors (None when they are not used).
+
+    ``markers_for_model`` counts the markers with reads the read model was
+    learned from (0 for the default model).
+    """
 
     model: TableModel
     neighbors: Optional[Neighbors]
+    markers_for_model: int = 0
 
     @property
     def samples_with_neighbors(self) -> int:
         return len(set(self.neighbors.owner.tolist())) if self.neighbors is not None else 0
 
 
-def learn_table(scan: TableScan, ploidies: Sequence[int], jobs: int, use_neighbors: bool) -> LearnedTable:
+def learn_table(
+    scan: TableScan, ploidies: Sequence[int], jobs: int, use_neighbors: bool, sample_names: Sequence[str]
+) -> LearnedTable:
     """Learn the read model and, unless switched off, each sample's neighbors from the markers pass 1 kept.
 
     A table too small to learn the read model from gets the default model
     and no neighbors: what is too little to learn the one from is too
-    little to choose the other by.
+    little to choose the other by.  Samples are chosen and ties between
+    them broken by their names, so the order of the columns does not matter.
     """
     if not scan.learning_depths:
         return LearnedTable(DEFAULT_MODEL, None)
-    model = learn_table_model(scan.learning_depths, ploidies, workers=jobs)
-    if model is DEFAULT_MODEL or not use_neighbors:
+    model = learn_table_model(scan.learning_depths, ploidies, workers=jobs, sample_names=sample_names)
+    if model is DEFAULT_MODEL:
         return LearnedTable(model, None)
-    return LearnedTable(model, find_neighbors(scan.learning_depths, ploidies, model, workers=jobs))
+    markers_for_model = sum(bool(depths.any()) for depths in learning_markers(scan.learning_depths, MARKERS_SAMPLED))
+    if not use_neighbors:
+        return LearnedTable(model, None, markers_for_model)
+    neighbors = find_neighbors(scan.learning_depths, ploidies, model, workers=jobs, sample_names=sample_names)
+    return LearnedTable(model, neighbors, markers_for_model)
 
 
 # The learned table of this process.  It is the same for every marker and can be large (each
@@ -2453,7 +2658,8 @@ def format_record(
         info.append(f"NOUT={probable_outliers}")
         info.append("AF=" + ",".join(_decimal(frequency) for frequency in fit.allele_frequencies[1:]))
         info.append("PMC=" + _decimal(float(1.0 - fit.genotype_posteriors[has_reads].mean())))
-        info.append("F=" + _decimal(fit.inbreeding, 3))
+        if (ploidy_of[has_reads] > 1).any():  # F means nothing when every sample with reads is haploid
+            info.append("F=" + _decimal(fit.inbreeding, 3))
     if fit is not None and two_allele_model:
         if learned.model.log_bias_sd >= SMALLEST_BIAS_SD:
             # Written for the reference allele as updog reports it: below 1 it is over-represented.
@@ -2551,7 +2757,10 @@ def process_marker(task: MarkerTask, ploidies: Sequence[int], options: CallOptio
                 output.tallies[("markers", "skipped_not_placed_without_a_target")] += 1
                 return output
         elif options.genome_coordinates:
-            frame = genome_frame(task.genome_position, ref_tag, target)
+            frame, not_placed = genome_frame(task.genome_position, ref_tag, target)
+            if frame is None:
+                output.tallies[("markers", f"skipped_not_placed_{not_placed}")] += 1
+                return output
         if target is not None and site_types:
             depths, other_depths = target_allele_depths(rows, counts_by_row, sample_count)
             chromosome, position, alleles = task.clone_id, target.position, [target.ref_allele, target.alt_allele]
@@ -2669,41 +2878,41 @@ def _haplotype_record(
 ) -> Tuple[str, Counter, List[Tuple[int, str, str, int]]]:
     """The marker's haplotype record: the Ref tag, then every other tag sequence with reads.
 
-    Rows with the same sequence are added together.  Alternate alleles keep
-    the order of their first row in the MADC.  With a ``frame`` the record
-    is written on the genome; the allele table keeps the sequences of the
-    MADC, which for a marker on the reverse strand are the reverse
-    complements of the record's alleles.
+    Each sequence is written as a VCF allele on the strand of the record
+    (``vcf_sequence``), and rows whose alleles are then the same are added
+    together.  Alternate alleles keep the order of their first row in the
+    MADC.  With a ``frame`` the record is written on the genome.  The allele
+    table keeps the MADC's own sequence of each allele's first row, which
+    for a marker on the reverse strand is the reverse complement of the
+    record's allele.
     """
     sample_count = len(ploidies)
-    reference_sequence = vcf_reference_sequence(ref_tag)
-    rows_by_sequence: Dict[str, List[int]] = {reference_sequence: []}
+    reverse = frame is not None and frame.reverse
+    reference_allele = vcf_sequence(ref_tag, reverse)
+    rows_by_allele: Dict[str, List[int]] = {reference_allele: []}
     for index, row in enumerate(rows):
-        sequence = reference_sequence if row.sequence == ref_tag else row.sequence
-        rows_by_sequence.setdefault(sequence, []).append(index)
-    depth_by_sequence = {
-        sequence: _summed_counts(counts_by_row, indices, sample_count) for sequence, indices in rows_by_sequence.items()
+        rows_by_allele.setdefault(vcf_sequence(row.sequence, reverse), []).append(index)
+    depth_by_allele = {
+        allele: _summed_counts(counts_by_row, indices, sample_count) for allele, indices in rows_by_allele.items()
     }
-    alleles = [reference_sequence] + [
-        sequence for sequence in rows_by_sequence if sequence != reference_sequence and any(depth_by_sequence[sequence])
+    alleles = [reference_allele] + [
+        allele for allele in rows_by_allele if allele != reference_allele and any(depth_by_allele[allele])
     ]
+    # The record covers the whole Ref tag, so it starts at the tag's first base.
+    chromosome, position = (frame.chromosome, frame.first_base) if frame is not None else (clone_id, 1)
     # Haplotype records are called without an allelic bias, including those that happen to
     # have two alleles, so that every record of the file is called the same way.
-    chromosome, position, record_alleles = record_place(clone_id, frame, 1, alleles)
     line, tallies = format_record(
-        chromosome, position, clone_id, record_alleles,
-        [[depth_by_sequence[sequence][sample] for sequence in alleles] for sample in range(sample_count)],
+        chromosome, position, clone_id, alleles,
+        [[depth_by_allele[allele][sample] for allele in alleles] for sample in range(sample_count)],
         None, ploidies, options, two_allele_model=False,
     )
-    allele_table = [
-        (
-            allele_index,
-            ";".join(rows[index].allele_id for index in rows_by_sequence[sequence]) or ".",
-            sequence,
-            sum(depth_by_sequence[sequence]),
-        )
-        for allele_index, sequence in enumerate(alleles)
-    ]
+    allele_table = []
+    for allele_index, allele in enumerate(alleles):
+        indices = rows_by_allele[allele]
+        sequence = ref_tag if allele_index == 0 else rows[indices[0]].sequence
+        allele_ids = ";".join(rows[index].allele_id for index in indices) or "."
+        allele_table.append((allele_index, allele_ids, sequence, sum(depth_by_allele[allele])))
     return line, tallies, allele_table
 
 
@@ -2776,8 +2985,8 @@ def vcf_header(
         '##INFO=<ID=PMC,Number=1,Type=Float,Description="Estimated proportion of samples with a wrong genotype: '
         'one minus the mean of MPP over the samples with reads, whether or not the genotype passed the filters">',
         '##INFO=<ID=F,Number=1,Type=Float,Description="Fitted inbreeding of the record: above 0 an excess of '
-        'homozygotes, below 0 an excess of heterozygotes (-0.333 in one F1 family, -1 when every sample is as '
-        'heterozygous as its ploidy allows)">',
+        'homozygotes, below 0 an excess of heterozygotes (-1 when every sample is as heterozygous as its ploidy '
+        'allows)">',
     ]
     if two_allele_records:
         lines += [
@@ -2841,8 +3050,11 @@ def sort_vcf_by_position(path: Path, chromosomes: Sequence[str]) -> None:
     header_end = 0
     with path.open("rb") as handle:
         start = 0
+        in_header = True
         for line in handle:
-            if line.startswith(b"#"):
+            if in_header:
+                # The header ends with the #CHROM line; a record's CHROM may itself begin with #.
+                in_header = not line.startswith(b"#CHROM\t")
                 header_end = start + len(line)
             else:
                 chromosome, position, _ = line.split(b"\t", 2)
@@ -2855,7 +3067,7 @@ def sort_vcf_by_position(path: Path, chromosomes: Sequence[str]) -> None:
     in_order = path.with_name(path.name + ".sorting")
     with path.open("rb") as handle, in_order.open("wb") as sorted_handle:
         sorted_handle.write(handle.read(header_end))
-        for record in order.tolist():
+        for record in order:
             handle.seek(starts[record])
             sorted_handle.write(handle.read(lengths[record]))
     os.replace(in_order, path)
@@ -2904,10 +3116,17 @@ def run_call(args: argparse.Namespace) -> int:
     scan, markers = scan_madc(madc, layout, designs)
     if not scan.marker_count:
         raise MadcError(f"MADC has no allele rows: {madc}")
+    # Without genome positions a marker's CloneID is the CHROM of its records; it is always their ID.
+    for clone_id, _ in scan.contigs:
+        problem = vcf_name_problem(clone_id, as_chromosome=genome_positions is None)
+        if problem:
+            raise MadcError(f"CloneID {clone_id!r} cannot be written in a VCF: {problem}")
     overflow_warning = scan.count_overflow.warning(madc)
     if overflow_warning:
         print(overflow_warning, file=sys.stderr)
-    learned = learn_table(scan, ploidies, args.jobs, use_neighbors=not args.no_neighbors)
+    learned = learn_table(
+        scan, ploidies, args.jobs, use_neighbors=not args.no_neighbors, sample_names=sample_names
+    )
     set_learned_table(learned)
     learned_after = time.time() - started
     print("Model: " + model_description(learned, len(sample_names)), file=sys.stderr)
@@ -2997,7 +3216,9 @@ def run_call(args: argparse.Namespace) -> int:
         "model": model_description(learned, len(sample_names)),
         "learned": {
             "from_this_table": model is not DEFAULT_MODEL,
-            "markers_learned_from": len(scan.learning_depths),
+            "markers_kept_for_learning": len(scan.learning_depths),
+            "markers_the_model_was_learned_from": learned.markers_for_model,
+            "markers_neighbors_were_found_from": learned.neighbors.markers_ranked_on if learned.neighbors else 0,
             "overdispersion": round(model.overdispersion, 4),
             "background_rate": model.background_rate,
             "log_bias_sd": model.log_bias_sd,
@@ -3072,6 +3293,20 @@ def run_call(args: argparse.Namespace) -> int:
         print(
             f"{not_placed:,} markers have no records because their target could not be identified, and the "
             "position given is that of the target; give --reference-tags if you have them",
+            file=sys.stderr,
+        )
+    needs_bases = tallies.get(("markers", "skipped_not_placed_target_needs_bases_before_the_tag"), 0)
+    if needs_bases:
+        print(
+            f"{needs_bases:,} markers have no records because their target is an insertion or deletion at the "
+            "start of the tag whose place on the genome depends on bases before the tag",
+            file=sys.stderr,
+        )
+    before_start = tallies.get(("markers", "skipped_not_placed_tag_before_chromosome_start"), 0)
+    if before_start:
+        print(
+            f"{before_start:,} markers have no records because, at the position and strand given, their tag "
+            "would start before the chromosome; check those lines of the genome positions",
             file=sys.stderr,
         )
     print(f"Wrote QC to {qc_path}", file=sys.stderr)

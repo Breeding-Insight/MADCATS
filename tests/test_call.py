@@ -22,6 +22,7 @@ import math
 import random
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -135,7 +136,7 @@ def log_multinomial_coefficient(depths):
 def prior_probabilities(allele_frequencies, inbreeding, ploidy):
     """The prior probability of every genotype, by listing them: ``{genotype: probability}``."""
     log_factors = call.log_prior_factors(allele_frequencies, inbreeding, ploidy)
-    log_total = call.log_prior_total(log_factors, ploidy)
+    log_total = call.log_prior_total(log_factors, ploidy, inbreeding)
     return {
         tuple(genotype): math.exp(
             sum(log_factors[allele][dosage] for allele, dosage in enumerate(genotype)) - log_total
@@ -247,9 +248,31 @@ class GenotypePriorTests(unittest.TestCase):
     def test_a_high_ploidy_does_not_round_the_prior_to_zero(self):
         log_factors = call.log_prior_factors([0.9995, 0.0005], -0.5, 48)
         self.assertTrue(all(math.isfinite(value) for row in log_factors for value in row))
-        self.assertTrue(math.isfinite(call.log_prior_total(log_factors, 48)))
+        self.assertTrue(math.isfinite(call.log_prior_total(log_factors, 48, -0.5)))
         fit = call.call_marker([[100, 0]] * 10, [48] * 10, call.DEFAULT_MODEL)
         self.assertEqual(fit.genotypes[:, 0].tolist(), [48] * 10)
+
+
+    def test_prior_total_agrees_with_the_sum_over_genotypes(self):
+        # At F of 0 and above the total has a closed form; below 0 it is summed.  Both against the log-scale sum.
+        generator = random.Random(2)
+        for _ in range(300):
+            ploidy, alleles = generator.choice([1, 2, 4, 6, 8, 12]), generator.choice([2, 3, 6, 40])
+            frequencies = [generator.random() + 1e-4 for _ in range(alleles)]
+            frequencies = [frequency / sum(frequencies) for frequency in frequencies]
+            inbreeding = generator.uniform(-1.0, 0.98)
+            log_factors = call.log_prior_factors(frequencies, inbreeding, ploidy)
+            expected = call.sum_over_genotypes(np.array([log_factors])).log_totals[0]
+            self.assertAlmostEqual(call.log_prior_total(log_factors, ploidy, inbreeding), expected, places=9)
+            per_sample = call.log_sample_prior_totals(np.array([log_factors] * 2), inbreeding)
+            np.testing.assert_allclose(per_sample, [expected] * 2, rtol=0, atol=1e-9)
+
+    def test_many_alleles_at_a_high_ploidy_and_a_high_f(self):
+        # 40 alleles at ploidy 8: each sample carries a different one.  The F search reaches 0.98.
+        log_factors = call.log_prior_factors([1 / 40] * 40, 0.978, 8)
+        self.assertAlmostEqual(call.log_prior_total(log_factors, 8, 0.978), 24.53977696, places=6)
+        fit = call.call_marker(150 * np.eye(40, dtype=int), [8] * 40, call.DEFAULT_MODEL)
+        self.assertEqual([int(genotype.argmax()) for genotype in fit.genotypes], list(range(40)))
 
 
 class SumOverGenotypesTests(unittest.TestCase):
@@ -364,22 +387,24 @@ class MarkerCallTests(unittest.TestCase):
         # Below F of 0 the expected share of copies is not the best frequency.  Taken as it is, it would move
         # this marker from 0.44 to 0.35 and make its reads 8 log units less probable.
         depths = [[100, 0]] * 5 + [[50, 50]] * 3 + [[0, 100]] * 2
-        evidence = [
-            call.call_marker_at_bias(depths, [2] * 10, call.DEFAULT_MODEL, fixed_inbreeding=-0.6,
-                                     start=([0.56, 0.44], -0.6), max_passes=passes).log_evidence
-            for passes in (0, 1, 2, 5, 100)
-        ]
-        self.assertEqual(evidence, sorted(evidence))
+        for start, must_rise in ((0.44, False), (0.15, True)):
+            evidence = [
+                call.call_marker_at_bias(depths, [2] * 10, call.DEFAULT_MODEL, fixed_inbreeding=-0.6,
+                                         start=([1 - start, start], -0.6), max_passes=passes).log_evidence
+                for passes in (0, 1, 2, 5, 100)
+            ]
+            self.assertEqual(evidence, sorted(evidence), start)
+            if must_rise:   # from a poor start the fit has to move, not merely stay put
+                self.assertGreater(evidence[-1], evidence[0] + 1)
         # With F fitted, on markers of a family and with three alleles, at every number of passes.
         generator = np.random.default_rng(4)
         for ploidy, alleles in ((2, 2), (4, 2), (4, 3), (6, 2)):
             for _ in range(3):
-                genotypes = generator.multinomial(ploidy, [1 / alleles] * alleles, size=1)
-                copies = np.repeat(genotypes, 2, axis=0)   # two parents; their children draw half of each
+                parents = generator.multinomial(ploidy, [1 / alleles] * alleles, size=2)   # two parents
                 children = [np.bincount(np.concatenate([generator.choice(np.repeat(np.arange(alleles), parent),
                                                                          ploidy // 2, replace=False)
-                                                        for parent in copies]), minlength=alleles)
-                            for _ in range(30)]
+                                                        for parent in parents]), minlength=alleles)
+                            for _ in range(30)]   # each child draws half of each parent's copies
                 depths = [generator.multinomial(int(generator.integers(5, 60)), child / ploidy) for child in children]
                 scores = []
                 for passes in (0, 1, 2, 4, 8, 100):
@@ -513,6 +538,33 @@ class FirstPassTests(unittest.TestCase):
         ]
         self.assertIsNot(learned[0], call.DEFAULT_MODEL)
         self.assertEqual(learned[0], learned[1])
+
+
+    def test_typical_inbreeding_needs_samples_above_ploidy_one(self):
+        # Haploids learn the read model but say nothing of F.  One diploid with two reads is not enough either:
+        # whether its reads are REF and ALT or both REF would push F to -1 or to +0.96.
+        haploid = np.tile([[100, 0], [0, 100]], (75, 1))
+        for diploid_reads in ([1, 1], [2, 0]):
+            table = [np.vstack([haploid, [diploid_reads]]), np.vstack([haploid, [[0, 0]]]),
+                     np.vstack([haploid, [[0, 0]]])]
+            model = call.learn_table_model(table, [1] * 150 + [2], workers=1)
+            self.assertIsNot(model, call.DEFAULT_MODEL)
+            self.assertEqual(model.inbreeding_prior, call.DEFAULT_MODEL.inbreeding_prior)
+        # The diploid left out of the 150 samples learned from, and one marker read only in it.
+        names = [f"s{number}" for number in range(151)]
+        left_out = call.order_of_names(names)[-1]
+        ploidies = [1] * 151
+        ploidies[left_out] = 2
+        alternating = np.tile([[100, 0], [0, 100]], (76, 1))[:151]
+        only_left_out = np.zeros_like(alternating)
+        only_left_out[left_out] = [55, 45]
+        scan = types.SimpleNamespace(learning_depths=[alternating, alternating, only_left_out])
+        learned = call.learn_table(scan, ploidies, 1, False, names)
+        self.assertEqual(learned.model.inbreeding_prior, call.DEFAULT_MODEL.inbreeding_prior)
+        self.assertFalse(learned.inbreeding_learned)
+        self.assertEqual(learned.markers_for_model, 2)   # the third has reads only in a sample left out
+        fit = call.call_marker(alternating, ploidies, learned.model)   # the diploid's 100 REF reads
+        self.assertGreater(fit.genotype_posteriors[left_out], 0.99)
 
 
 class NeighborTests(unittest.TestCase):
@@ -1220,12 +1272,21 @@ class TablesWithoutPrimersTests(CommandTestCase):
         # Written against another Ref tag, or edited: the place is off the tag, or the bases are not the tag's.
         ref_tag = "ACGTACGTAC"
         row_sequence = with_base(ref_tag, 2, "T")
-        for cell in ("2:G>A", "0:A>T", "11:A>T", "3:GAA>G", "9:ACG>A", "clip=12"):
+        for cell in ("2:G>A", "0:A>T", "11:A>T", "3:GAA>G", "9:ACG>A", "clip=12", "2:C>G", "2:C>C"):
             row = call.MadcRow("M1|RefMatch", "RefMatch", row_sequence, (1,), cell)
             self.assertIs(call.table_events(row, ref_tag), call.NOT_UNDERSTOOD, cell)
         for cell in ("2:C>T", "1:AC>A", "10:C>CGG", "1:.>GG", "clip=3"):
             row = call.MadcRow("M1|RefMatch", "RefMatch", row_sequence, (1,), cell)
             self.assertIsNot(call.table_events(row, ref_tag), call.NOT_UNDERSTOOD, cell)
+
+
+    def test_substitution_after_an_insertion_is_read_where_the_insertion_moved_it(self):
+        ref_tag = "ACGTACGTAC"
+        row_sequence = ref_tag[:3] + "GG" + ref_tag[3:6] + "A" + ref_tag[7:]   # GG after base 3, then 7:G>A
+        row = call.MadcRow("M1|AltMatch", "AltMatch", row_sequence, (1,), "3:G>GGG;7:G>A")
+        self.assertIsNot(call.table_events(row, ref_tag), call.NOT_UNDERSTOOD)
+        row = call.MadcRow("M1|AltMatch", "AltMatch", row_sequence, (1,), "3:G>GGG;7:G>C")
+        self.assertIs(call.table_events(row, ref_tag), call.NOT_UNDERSTOOD)
 
 
 class HaplotypeVcfTests(CommandTestCase):
@@ -1306,16 +1367,17 @@ class HaplotypeVcfTests(CommandTestCase):
         self.assertEqual(self.qc["vcfs"]["haplotype"]["genotypes_called"], 5)
 
 
-    def test_ambiguity_codes_are_written_as_bases_on_the_strand_of_the_record(self):
-        # VCF takes the alphabetically first base an ambiguity code stands for, on the strand it is written on.
+    def test_haplotype_record_with_an_ambiguity_code_is_not_written(self):
+        # VCF has no base for "A or G" in ALT; one base in REF could equal an allele that was read.
+        rows = [("M1", "Ref", "ACGRACGT", [30, 12, 0]), ("M1", "Alt", "ATGRACGT", [0, 14, 20]),
+                ("M1", "AltMatch", "ATGAACGT", [0, 10, 9]),
+                ("M2", "Ref", "ACGTACNT", [30, 12, 0]), ("M2", "Alt", "ATGTACNT", [0, 14, 20])]
+        _, _, records = self.vcf(self.call_madc(self.write_madc(rows, ["s1", "s2", "s3"]), "--vcf", "haplotype"),
+                                 "haplotype")
+        self.assertEqual([(record["ID"], record["REF"]) for record in records], [("M2", "ACGTACNT")])   # N is a base
+        self.assertEqual(self.qc["vcfs"]["haplotype"]["skipped_ambiguity_code"], 1)
         self.assertEqual(call.vcf_sequence("ACGR"), "ACGA")
         self.assertEqual(call.vcf_sequence("ACGR", reverse=True), "CCGT")   # R read on the other strand is Y
-        rows = [("M1", "Ref", "ACGRACGT", [30, 12, 0]), ("M1", "Alt", "ATGRACGT", [0, 14, 20])]
-        _, _, (record,) = self.vcf(self.call_madc(self.write_madc(rows, ["s1", "s2", "s3"]), "--vcf", "haplotype"),
-                                   "haplotype")
-        self.assertEqual((record["REF"], record["ALT"]), ("ACGAACGT", ["ATGAACGT"]))
-        with open(self.dir / "calls.haplotypes.alleles.csv") as handle:   # the table keeps the MADC's sequences
-            self.assertEqual([line["AlleleSequence"] for line in csv.DictReader(handle)], ["ACGRACGT", "ATGRACGT"])
 
 
 def simulated_genome(length=400, seed=3):
@@ -1532,6 +1594,15 @@ class GenomePositionTests(CommandTestCase):
             number for number, line in enumerate(lines) if not line.startswith("#")
         ))
         self.assertEqual(len(lines) - sum(line.startswith("#") for line in lines), 6)
+
+    def test_a_marker_gets_the_same_genotypes_on_either_strand(self):
+        genotypes = []
+        for reverse in (False, True):
+            rows = self.substitution_rows("m", 100, reverse, 111, 122)[0]
+            prefix = self.call_with_positions(rows, [("m", "chr7", 112, "-" if reverse else "+")])
+            genotypes.append({kind: [sample["GT"] for sample in self.vcf(prefix, kind)[2][0]["samples"]]
+                              for kind in ("target", "haplotype")})
+        self.assertEqual(genotypes[0], genotypes[1])
 
     def test_tag_is_not_placed_when_its_target_depends_on_bases_before_it(self):
         # Genome 100-104 is GAACT and the tag starts at 101.  Deleting one A of the tag's first two can sit
@@ -1816,6 +1887,9 @@ class CommandBehaviorTests(CommandTestCase):
             # A typo on the first line of a table without a header is not taken for a header.
             ("s1,-4\ns2,6\n", "not a whole number"),
             ("s1,6x\ns2,6\n", "not a whole number"),
+            ("s1,\ns2,6\n", "not a whole number"),
+            ("s1,NA\ns2,6\n", "not a whole number"),
+            ("s1,four\ns2,6\n", "not a whole number"),
             ("s1,0\n", "at least 1"),
         ):
             path.write_text(content)

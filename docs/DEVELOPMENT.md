@@ -2265,9 +2265,16 @@ Design:
   300 sample-marker observations of two reads or more gets default values
   (overdispersion 50, background rate 0.002, no bias, F near 0) and no
   neighbors. One read says nothing of the overdispersion or F. The typical
-  F needs 300 such observations from samples above ploidy 1, since F does
-  nothing at ploidy 1; with fewer it keeps the default (0, width 0.2). The
-  VCF header and the QC JSON say when defaults were used.
+  F is learned only from markers where the called genotypes carry both
+  alleles. A marker where every sample is called the same homozygote says
+  nothing about F: the missing allele's best frequency is 0, and then every
+  F fits the reads equally well. The fit keeps each allele at half a copy or
+  more, and that half copy alone favors the highest F, so such markers are
+  left out. They still count for the read model. The typical F needs 300
+  observations of two reads or more from samples above ploidy 1 at the
+  markers it is learned from, since F does nothing at ploidy 1; with fewer
+  it keeps the default (0, width 0.2). The VCF header and the QC JSON say
+  when defaults were used.
 - **Neighbors.** In a table with several
   groups or families, one allele frequency per marker fits no sample well.
   The command ranks each sample's nearest neighbors. Each sample uses 0, 5,
@@ -2311,9 +2318,9 @@ Design:
 - **Input checks.** A CloneID must be a name VCF allows as CHROM (without
   `--genome-positions`) and as ID, and a `Chrom` must be one it allows as
   CHROM. A sample name may not hold a tab or a line break. A first line of
-  the ploidy file is a header only if its second column names the ploidy
-  (`ploidy`, `Ploidy level`), so a typo such as `6x`, `NA` or an empty cell
-  is an error and not a skipped header. A Variants cell whose events do not
+  the ploidy file is a header only if its second column is `ploidy` or
+  `ploidy level`, in any case, so a typo such as `6x`, `NA`, `ploidy=4` or
+  an empty cell is an error and not a skipped header. A Variants cell whose events do not
   fit is treated like one this version cannot read: the row is left out and
   counted. An event must sit on the Ref tag with the tag's bases, must
   change something, and a substitution's new base must be the row's.
@@ -2364,7 +2371,7 @@ updog and polyRAD are named where they use the same method, so that a user
 of those tools can relate the two. The docstring of `madcats_call.py` gives
 the full references.
 
-Tests (`tests/test_call.py`, 105 tests):
+Tests (`tests/test_call.py`, 106 tests):
 
 - **Against updog 2.1.7.** updog has the same two-allele read model and two
   of the same priors, so its numbers are an independent check.
@@ -2384,7 +2391,9 @@ Tests (`tests/test_call.py`, 105 tests):
   with the simulated genotypes.
 - **Properties.** No pass of a fit lowers what it maximizes, on markers of
   a family and with three alleles. What is learned, and each sample's
-  neighbors, do not depend on the order of the columns.
+  neighbors, do not depend on the order of the columns. Markers with one
+  allele called, with or without a stray read of the other, leave the
+  default F prior in place.
 - **Genome coordinates.** Markers are cut from a simulated genome. Each
   record's REF must equal the genome at POS, and applying ALT must give the
   Alt haplotype. This is checked for SNPs and indels on both strands.
@@ -2568,8 +2577,9 @@ was built.
 **Code review fixes (December 2026).** A review of the code found these
 faults. Each is fixed and has a test. A second review of the fixes found
 that three of them broke something or were incomplete (the prior's total,
-ambiguity codes and learning F in mixed-ploidy tables); the table gives
-the fixes as they now stand.
+ambiguity codes and learning F in mixed-ploidy tables), and a third found
+two more gaps (markers with one allele called, and the ploidy-file
+header); the table gives the fixes as they now stand.
 
 | Fault | Fix |
 |---|---|
@@ -2578,9 +2588,10 @@ the fixes as they now stand.
 | An indel at the start of a tag could shift every record of the marker by a base when the repeat it sits in goes on before the tag; a tag could be placed before position 1 | Such markers are not placed and are counted in the QC JSON |
 | Sorting by genome position copied records twice when a chromosome name began with # | The header ends at the #CHROM line |
 | The order of the columns changed which samples were learned from, and broke ties between neighbors | Samples are chosen and worked on in the order of a hash of their names |
-| A ploidy-file typo on the first line (`6x`, `-4`, `NA`, empty) was skipped as a header, and the sample took the default ploidy | Only a first line whose second column names the ploidy is a header |
+| A ploidy-file typo on the first line (`6x`, `-4`, `NA`, `ploidy=4`, empty) was skipped as a header, and the sample took the default ploidy | Only a first line whose second column is `ploidy` or `ploidy level` is a header |
 | A Variants cell written against other sequences was read as if it fitted, and could write a SNP the row does not carry or REF = ALT | Its events are checked against the tag and the row |
 | 300 samples with one read each passed the threshold for learning; F was fitted for haploids; a table of haploids, or one diploid sample, set the typical F for diploids | Only samples with two reads or more count; F is 0 at ploidy 1 and left out of the VCF; the typical F needs 300 observations above ploidy 1 |
+| Markers where every sample is called the same homozygote pulled the typical F toward its highest value: a table of only such markers learned F = 0.96 with width 0.02 | They are left out of learning F and of its 300 observations, and still count for the read model |
 | Allele frequencies could add up to more than 1 when every sample was an outlier | They are normalized, and the chance of not being an outlier is worked out directly |
 | CloneIDs or chromosome names that VCF does not allow (a comma, a space) gave files bcftools rejects; ambiguity codes reached ALT | Such names are errors; a haplotype record with an ambiguity code other than N is not written |
 | The prior underflowed at ploidy 48, and (after the first fix) with many alleles at a high F | Kept as logarithms; at F of 0 and above its total has a closed form, below 0 it is a plain sum that cannot underflow |
@@ -2611,7 +2622,13 @@ fixes and 86.0 s after; calling took 7.4 s before and 8.2 s after. Keeping
 one set of worker processes for the model search saved about 1 s per
 table. The second round of fixes changed no genotype on the 16 tables. On
 the small DHE MADC (564 diploids, 380 markers) it left out 2 haplotype
-records with ambiguity codes and changed nothing else.
+records with ambiguity codes and changed nothing else. Leaving markers
+with one allele called out of learning F changed no learned value and no
+genotype on the 16 tables or on the small DHE MADC. Of the 100 markers F
+is learned from, 16 have one allele called in the DHE MADC, 11 in alfalfa
+and 21 in sweetpotato. In alfalfa the typical F stayed at -0.04. In
+sweetpotato it moved from -0.12 to -0.16 (width 0.4), which changed 35 of
+67,888 genotypes at 1,000 markers, none with a posterior above 0.9.
 
 Below F = 0 a fit can stop at a frequency that is not the best one, where
 the way to the better one is worse. A made-up marker shows it (24
@@ -2770,7 +2787,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 361 unit and end-to-end tests across ten files:
+The suite contains 362 unit and end-to-end tests across ten files:
 
 - `test_madcats.py` (93): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (28), `test_read_continuation.py` (27), and `test_reading_ties.py` (16):
@@ -2780,7 +2797,7 @@ The suite contains 361 unit and end-to-end tests across ten files:
   real `mappy` aligner are skipped when `mappy` is not installed)
 - `test_tiled_markers.py` (6): tiled markers across `generate`, `filter-paralogs`, and `call`
   (1 `mappy` test is skipped when `mappy` is not installed)
-- `test_call.py` (105): the genotype caller `call`: its model against updog's numbers, against
+- `test_call.py` (106): the genotype caller `call`: its model against updog's numbers, against
   listings of every genotype and against stored calls, then the command. The file is skipped
   when numpy is not installed, and so are the eight tests in other files that run `call`
 - `test_example.py` (5): bundled `examples/madcats-demo` project against simulated truth

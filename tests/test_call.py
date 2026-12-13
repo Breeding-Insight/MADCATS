@@ -503,7 +503,10 @@ class FirstPassTests(unittest.TestCase):
         # No sample is heterozygous, so nothing shows a bias, and the few reads of the other allele
         # that homozygotes show must not be taken for heterozygotes with a strong bias.
         table = simulated_two_allele_markers(20, 2, markers=20, samples=40, genotypes="inbred", background_rate=0.005)
-        learned = call.learn_table_model(table, [2] * 40, workers=1)
+        scan = types.SimpleNamespace(learning_depths=[np.array(depths) for depths in table])
+        learned_table = call.learn_table(scan, [2] * 40, 1, False, [f"s{number}" for number in range(40)])
+        self.assertTrue(learned_table.inbreeding_learned)
+        learned = learned_table.model
         self.assertEqual(learned.log_bias_sd, 0.0)
         self.assertEqual(learned.background_rate, 0.005)
         self.assertTrue(10 < learned.overdispersion < 40, msg=learned)   # simulated with 20
@@ -520,6 +523,24 @@ class FirstPassTests(unittest.TestCase):
         self.assertEqual(without_bias.width, 0.0)
         self.assertAlmostEqual(with_bias.width, 0.5, delta=0.15)
 
+
+    def test_markers_with_one_allele_called_say_nothing_about_inbreeding(self):
+        # Every sample is called homozygous for REF, with or without a stray ALT read.  The half copy of ALT
+        # the fit keeps would favor the highest F: a table of such markers learned F = 0.96 with width 0.02.
+        all_ref = np.array([[100, 0]] * 150)
+        one_stray_read = all_ref.copy()
+        one_stray_read[0] = [99, 1]
+        names = [f"s{number}" for number in range(150)]
+        for marker in (all_ref, one_stray_read):
+            self.assertIsNone(call.inbreeding_profile(marker, [2] * 150, TableModel(50.0, 0.002)))
+            learned = call.learn_table(types.SimpleNamespace(learning_depths=[marker, marker]), [2] * 150, 1, False,
+                                       names)
+            self.assertIsNot(learned.model, call.DEFAULT_MODEL)   # they still count for the read model
+            self.assertIs(learned.model.inbreeding_prior, call.DEFAULT_MODEL.inbreeding_prior)
+            self.assertFalse(learned.inbreeding_learned)
+        one_heterozygote = all_ref.copy()
+        one_heterozygote[0] = [50, 50]
+        self.assertIsNotNone(call.inbreeding_profile(one_heterozygote, [2] * 150, TableModel(50.0, 0.002)))
 
     def test_samples_with_one_read_do_not_count_toward_learning(self):
         # 300 samples with reads, none with two: a single read says nothing of the overdispersion or F.
@@ -1890,6 +1911,7 @@ class CommandBehaviorTests(CommandTestCase):
             ("s1,\ns2,6\n", "not a whole number"),
             ("s1,NA\ns2,6\n", "not a whole number"),
             ("s1,four\ns2,6\n", "not a whole number"),
+            ("s1,ploidy=4\ns2,6\n", "not a whole number"),
             ("s1,0\n", "at least 1"),
         ):
             path.write_text(content)

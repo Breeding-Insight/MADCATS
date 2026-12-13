@@ -59,7 +59,8 @@ the background rate, the spread of the allelic bias over markers (0: the
 table shows no bias) and the typical F with its width.  Each is the value
 under which the reads of a sample of two-allele markers are most probable,
 with every marker's genotypes, frequencies, F and bias summed or fitted out.
-This is empirical Bayes.
+This is empirical Bayes.  F is learned only from markers where both alleles
+are called, since a marker with one allele says nothing about F.
 
     New here: the log-bias and the F of a marker are taken to be normally
     distributed over the markers of a table.
@@ -355,10 +356,10 @@ def read_ploidy_table(path: Path) -> Dict[str, int]:
     """Read sample ploidies from a two-column table: sample name, ploidy.
 
     Columns are separated by a tab or a comma.  A first line whose second
-    column names the ploidy (``sample,ploidy`` or ``Sample<TAB>Ploidy
-    level``) is a header and skipped.  Any other ploidy that is not a whole
-    number of 1 or more is an error, so that a typo such as ``6x``, ``NA``
-    or an empty cell is not mistaken for a header.
+    column is ``ploidy`` or ``ploidy level``, in any case, is a header and
+    skipped.  Any other ploidy that is not a whole number of 1 or more is
+    an error, so that a typo such as ``6x``, ``NA``, ``ploidy=4`` or an
+    empty cell is not mistaken for a header.
     """
     ploidy_by_sample: Dict[str, int] = {}
     first_line = True
@@ -370,7 +371,7 @@ def read_ploidy_table(path: Path) -> Dict[str, int]:
             if len(fields) < 2:
                 raise MadcError(f"{path} line {line_number}: expected a sample name and a ploidy")
             name, value = fields[0], fields[1]
-            is_header = first_line and "ploidy" in value.lower()
+            is_header = first_line and value.lower() in ("ploidy", "ploidy level")
             first_line = False
             if is_header:
                 continue
@@ -1725,9 +1726,20 @@ def bias_profile(depths: Depths, ploidies: Sequence[int], model: TableModel) -> 
 
 
 def inbreeding_profile(depths: Depths, ploidies: Sequence[int], model: TableModel) -> Optional[Profile]:
-    """One marker's log-evidence over the inbreeding F, at the marker's own best bias."""
+    """One marker's log-evidence over the inbreeding F, at the marker's own best bias.
+
+    Returns None for a marker without reads, and for a marker whose called
+    genotypes carry only one allele.  Such a marker says nothing about F:
+    with no copies of the other allele, that allele's best frequency is 0,
+    and every F then gives the reads the same probability.  The fit keeps
+    every allele at half a copy or more, and that half copy alone would
+    favor the highest F.
+    """
     fit = call_marker(depths, ploidies, model)
     if fit is None:
+        return None
+    called = fit.genotypes[fit.genotypes[:, 0] >= 0]
+    if (called > 0).any(axis=0).sum() < 2:
         return None
     reads = marker_reads(depths, ploidies, model)  # the same at every F
     log_evidences = [
@@ -1751,14 +1763,16 @@ def profiles_of_markers(
     ploidies: Sequence[int],
     model: TableModel,
     pool,
-) -> Tuple[List[float], List[List[float]]]:
+) -> Tuple[List[float], List[List[float]], List[int]]:
     """Run ``profile`` on every marker in the worker processes of ``pool``.
 
-    Returns the shared grid and one row per marker with reads.
+    Returns the shared grid (empty when no marker has a profile), one row per
+    marker with a profile, and the positions of those markers in ``markers``.
     """
     found = pool.map(functools.partial(profile, ploidies=ploidies, model=model), markers, chunksize=4)
-    found = [marker for marker in found if marker]
-    return found[0][0], [log_evidences for _, log_evidences in found]
+    profiled = [index for index, marker in enumerate(found) if marker]
+    grid = found[profiled[0]][0] if profiled else []
+    return grid, [found[index][1] for index in profiled], profiled
 
 
 def name_priority(name: str) -> int:
@@ -1823,8 +1837,10 @@ def learn_table_model(
     The sample is ``learning_sample``.  A table whose sample holds fewer
     than ``MIN_GENOTYPES_TO_LEARN`` samples with two reads or more
     (``informative_genotypes``) gets ``DEFAULT_MODEL`` instead.  The typical
-    F needs as many of ploidy 2 and more; with fewer it keeps the default
-    model's.
+    F is learned only from markers whose called genotypes carry two alleles
+    (``inbreeding_profile``), and needs as many samples of ploidy 2 and more
+    at those markers.  With fewer, the model keeps the default F prior, the
+    very object ``DEFAULT_MODEL`` holds, which is how ``learn_table`` tells.
 
     The overdispersion is found by a one-dimensional search at a starting
     background rate.  The background rate then steps along
@@ -1847,7 +1863,7 @@ def learn_table_model(
             key = (round(overdispersion, 6), background_rate)
             if key not in tried:
                 read_model = TableModel(overdispersion, background_rate)
-                grid, log_evidences = profiles_of_markers(bias_profile, sample, ploidies, read_model, pool)
+                grid, log_evidences, _ = profiles_of_markers(bias_profile, sample, ploidies, read_model, pool)
                 tried[key] = bias_spread(grid, log_evidences)
                 if report:
                     report(
@@ -1886,15 +1902,16 @@ def learn_table_model(
             )
         overdispersion, background_rate = max(tried, key=lambda key: tried[key].log_likelihood)
         model = TableModel(overdispersion, background_rate, log_bias_sd=tried[overdispersion, background_rate].width)
-        if informative_genotypes(sample, ploidies, lowest_ploidy=2) < MIN_GENOTYPES_TO_LEARN:
+        grid, log_evidences, profiled = profiles_of_markers(inbreeding_profile, sample, ploidies, model, pool)
+        profiled_depths = [sample[index] for index in profiled]
+        if informative_genotypes(profiled_depths, ploidies, lowest_ploidy=2) < MIN_GENOTYPES_TO_LEARN:
             if report:
-                report("too few genotypes of ploidy 2 and more to learn the typical inbreeding: the default is used")
+                report("too few genotypes of ploidy 2 and more at markers with two alleles called to learn the "
+                       "typical inbreeding: the default is used")
             return dataclasses.replace(model, inbreeding_prior=DEFAULT_MODEL.inbreeding_prior)
-
-        grid, log_evidences = profiles_of_markers(inbreeding_profile, sample, ploidies, model, pool)
         typical = most_probable_normal(grid, log_evidences, centers=grid[::2], widths=INBREEDING_WIDTHS)
         if report:
-            report(f"typical inbreeding {typical.center:.2f}, width {typical.width}")
+            report(f"typical inbreeding {typical.center:.2f}, width {typical.width}, from {len(profiled)} markers")
         return dataclasses.replace(model, inbreeding_prior=NormalPrior(typical.center, typical.width))
 
 
@@ -2385,7 +2402,7 @@ def target_depths(rows: Sequence[MadcRow], sample_count: int) -> Optional[np.nda
     if not any(row.category in ALTERNATE_CATEGORIES for row in rows):
         return None
     counts_by_row, _ = _without_negative_cells(rows)
-    return np.array(target_allele_depths(rows, counts_by_row, sample_count)[0], dtype=np.int32)
+    return np.array(target_allele_depths(rows, counts_by_row, sample_count)[0], dtype=np.int64)
 
 
 def design_tags(design: Optional[Locus], rows: Sequence[MadcRow]) -> Tuple[str, str, Optional[int]]:
@@ -2493,11 +2510,11 @@ def learn_table(
     model = learn_table_model(scan.learning_depths, ploidies, workers=jobs, sample_names=sample_names)
     if model is DEFAULT_MODEL:
         return LearnedTable(model, None)
-    sample, sample_ploidies = learning_sample(
+    sample, _ = learning_sample(
         scan.learning_depths, ploidies, sample_names, MARKERS_SAMPLED, SAMPLES_SAMPLED
     )
     markers_for_model = sum(bool(depths.any()) for depths in sample)
-    inbreeding_learned = informative_genotypes(sample, sample_ploidies, lowest_ploidy=2) >= MIN_GENOTYPES_TO_LEARN
+    inbreeding_learned = model.inbreeding_prior is not DEFAULT_MODEL.inbreeding_prior
     neighbors = None
     if use_neighbors:
         neighbors = find_neighbors(scan.learning_depths, ploidies, model, workers=jobs, sample_names=sample_names)
@@ -2993,7 +3010,10 @@ def model_description(learned: LearnedTable, sample_count: int) -> str:
     if model is DEFAULT_MODEL:
         learned_from = "default values, because the table is too small to learn them from"
     elif not learned.inbreeding_learned:
-        learned_from = "learned from this table except the typical F, the default for lack of samples above ploidy 1"
+        learned_from = (
+            "learned from this table except the typical F, the default for lack of samples above ploidy 1 "
+            "at markers with two alleles called"
+        )
     else:
         learned_from = "all learned from this table"
     return (

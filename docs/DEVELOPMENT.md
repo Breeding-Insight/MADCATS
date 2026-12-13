@@ -2264,17 +2264,22 @@ Design:
   standard deviation of 0 means no bias is fitted. A table with fewer than
   300 sample-marker observations of two reads or more gets default values
   (overdispersion 50, background rate 0.002, no bias, F near 0) and no
-  neighbors. One read says nothing of the overdispersion or F. The typical
-  F is learned only from markers where the called genotypes carry both
-  alleles. A marker where every sample is called the same homozygote says
-  nothing about F: the missing allele's best frequency is 0, and then every
-  F fits the reads equally well. The fit keeps each allele at half a copy or
-  more, and that half copy alone favors the highest F, so such markers are
-  left out. They still count for the read model. The typical F needs 300
-  observations of two reads or more from samples above ploidy 1 at the
-  markers it is learned from, since F does nothing at ploidy 1; with fewer
-  it keeps the default (0, width 0.2). The VCF header and the QC JSON say
-  when defaults were used.
+  neighbors. One read says next to nothing about the overdispersion or F.
+  Its chance of showing an allele depends on neither, apart from the
+  allelic bias and, below F = 0, the prior's floor. The typical F is
+  learned from markers where both alleles are among the most probable
+  genotypes of samples of ploidy 2 and more (F does nothing at ploidy 1)
+  with two reads or more. At other markers the fit still gives the
+  missing allele a frequency above 0: from the half copy it keeps for each
+  allele, from a sample with one read of it, or from a haploid that
+  carries it. The homozygotes then favor the highest F, since a diploid is
+  homozygous with probability (1 - p)² at F = 0 and 1 - p at F = 1.
+  Judging by the most probable genotypes is a rule of thumb: a marker can
+  hold some evidence of a rare allele that no single genotype shows. The
+  markers left out still count for the read model. The typical F needs 300
+  of these samples at the markers it is learned from; with fewer it keeps
+  the default (0, width 0.2). The VCF header and the QC JSON say when
+  defaults were used.
 - **Neighbors.** In a table with several
   groups or families, one allele frequency per marker fits no sample well.
   The command ranks each sample's nearest neighbors. Each sample uses 0, 5,
@@ -2391,9 +2396,11 @@ Tests (`tests/test_call.py`, 106 tests):
   with the simulated genotypes.
 - **Properties.** No pass of a fit lowers what it maximizes, on markers of
   a family and with three alleles. What is learned, and each sample's
-  neighbors, do not depend on the order of the columns. Markers with one
-  allele called, with or without a stray read of the other, leave the
-  default F prior in place.
+  neighbors, do not depend on the order of the columns. F keeps its
+  default at markers where the samples it is learned from show one
+  allele, also when another sample has a single read of the other allele
+  or is a haploid carrying it. One heterozygote, or one homozygote of the
+  other allele, is enough to learn it.
 - **Genome coordinates.** Markers are cut from a simulated genome. Each
   record's REF must equal the genome at POS, and applying ALT must give the
   Alt haplotype. This is checked for SNPs and indels on both strands.
@@ -2577,9 +2584,9 @@ was built.
 **Code review fixes (December 2026).** A review of the code found these
 faults. Each is fixed and has a test. A second review of the fixes found
 that three of them broke something or were incomplete (the prior's total,
-ambiguity codes and learning F in mixed-ploidy tables), and a third found
-two more gaps (markers with one allele called, and the ploidy-file
-header); the table gives the fixes as they now stand.
+ambiguity codes and learning F in mixed-ploidy tables), and two more
+found gaps in learning F at markers with one allele called and in the
+ploidy-file header; the table gives the fixes as they now stand.
 
 | Fault | Fix |
 |---|---|
@@ -2591,7 +2598,7 @@ header); the table gives the fixes as they now stand.
 | A ploidy-file typo on the first line (`6x`, `-4`, `NA`, `ploidy=4`, empty) was skipped as a header, and the sample took the default ploidy | Only a first line whose second column is `ploidy` or `ploidy level` is a header |
 | A Variants cell written against other sequences was read as if it fitted, and could write a SNP the row does not carry or REF = ALT | Its events are checked against the tag and the row |
 | 300 samples with one read each passed the threshold for learning; F was fitted for haploids; a table of haploids, or one diploid sample, set the typical F for diploids | Only samples with two reads or more count; F is 0 at ploidy 1 and left out of the VCF; the typical F needs 300 observations above ploidy 1 |
-| Markers where every sample is called the same homozygote pulled the typical F toward its highest value: a table of only such markers learned F = 0.96 with width 0.02 | They are left out of learning F and of its 300 observations, and still count for the read model |
+| Markers where every sample F is learned from is called the same homozygote pulled the typical F toward its highest value, also when one other sample had a single read of the other allele or was a haploid carrying it: such tables learned F = 0.96 with width 0.02 | F is learned from markers where both alleles are among the most probable genotypes of samples of ploidy 2 and more with two reads or more, and the same samples make up its 300 observations. The markers left out still count for the read model |
 | Allele frequencies could add up to more than 1 when every sample was an outlier | They are normalized, and the chance of not being an outlier is worked out directly |
 | CloneIDs or chromosome names that VCF does not allow (a comma, a space) gave files bcftools rejects; ambiguity codes reached ALT | Such names are errors; a haplotype record with an ambiguity code other than N is not written |
 | The prior underflowed at ploidy 48, and (after the first fix) with many alleles at a high F | Kept as logarithms; at F of 0 and above its total has a closed form, below 0 it is a plain sum that cannot underflow |
@@ -2622,13 +2629,13 @@ fixes and 86.0 s after; calling took 7.4 s before and 8.2 s after. Keeping
 one set of worker processes for the model search saved about 1 s per
 table. The second round of fixes changed no genotype on the 16 tables. On
 the small DHE MADC (564 diploids, 380 markers) it left out 2 haplotype
-records with ambiguity codes and changed nothing else. Leaving markers
-with one allele called out of learning F changed no learned value and no
+records with ambiguity codes and changed nothing else. Learning F only
+at markers where both alleles are called changed no learned value and no
 genotype on the 16 tables or on the small DHE MADC. Of the 100 markers F
-is learned from, 16 have one allele called in the DHE MADC, 11 in alfalfa
-and 21 in sweetpotato. In alfalfa the typical F stayed at -0.04. In
-sweetpotato it moved from -0.12 to -0.16 (width 0.4), which changed 35 of
-67,888 genotypes at 1,000 markers, none with a posterior above 0.9.
+is learned from, it leaves out 16 in the DHE MADC, 14 in alfalfa and 22
+in sweetpotato. In alfalfa the typical F stayed at -0.04. In sweetpotato
+it moved from -0.12 to -0.16 (width 0.4), which changed 35 of 67,888
+genotypes at 1,000 markers, none with a posterior above 0.9.
 
 Below F = 0 a fit can stop at a frequency that is not the best one, where
 the way to the better one is worse. A made-up marker shows it (24

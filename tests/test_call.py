@@ -524,23 +524,27 @@ class FirstPassTests(unittest.TestCase):
         self.assertAlmostEqual(with_bias.width, 0.5, delta=0.15)
 
 
-    def test_markers_with_one_allele_called_say_nothing_about_inbreeding(self):
-        # Every sample is called homozygous for REF, with or without a stray ALT read.  The half copy of ALT
-        # the fit keeps would favor the highest F: a table of such markers learned F = 0.96 with width 0.02.
-        all_ref = np.array([[100, 0]] * 150)
-        one_stray_read = all_ref.copy()
-        one_stray_read[0] = [99, 1]
+    def test_typical_inbreeding_needs_both_alleles_called_in_the_samples_it_is_learned_from(self):
+        # 149 diploids with 100 REF reads and one other sample, at three markers.  F is learned only where both
+        # alleles are among the most probable genotypes of samples of ploidy 2 and more with two reads or more.
+        # Otherwise ALT still gets a frequency above 0 (the half copy the fit keeps, one read, a haploid), and the
+        # homozygotes then favor the highest F: each of these but the last two learned F = 0.96 with width 0.02.
         names = [f"s{number}" for number in range(150)]
-        for marker in (all_ref, one_stray_read):
-            self.assertIsNone(call.inbreeding_profile(marker, [2] * 150, TableModel(50.0, 0.002)))
-            learned = call.learn_table(types.SimpleNamespace(learning_depths=[marker, marker]), [2] * 150, 1, False,
-                                       names)
-            self.assertIsNot(learned.model, call.DEFAULT_MODEL)   # they still count for the read model
-            self.assertIs(learned.model.inbreeding_prior, call.DEFAULT_MODEL.inbreeding_prior)
-            self.assertFalse(learned.inbreeding_learned)
-        one_heterozygote = all_ref.copy()
-        one_heterozygote[0] = [50, 50]
-        self.assertIsNotNone(call.inbreeding_profile(one_heterozygote, [2] * 150, TableModel(50.0, 0.002)))
+        for reads, ploidy, learned_center in (([0, 0], 2, None), ([99, 1], 2, None), ([0, 1], 2, None),
+                                              ([0, 100], 1, None), ([50, 50], 2, (-0.2, 0.2)), ([0, 100], 2, (0.9, 1))):
+            marker = np.array([[100, 0]] * 150)
+            marker[0] = reads
+            ploidies = [ploidy] + [2] * 149
+            scan = types.SimpleNamespace(learning_depths=[marker.copy() for _ in range(3)])
+            learned = call.learn_table(scan, ploidies, 1, False, names)
+            self.assertIsNot(learned.model, call.DEFAULT_MODEL)   # these markers still count for the read model
+            if learned_center is None:
+                self.assertIs(learned.model.inbreeding_prior, call.DEFAULT_MODEL.inbreeding_prior, msg=reads)
+                self.assertFalse(learned.inbreeding_learned)
+            else:
+                self.assertTrue(learned.inbreeding_learned, msg=reads)
+                self.assertTrue(learned_center[0] < learned.model.inbreeding_prior.center < learned_center[1],
+                                msg=(reads, learned.model))
 
     def test_samples_with_one_read_do_not_count_toward_learning(self):
         # 300 samples with reads, none with two: a single read says nothing of the overdispersion or F.

@@ -60,7 +60,8 @@ table shows no bias) and the typical F with its width.  Each is the value
 under which the reads of a sample of two-allele markers are most probable,
 with every marker's genotypes, frequencies, F and bias summed or fitted out.
 This is empirical Bayes.  F is learned only from markers where both alleles
-are called, since a marker with one allele says nothing about F.
+are among the most probable genotypes of samples of ploidy 2 and more with
+two reads or more.
 
     New here: the log-bias and the F of a marker are taken to be normally
     distributed over the markers of a table.
@@ -1728,17 +1729,24 @@ def bias_profile(depths: Depths, ploidies: Sequence[int], model: TableModel) -> 
 def inbreeding_profile(depths: Depths, ploidies: Sequence[int], model: TableModel) -> Optional[Profile]:
     """One marker's log-evidence over the inbreeding F, at the marker's own best bias.
 
-    Returns None for a marker without reads, and for a marker whose called
-    genotypes carry only one allele.  Such a marker says nothing about F:
-    with no copies of the other allele, that allele's best frequency is 0,
-    and every F then gives the reads the same probability.  The fit keeps
-    every allele at half a copy or more, and that half copy alone would
-    favor the highest F.
+    Returns None for a marker without reads, and for a marker where the
+    most probable genotypes of the samples F is learned from (of ploidy 2
+    and more with two reads or more, ``informative_samples``) carry only
+    one allele.  Taken as they are, those genotypes give the other allele a
+    best frequency of 0, and then every F gives them the same probability.
+    Once that frequency is above 0, homozygotes alone favor the highest F: a
+    diploid is homozygous with probability (1 - p)^2 at F = 0 but 1 - p at
+    F = 1.  The frequency is above 0 at every such marker, from the half
+    copy the fit keeps for each allele, a sample with one read of the other
+    allele, or a haploid that carries it.
+
+    Deciding by the most probable genotypes is a rule of thumb: a marker can
+    hold some evidence of a rare allele that no single genotype shows.
     """
     fit = call_marker(depths, ploidies, model)
     if fit is None:
         return None
-    called = fit.genotypes[fit.genotypes[:, 0] >= 0]
+    called = fit.genotypes[informative_samples(depths, ploidies, lowest_ploidy=2)]
     if (called > 0).any(axis=0).sum() < 2:
         return None
     reads = marker_reads(depths, ploidies, model)  # the same at every F
@@ -1788,18 +1796,21 @@ def order_of_names(names: Sequence[str]) -> List[int]:
     return sorted(range(len(names)), key=lambda index: (name_priority(names[index]), names[index]))
 
 
-def informative_genotypes(
-    depths_by_marker: Sequence[np.ndarray], ploidies: Sequence[int], lowest_ploidy: int = 1
-) -> int:
-    """Samples of ``lowest_ploidy`` or more with at least two reads, summed over markers.
+def informative_samples(depths: Depths, ploidies: Sequence[int], lowest_ploidy: int = 1) -> np.ndarray:
+    """Which samples of a marker are of ``lowest_ploidy`` or more and have at least two reads.
 
-    One read cannot tell the overdispersion or F from the allele frequency:
-    its chance of showing an allele is about the allele's frequency whatever
-    they are.  F has nothing to act on at ploidy 1, so what F is learned
-    from counts samples of ploidy 2 and more.
+    One read says next to nothing about the overdispersion or F: its chance
+    of showing an allele depends on neither, except through the allelic
+    bias, and below F = 0 through ``PRIOR_FLOOR``.  F has nothing to act on
+    at ploidy 1, so what F is learned from counts samples of ploidy 2 and
+    more.
     """
-    counted = np.asarray(ploidies) >= lowest_ploidy
-    return sum(int(((depths.sum(axis=1) >= 2) & counted).sum()) for depths in depths_by_marker)
+    return (np.asarray(ploidies) >= lowest_ploidy) & (np.asarray(depths).sum(axis=1) >= 2)
+
+
+def informative_genotypes(depths_by_marker: Sequence[Depths], ploidies: Sequence[int], lowest_ploidy: int = 1) -> int:
+    """``informative_samples`` summed over markers."""
+    return sum(int(informative_samples(depths, ploidies, lowest_ploidy).sum()) for depths in depths_by_marker)
 
 
 def learning_sample(
@@ -1837,10 +1848,11 @@ def learn_table_model(
     The sample is ``learning_sample``.  A table whose sample holds fewer
     than ``MIN_GENOTYPES_TO_LEARN`` samples with two reads or more
     (``informative_genotypes``) gets ``DEFAULT_MODEL`` instead.  The typical
-    F is learned only from markers whose called genotypes carry two alleles
-    (``inbreeding_profile``), and needs as many samples of ploidy 2 and more
-    at those markers.  With fewer, the model keeps the default F prior, the
-    very object ``DEFAULT_MODEL`` holds, which is how ``learn_table`` tells.
+    F is learned from the markers where both alleles are among the most
+    probable genotypes of samples of ploidy 2 and more with two reads or
+    more (``inbreeding_profile``), and needs as many such samples at those
+    markers.  With fewer, the model keeps the default F prior, the very
+    object ``DEFAULT_MODEL`` holds, which is how ``learn_table`` tells.
 
     The overdispersion is found by a one-dimensional search at a starting
     background rate.  The background rate then steps along
@@ -1906,8 +1918,8 @@ def learn_table_model(
         profiled_depths = [sample[index] for index in profiled]
         if informative_genotypes(profiled_depths, ploidies, lowest_ploidy=2) < MIN_GENOTYPES_TO_LEARN:
             if report:
-                report("too few genotypes of ploidy 2 and more at markers with two alleles called to learn the "
-                       "typical inbreeding: the default is used")
+                report("too few samples of ploidy 2 and more with two reads at markers with both alleles called "
+                       "to learn the typical inbreeding: the default is used")
             return dataclasses.replace(model, inbreeding_prior=DEFAULT_MODEL.inbreeding_prior)
         typical = most_probable_normal(grid, log_evidences, centers=grid[::2], widths=INBREEDING_WIDTHS)
         if report:
@@ -3012,7 +3024,7 @@ def model_description(learned: LearnedTable, sample_count: int) -> str:
     elif not learned.inbreeding_learned:
         learned_from = (
             "learned from this table except the typical F, the default for lack of samples above ploidy 1 "
-            "at markers with two alleles called"
+            "with two reads at markers with both alleles called"
         )
     else:
         learned_from = "all learned from this table"

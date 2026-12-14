@@ -28,7 +28,7 @@ Used by `design`.
 | `MarkerName` | Marker identifier, matching the probe design |
 | `LeftPrimerSequence` | The primer every read starts with, which may contain IUPAC codes for degenerate oligos |
 | `RightPrimerSequence` | Reverse primer |
-| `VariantRef`, `VariantAlt` | Alleles. Indels use dash notation, with `-` on the empty side |
+| `VariantRef`, `VariantAlt` | Alleles on the tag's strand, which is the reverse complement of the `TargetSequence` when the primer is on the reverse strand (for example `T`/`C` for `[A/G]`). Indels use dash notation, with `-` on the empty side |
 | `VariantPositionInTagSequence` | Position of the variant (or the start of the indel span) in the tag |
 
 MADCATS reconstructs each tag as the primer sequence verbatim plus the genomic continuation,

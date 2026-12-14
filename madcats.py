@@ -187,7 +187,9 @@ __version__ = "0.15.0"
 # 0.4.0: fuzzy primer matches resolve across all matched depths by tag
 # identity instead of preferring the deepest primer, so caches built with
 # --primer-mismatches 1 (or prefix-nested panels) must be regenerated.
-CACHE_FORMAT_VERSION = "0.8.0"
+# 0.15.0: a cache records its FASTQ's SHA-256 instead of its size and mtime,
+# and a partial read's mismatch limit is floor((1 - min_identity) x length).
+CACHE_FORMAT_VERSION = "0.15.0"
 # What the read pass of a mixed-length panel stores beyond that format (shared reads and marker credits).  Raise it
 # whenever that changes: it is part of the cache key of mixed-length panels only, so single-length caches stay valid.
 MIXED_CACHE_FORMAT = 2
@@ -360,6 +362,11 @@ class RowDecision(NamedTuple):
     unresolved: Optional[Tuple[int, int]]
 
 
+def mismatch_limit(min_identity: float, length: int) -> int:
+    """Return the number of substitutions allowed in a read of ``length`` bases, floor((1 - min_identity) x length)."""
+    return math.floor((1.0 - min_identity) * length + 1e-9)
+
+
 @dataclasses.dataclass(frozen=True)
 class AssignmentSettings:
     """Everything the per-sample read pass depends on — and therefore the cache key.
@@ -370,7 +377,7 @@ class AssignmentSettings:
     """
 
     tag_length: int
-    max_offtarget_mismatches: int   # floor((1 - min_identity) * tag_length)
+    min_identity: float             # --min-identity, applied to the bases each read covers (see mismatch_limit)
     primer_mismatches: int
     partial_min_length: int
     gap_band: int                   # --max-indel-length, or 0 with --gapped-rescue off
@@ -385,10 +392,15 @@ class AssignmentSettings:
         """(tag length, mismatch limit, shortest partial read) for each tag length in the panel, shortest first."""
         return self.length_rules or ((self.tag_length, self.max_offtarget_mismatches, self.partial_min_length),)
 
+    @property
+    def max_offtarget_mismatches(self) -> int:
+        """Return the mismatch limit for a read as long as the longest tag."""
+        return mismatch_limit(self.min_identity, self.tag_length)
+
     def cache_arguments(self) -> Dict[str, object]:
         arguments: Dict[str, object] = {
             "tag_length": self.tag_length,
-            "max_offtarget_mismatches": self.max_offtarget_mismatches,
+            "min_identity": self.min_identity,
             "gap_band": self.gap_band,
             "primer_mismatches": self.primer_mismatches,
             "partial_min_length": self.partial_min_length,
@@ -1339,24 +1351,22 @@ def _candidate_tags(target: str, alleles: Sequence[str], left_primer: str, tag_l
     return sorted(set(candidates))
 
 
-def _indel_tag_pair(target: str, left_primer: str, tag_length: int, marker: str) -> Tuple[str, str, int]:
+def _indel_tag_pair(target: str, left_primer: str, tag_length: int, marker: str) -> Tuple[str, str, int, str]:
     """Reconstruct fixed-length Ref/Alt tags for an indel marker.
 
     The two allele expansions differ in length; taking tag-length windows at
     the primer position in each yields the vendor's shifted-suffix
     representation.  Requiring both windows to begin with the primer confines
     the indel to the tag body, and the pair must be unique across primer
-    occurrences and strands.  Returns (ref_tag, alt_tag, first_difference).
+    occurrences and strands.  Returns (ref_tag, alt_tag, first_difference,
+    strands), where strands holds the strand of the TargetSequence that the
+    tags come from: "F", "R", or "FR" when both strands give the same pair.
     """
-    match = BRACKET_RE.search(target)
-    if not match:
-        raise MadcError(f"No bracketed variant found in TargetSequence for {marker}")
-    first = "" if match.group(1) == "-" else match.group(1)
-    second = "" if match.group(2) == "-" else match.group(2)
-    pairs = set()
+    forward_ref, forward_alt = _bracket_expansions(target, marker)
+    pairs: Dict[Tuple[str, str], Set[str]] = {}
     for strand in ("F", "R"):
-        ref_genomic = target[: match.start()] + first + target[match.end():]
-        alt_genomic = target[: match.start()] + second + target[match.end():]
+        ref_genomic = forward_ref
+        alt_genomic = forward_alt
         if strand == "R":
             ref_genomic = reverse_complement(ref_genomic)
             alt_genomic = reverse_complement(alt_genomic)
@@ -1372,15 +1382,57 @@ def _indel_tag_pair(target: str, left_primer: str, tag_length: int, marker: str)
                     alt_genomic[position : position + len(left_primer)], left_primer, 0
                 ) == 0
                 if alt_compatible and ref_window != alt_window:
-                    pairs.add((ref_window, alt_window))
+                    pairs.setdefault((ref_window, alt_window), set()).add(strand)
             start = position + 1
     if not pairs:
         raise MadcError(f"Could not reconstruct indel tags for {marker}; check primer orientation")
     if len(pairs) > 1:
         raise MadcError(f"Ambiguous indel-tag reconstruction for {marker}")
-    ref_tag, alt_tag = next(iter(pairs))
+    (ref_tag, alt_tag), strands = next(iter(pairs.items()))
     first_diff = next(i for i, (a, b) in enumerate(zip(ref_tag, alt_tag)) if a != b)
-    return ref_tag, alt_tag, first_diff
+    return ref_tag, alt_tag, first_diff, "".join(sorted(strands))
+
+
+def _bracket_expansions(target: str, marker: str) -> Tuple[str, str]:
+    """Return the TargetSequence with its bracket replaced by the first allele and by the second (``-`` means no bases)."""
+    match = BRACKET_RE.search(target)
+    if not match:
+        raise MadcError(f"No bracketed variant found in TargetSequence for {marker}")
+    first = "" if match.group(1) == "-" else match.group(1)
+    second = "" if match.group(2) == "-" else match.group(2)
+    return target[: match.start()] + first + target[match.end():], target[: match.start()] + second + target[match.end():]
+
+
+def _check_indel_alleles(target: str, variant_ref: str, variant_alt: str, marker: str, strands: str) -> None:
+    """Raise MadcError when the primer CSV's indel differs from the variant bracketed in the probe design.
+
+    The primer CSV gives the alleles on the tag's strand, so the check reads
+    the bracket's expansions on the strands in ``strands`` (from
+    ``_indel_tag_pair``).  It replaces VariantRef with VariantAlt (``-`` means
+    no bases) in the Ref expansion and requires the result to equal the Alt
+    expansion.  Any position counts, so ``-``/``CTT`` agrees with an anchored
+    bracket such as ``[A/ACTT]``, and so does a description shifted within a
+    repeat.
+    """
+    forward_ref, forward_alt = _bracket_expansions(target, marker)
+    removed = "" if variant_ref == "-" else variant_ref
+    inserted = "" if variant_alt == "-" else variant_alt
+    for strand in strands:
+        ref_genomic, alt_genomic = forward_ref, forward_alt
+        if strand == "R":
+            ref_genomic, alt_genomic = reverse_complement(forward_ref), reverse_complement(forward_alt)
+        for start in range(len(ref_genomic) - len(removed) + 1):
+            end = start + len(removed)
+            if ref_genomic[start:end] != removed:
+                continue
+            if ref_genomic[:start] + inserted + ref_genomic[end:] == alt_genomic:
+                return
+    bracket = BRACKET_RE.search(target).group(0)
+    raise MadcError(
+        f"VariantRef {variant_ref} and VariantAlt {variant_alt} for {marker} in the primer CSV do not describe "
+        f"the probe-design variant {bracket} on the tag's strand. Check that both files define the same indel, "
+        "with the Ref allele first"
+    )
 
 
 def build_panel(primer_csv: Path, probe_design: Path, default_tag_length: int) -> List[Locus]:
@@ -1469,7 +1521,8 @@ def build_panel(primer_csv: Path, probe_design: Path, default_tag_length: int) -
             # of the two allele expansions; the pipeline's variant position is
             # the first differing base, which can sit at or beyond the CSV's
             # declared indel start when the flank repeats the indel content.
-            ref_tag, alt_tag, first_diff = _indel_tag_pair(target, left, tag_length, marker)
+            ref_tag, alt_tag, first_diff, strands = _indel_tag_pair(target, left, tag_length, marker)
+            _check_indel_alleles(target, ref_base, alt_base, marker, strands)
             if first_diff < variant_pos:
                 raise MadcError(
                     f"Indel tags for {marker} diverge at position {first_diff + 1}, before the declared "
@@ -2660,16 +2713,25 @@ def _cache_fingerprint(loci: Sequence[Locus], arguments: Mapping[str, object]) -
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
-def _load_cache(path: Path, sample: Sample, source_stat: os.stat_result) -> Optional[SampleResult]:
+def file_sha256(path: Path) -> str:
+    """Return the SHA-256 of a file's bytes, read in 1 MiB blocks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for block in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _load_cache(path: Path, sample: Sample, source_sha256: str) -> Optional[SampleResult]:
     if not path.exists():
         return None
     try:
         with gzip.open(path, "rt") as handle:
             payload = json.load(handle)
-        # The fingerprint in the filename covers panel + parameters; size and
-        # mtime cover the FASTQ itself, so a re-delivered or edited input
-        # invalidates its cache without any content hashing on the hot path.
-        if payload["source_size"] != source_stat.st_size or payload["source_mtime_ns"] != source_stat.st_mtime_ns:
+        # The fingerprint in the filename covers the panel and parameters, and
+        # the SHA-256 covers the FASTQ itself.  A cache is read only for the
+        # bytes it was built from, whatever the file's name, size or mtime.
+        if payload["source_sha256"] != source_sha256:
             return None
         # A counts entry is [marker, tag, reads], followed by [bases, reads] for each continuation kept.
         counts = {(int(marker), sequence): int(count) for marker, sequence, count, *_ in payload["counts"]}
@@ -2715,13 +2777,12 @@ def _load_cache(path: Path, sample: Sample, source_stat: os.stat_result) -> Opti
 
 
 def _write_cache(
-    path: Path, result: SampleResult, source_stat: os.stat_result, gzip_level: int = GZIP_LEVEL_DEFAULT
+    path: Path, result: SampleResult, source_sha256: str, gzip_level: int = GZIP_LEVEL_DEFAULT
 ) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(path.suffix + f".{os.getpid()}.tmp")
     payload: Dict[str, object] = {
-        "source_size": source_stat.st_size,
-        "source_mtime_ns": source_stat.st_mtime_ns,
+        "source_sha256": source_sha256,
         "qc": result.qc,
         "counts": [
             [marker, sequence, count, *result.continuations.get((marker, sequence), ())]
@@ -3331,9 +3392,10 @@ def process_sample(
     the earlier ones included, so the order of the reads changes nothing.
     """
     fastq_path = Path(sample.fastq)
-    source_stat = fastq_path.stat()
+    source_sha256 = ""
     if cache_path is not None:
-        cached = _load_cache(cache_path, sample, source_stat)
+        source_sha256 = file_sha256(fastq_path)
+        cached = _load_cache(cache_path, sample, source_sha256)
         if cached is not None:
             return cached
 
@@ -3427,7 +3489,7 @@ def process_sample(
                     failure = _first_failure(failure, "reads_partial_no_primer")
                     continue
                 markers, status = select_markers(
-                    sequence, candidates, loci, math.floor(limit * read_length / length), family_of=family_of
+                    sequence, candidates, loci, mismatch_limit(settings.min_identity, read_length), family_of=family_of
                 )
                 decision = (markers, "reads_partial" if markers else f"reads_partial_{status}")
                 partial_decisions[length][sequence] = decision
@@ -3541,7 +3603,7 @@ def process_sample(
         marker_credits=marker_credits,
     )
     if cache_path is not None:
-        _write_cache(cache_path, result, source_stat, cache_gzip_level)
+        _write_cache(cache_path, result, source_sha256, cache_gzip_level)
     return result
 
 
@@ -3592,11 +3654,22 @@ def load_target_metadata(paths: Sequence[Path]) -> Dict[str, Dict[str, str]]:
 def make_samples(
     fastq_paths: Sequence[Path], metadata: Mapping[str, Mapping[str, str]], sample_name_field: str
 ) -> List[Sample]:
+    """Return one sample per FASTQ, named by ``sample_name_field``.
+
+    The default field, ``targetid``, is the FASTQ name without its suffix
+    (the sample ID).  Any other field is read from the target metadata.
+    """
+    files_by_id: Dict[str, List[str]] = defaultdict(list)
+    for fastq in fastq_paths:
+        files_by_id[strip_fastq_suffix(fastq.name)].append(str(fastq))
+    for sample_id, files in sorted(files_by_id.items()):
+        if len(files) > 1:
+            raise MadcError(f"The FASTQs {' and '.join(files)} share the sample ID {sample_id}. Give each sample one FASTQ")
     samples = []
     for fastq in fastq_paths:
         sample_id = strip_fastq_suffix(fastq.name)
         row = dict(metadata.get(sample_id, {}))
-        if sample_name_field in ("targetid", "sample_id", "filename"):
+        if sample_name_field == "targetid":
             display_name = sample_id
         else:
             display_name = row.get(sample_name_field, "")
@@ -6364,6 +6437,19 @@ def _resolve_generate_defaults(args: argparse.Namespace, loci: Sequence[Locus]) 
                 + ", ".join(f"{length} bp" for length in unused) + " markers",
                 file=sys.stderr,
             )
+    output = Path(args.output)
+    if args.qc_output is None:
+        args.qc_output = str(output.with_suffix(output.suffix + ".qc.json"))
+    sidecar = output.with_suffix(output.suffix + ".variants.csv")
+    if any(_same_file(Path(args.qc_output), path) for path in (output, sidecar)):
+        raise MadcError("--qc-output must name a file other than the --output table and its .variants.csv file")
+
+
+def _same_file(a: Path, b: Path) -> bool:
+    """True when two paths name one file: the same resolved path, or, for files that exist, the same inode (a hard link)."""
+    if a.resolve() == b.resolve():
+        return True
+    return a.exists() and b.exists() and os.path.samefile(a, b)
 
 
 def _define_panel(args: argparse.Namespace) -> List[Locus]:
@@ -6379,6 +6465,8 @@ def _define_panel(args: argparse.Namespace) -> List[Locus]:
     default, unless the probe design gives a marker a ``TagLength``.
     ``design`` builds the same tags.
     """
+    if args.reference_tags and (args.primers or args.probe_design):
+        raise MadcError("Provide --reference-tags or --primers with --probe-design, not both")
     if args.reference_tags:
         path = Path(args.reference_tags)
         loci = load_reference_tags(path)
@@ -6456,12 +6544,12 @@ def _assignment_settings(args: argparse.Namespace, families: Tuple[Tuple[int, ..
     """The read-pass settings, which are also the cache key."""
     # One --min-identity for every marker: the mismatches it allows grow with the tag's length.
     rules = tuple(
-        (length, math.floor((1.0 - args.min_identity) * length + 1e-9), shortest_partial)
+        (length, mismatch_limit(args.min_identity, length), shortest_partial)
         for length, shortest_partial in zip(args.tag_lengths, args.min_partial_lengths)
     )
     return AssignmentSettings(
         tag_length=rules[-1][0],
-        max_offtarget_mismatches=rules[-1][1],
+        min_identity=args.min_identity,
         primer_mismatches=args.primer_mismatches,
         partial_min_length=rules[-1][2],
         length_rules=rules if len(rules) > 1 else (),
@@ -6611,6 +6699,7 @@ def _generate_provenance(args: argparse.Namespace) -> str:
                 if getattr(args, "leading_anchor", None) else []
             ),
             *(["remove_primers=on"] if args.remove_primers == "on" else []),   # absent when off: the default line is unchanged
+            *(["number_match_ids=on"] if args.number_match_ids else []),        # likewise
             f"denoise_distance={args.denoise_distance}",
             f"global_denoise_distance={args.global_denoise_distance}",
             f"denoise_alpha={args.denoise_alpha}",
@@ -6709,6 +6798,7 @@ def _generate_parameters(args: argparse.Namespace, settings: AssignmentSettings,
         "reproducible_min_samples": args.reproducible_min_samples,
         "depth_min_reads": args.depth_min_reads,
         "min_supporting_freq": args.min_supporting_freq,
+        "number_match_ids": bool(args.number_match_ids),
         "dart_preamble": bool(args.dart_preamble),
         "preamble_project": (args.preamble_project or output.name.split(".")[0]) if args.dart_preamble else None,
         "sample_lookup": str(Path(args.sample_lookup).resolve()) if args.sample_lookup else None,
@@ -6763,7 +6853,7 @@ def run_generate(args: argparse.Namespace) -> int:
         result.qc["reads_in_emitted_rows"] = emitted
     # Stage 7: QC/provenance sidecar — inputs, parameters, panel fingerprints,
     # per-sample QC, and the read-accounting ledger.
-    qc_path = Path(args.qc_output) if args.qc_output else output.with_suffix(output.suffix + ".qc.json")
+    qc_path = Path(args.qc_output)
     qc = {
         "pipeline": "MADCATS",
         "version": __version__,
@@ -7605,7 +7695,10 @@ def _add_generate_command(subparsers) -> None:
     panel.add_argument(
         "--sample-name-field",
         default="targetid",
-        help="unique metadata field used for sample columns (default: targetid/FASTQ stem)",
+        help=(
+            "target-metadata column whose unique values name the sample columns. targetid is the FASTQ name "
+            "without its suffix (default: targetid)"
+        ),
     )
     panel.add_argument(
         "--sample-lookup",
@@ -7710,7 +7803,8 @@ def _add_generate_command(subparsers) -> None:
         help=(
             "folder for reusable per-sample assignment caches so reruns skip the read pass. A cache is reused "
             "only when the panel, tile families, --tag-length, --min-identity, --leading-anchor (and its "
-            "mismatches), --primer-mismatches, --gapped-rescue, --max-indel-length, and --min-partial-length match"
+            "mismatches), --primer-mismatches, --gapped-rescue, --max-indel-length, and --min-partial-length match, "
+            "and only for a FASTQ with the same content (SHA-256)"
         ),
     )
     assignment.add_argument(

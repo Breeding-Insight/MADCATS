@@ -289,7 +289,7 @@ class ReadPassTests(unittest.TestCase):
     """One sample through the read pass of a panel of 40 and 60 bp tags: each case a single run per length decides alike."""
 
     SETTINGS = mp.AssignmentSettings(
-        tag_length=LONG, max_offtarget_mismatches=12, primer_mismatches=1, partial_min_length=LONG - 9, gap_band=0,
+        tag_length=LONG, min_identity=0.80, primer_mismatches=1, partial_min_length=LONG - 9, gap_band=0,
         length_rules=((SHORT, 8, SHORT - 9), (LONG, 12, LONG - 9)),
     )
 
@@ -483,7 +483,7 @@ class SharedReadTests(unittest.TestCase):
                 marker(3, "l80", self.base, 80, 70)]
         families = mp.tile_families(loci, "auto")
         self.assertEqual(families, ((1, 2),))
-        settings = mp.AssignmentSettings(tag_length=80, max_offtarget_mismatches=16, primer_mismatches=1, partial_min_length=71, gap_band=0,
+        settings = mp.AssignmentSettings(tag_length=80, min_identity=0.80, primer_mismatches=1, partial_min_length=71, gap_band=0,
                                          tile_families=families, length_rules=((SHORT, 8, 31), (LONG, 12, 51), (80, 16, 71)))
         with tempfile.TemporaryDirectory() as directory:
             fastq = Path(directory) / "s.fastq"
@@ -496,7 +496,7 @@ class SharedReadTests(unittest.TestCase):
 
     def test_a_single_length_panel_reports_nothing_and_keeps_no_pairs_in_its_cache(self):
         loci = [marker(0, "a", self.base, SHORT, 25), marker(1, "b", changed(self.base, (3, 5)), SHORT, 25)]
-        settings = mp.AssignmentSettings(tag_length=SHORT, max_offtarget_mismatches=8, primer_mismatches=1,
+        settings = mp.AssignmentSettings(tag_length=SHORT, min_identity=0.80, primer_mismatches=1,
                                          partial_min_length=SHORT - 9, gap_band=0)
         with tempfile.TemporaryDirectory() as directory:
             fastq = Path(directory) / "s.fastq"

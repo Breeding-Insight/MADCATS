@@ -5,6 +5,7 @@ import dataclasses
 import gzip
 import io
 import json
+import os
 import random
 import tempfile
 import unittest
@@ -1820,7 +1821,7 @@ class ReviewFixTests(unittest.TestCase):
             sample = mp.Sample("s1", "s1", str(fastq), {})
             result = mp.process_sample(
                 sample, [locus], mp.PrimerIndex([locus]),
-                mp.AssignmentSettings(tag_length=20, max_offtarget_mismatches=4, primer_mismatches=1, partial_min_length=30, gap_band=10),
+                mp.AssignmentSettings(tag_length=20, min_identity=0.80, primer_mismatches=1, partial_min_length=30, gap_band=10),
             )
         self.assertEqual(result.counts[(0, ref)], 35)          # N away from the target: credited to Ref
         self.assertFalse(any("N" in key[1] for key in result.counts))
@@ -1844,7 +1845,7 @@ class ReviewFixTests(unittest.TestCase):
                 for number, sequence in enumerate(records):
                     handle.write(f"@r{number}\n{sequence}\n+\n{'I' * len(sequence)}\n")
             sample = mp.Sample("s1", "s1", str(fastq), {})
-            settings = mp.AssignmentSettings(tag_length=20, max_offtarget_mismatches=4, primer_mismatches=1,
+            settings = mp.AssignmentSettings(tag_length=20, min_identity=0.80, primer_mismatches=1,
                                              partial_min_length=30, gap_band=10, leading_anchor=anchor)
             result = mp.process_sample(sample, [locus], mp.PrimerIndex([locus]), settings)
         self.assertEqual(result.counts[(0, ref)], 20)
@@ -1944,7 +1945,7 @@ class ReviewFixTests(unittest.TestCase):
                 for number, sequence in enumerate(records):
                     handle.write(f"@r{number}\n{sequence}\n+\n{'I' * len(sequence)}\n")
             sample = mp.Sample("s1", "s1", str(fastq), {})
-            base = dict(tag_length=20, max_offtarget_mismatches=4, primer_mismatches=1,
+            base = dict(tag_length=20, min_identity=0.80, primer_mismatches=1,
                         partial_min_length=30, gap_band=10, leading_anchor=anchor)
             exact = mp.AssignmentSettings(**base, leading_anchor_mismatches=0)
             tolerant = mp.AssignmentSettings(**base, leading_anchor_mismatches=1)
@@ -2665,3 +2666,263 @@ class GzipLevelTests(unittest.TestCase):
         for bad in ("0", "10", "fast"):
             with self.subTest(level=bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
                 parser.parse_args(merge + ["--gzip-level", bad])
+
+
+class RunInputCheckTests(unittest.TestCase):
+    """``design`` and ``generate`` stop on contradictory input instead of running."""
+
+    @staticmethod
+    def write_indel_design(root, variant_ref, variant_alt, bracket):
+        left = "AACCGGTT"
+        primers = root / "primers.csv"
+        designs = root / "design.tsv"
+        with primers.open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["MarkerName", "LeftPrimerSequence", "RightPrimerSequence", "VariantRef", "VariantAlt",
+                             "VariantPositionInTagSequence"])
+            writer.writerow(["m1", left, "", variant_ref, variant_alt, 16])
+        with designs.open("w", newline="") as handle:
+            writer = csv.writer(handle, delimiter="\t")
+            writer.writerow(["MarkerName", "TargetSequence"])
+            writer.writerow(["m1", "GGGG" + left + "A" * 6 + bracket + "TGCATGCATGCA"])
+        return primers, designs
+
+    def test_design_accepts_an_indel_both_files_describe(self):
+        agreeing = [
+            ("-", "CTT", "[A/ACTT]"),   # dash notation against an anchored bracket
+            ("CTT", "-", "[ACTT/A]"),   # the same indel as a deletion
+            ("-", "A", "[A/AA]"),       # an insertion in a run, described at another base of the run
+            ("-", "CTT", "A[-/CTT]"),   # both in dash notation
+        ]
+        for variant_ref, variant_alt, bracket in agreeing:
+            with self.subTest(bracket=bracket), tempfile.TemporaryDirectory() as tmp:
+                primers, designs = self.write_indel_design(Path(tmp), variant_ref, variant_alt, bracket)
+                self.assertEqual(len(mp.build_panel(primers, designs, 20)), 1)
+
+    def test_design_rejects_an_indel_the_two_files_describe_differently(self):
+        contradicting = [
+            ("-", "GGA", "[A/ACTT]"),   # different inserted bases
+            ("-", "CT", "[A/ACTT]"),    # a different length
+            ("-", "CTT", "[ACTT/A]"),   # an insertion in the primer CSV, a deletion in the probe design
+        ]
+        for variant_ref, variant_alt, bracket in contradicting:
+            with self.subTest(bracket=bracket, csv=(variant_ref, variant_alt)), tempfile.TemporaryDirectory() as tmp:
+                primers, designs = self.write_indel_design(Path(tmp), variant_ref, variant_alt, bracket)
+                with self.assertRaisesRegex(mp.MadcError, "do not describe the probe-design variant"):
+                    mp.build_panel(primers, designs, 20)
+
+    @staticmethod
+    def write_reverse_indel_design(root, variant_ref, variant_alt, inserted):
+        """Write a marker whose primer sits on the reverse strand of its TargetSequence.
+
+        ``inserted`` is the indel on the tag's strand, and the bracket gives it on
+        the TargetSequence's strand, anchored on its left base as vendors write it.
+        Return the two files and the Ref and Alt tags expected from them.
+        """
+        left = "ACGGTCAT"
+        before, after = "GGGG" + left + "TCAGTC", "GATCCAGTGTCAAGCT"
+        ref_tag_strand = before + (inserted if variant_ref != "-" else "") + after
+        alt_tag_strand = before + (inserted if variant_alt != "-" else "") + after
+        ref_target, alt_target = mp.reverse_complement(ref_tag_strand), mp.reverse_complement(alt_tag_strand)
+        anchor = len(mp.reverse_complement(after)) - 1
+        longer = ref_target if len(ref_target) > len(alt_target) else alt_target
+        indel = longer[anchor : anchor + 1 + len(inserted)]
+        alleles = (indel, indel[0]) if variant_ref != "-" else (indel[0], indel)
+        target = ref_target[:anchor] + f"[{alleles[0]}/{alleles[1]}]" + ref_target[anchor + len(alleles[0]):]
+        primers = root / "primers.csv"
+        designs = root / "design.tsv"
+        with primers.open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["MarkerName", "LeftPrimerSequence", "RightPrimerSequence", "VariantRef", "VariantAlt",
+                             "VariantPositionInTagSequence"])
+            writer.writerow(["m1", left, "", variant_ref, variant_alt, 15])
+        with designs.open("w", newline="") as handle:
+            writer = csv.writer(handle, delimiter="\t")
+            writer.writerow(["MarkerName", "TargetSequence"])
+            writer.writerow(["m1", target])
+        return primers, designs, ref_tag_strand[4:24], alt_tag_strand[4:24]
+
+    def test_design_reads_a_reverse_strand_indel_on_the_tag_strand(self):
+        for variant_ref, variant_alt in (("-", "CTT"), ("CTT", "-")):
+            with self.subTest(csv=(variant_ref, variant_alt)), tempfile.TemporaryDirectory() as tmp:
+                primers, designs, ref_tag, alt_tag = self.write_reverse_indel_design(
+                    Path(tmp), variant_ref, variant_alt, "CTT"
+                )
+                (locus,) = mp.build_panel(primers, designs, 20)
+                self.assertEqual((locus.ref_tag, locus.alt_tag), (ref_tag, alt_tag))
+
+    def test_design_rejects_a_reverse_strand_indel_given_on_the_other_strand(self):
+        # AAG is CTT on the bracket's strand, not on the tag's.
+        for variant_ref, variant_alt in (("-", "AAG"), ("AAG", "-")):
+            with self.subTest(csv=(variant_ref, variant_alt)), tempfile.TemporaryDirectory() as tmp:
+                primers, designs, _, _ = self.write_reverse_indel_design(Path(tmp), variant_ref, variant_alt, "CTT")
+                with self.assertRaisesRegex(mp.MadcError, "do not describe the probe-design variant"):
+                    mp.build_panel(primers, designs, 20)
+
+    def generate_setup(self, root):
+        rng = random.Random(21)
+        ref = "".join(rng.choice("ACGT") for _ in range(30))
+        alt = ref[:15] + ("A" if ref[15] != "A" else "C") + ref[16:]
+        locus = mp.Locus(0, "m1", ref[:8], "", ref[15], alt[15], 15, ref, alt)
+        fastq_dir = root / "fastq"
+        fastq_dir.mkdir()
+        with (fastq_dir / "s1.fastq").open("w") as handle:
+            for number, sequence in enumerate([ref] * 40 + [alt] * 30):
+                handle.write(f"@r{number}\n{sequence}\n+\n{'I' * len(sequence)}\n")
+        tags = root / "tags.csv"
+        mp.write_reference_tags(tags, [locus])
+        return ["generate", "--fastq-dir", str(fastq_dir), "--reference-tags", str(tags), "--tag-length", "30",
+                "--jobs", "1"]
+
+    def generate_error(self, arguments):
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit) as caught:
+                mp.main(arguments)
+        self.assertEqual(caught.exception.code, 2)
+        return stderr.getvalue()
+
+    def test_generate_takes_one_panel_route(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            arguments = self.generate_setup(root) + ["--output", str(root / "madc.csv")]
+            for extra in (["--primers", "primers.csv"], ["--probe-design", "design.tsv"],
+                          ["--primers", "primers.csv", "--probe-design", "design.tsv"]):
+                with self.subTest(extra=extra):
+                    message = self.generate_error(arguments + extra)
+                    self.assertIn("Provide --reference-tags or --primers with --probe-design, not both", message)
+            self.assertFalse((root / "madc.csv").exists())
+
+    def test_generate_keeps_the_qc_file_apart_from_the_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            arguments = self.generate_setup(root) + ["--output", str(root / "madc.csv")]
+            for qc_output in ("madc.csv", "madc.csv.variants.csv"):
+                with self.subTest(qc_output=qc_output):
+                    message = self.generate_error(arguments + ["--qc-output", str(root / qc_output)])
+                    self.assertIn("--qc-output must name a file other than the --output table", message)
+            self.assertEqual(list(root.glob("madc.csv*")), [])
+            # The same file through another spelling of its path is caught too.
+            message = self.generate_error(arguments + ["--qc-output", str(root / "fastq" / ".." / "madc.csv")])
+            self.assertIn("--qc-output must name a file other than", message)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(mp.main(arguments + ["--qc-output", str(root / "run.qc.json")]), 0)
+            self.assertTrue((root / "madc.csv").read_text().startswith("AlleleID,"))
+            self.assertEqual(json.loads((root / "run.qc.json").read_text())["pipeline"], "MADCATS")
+
+    def test_generate_keeps_the_qc_file_apart_from_a_hard_link_of_the_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            arguments = self.generate_setup(root) + ["--output", str(root / "madc.csv")]
+            for name in ("madc.csv", "madc.csv.variants.csv"):
+                with self.subTest(linked=name):
+                    (root / name).write_text("x\n")
+                    os.link(root / name, root / "qc.json")
+                    message = self.generate_error(arguments + ["--qc-output", str(root / "qc.json")])
+                    self.assertIn("--qc-output must name a file other than the --output table", message)
+                    self.assertEqual((root / name).read_text(), "x\n")
+                    (root / "qc.json").unlink()
+                    (root / name).unlink()
+
+    def test_only_targetid_names_samples_by_their_fastq(self):
+        fastqs = [Path("S01.fastq.gz"), Path("S02.fastq.gz")]
+        metadata = {
+            "S01": {"targetid": "S01", "sample_id": "Plant_01"},
+            "S02": {"targetid": "S02", "sample_id": "Plant_02"},
+        }
+        names = lambda field: [sample.display_name for sample in mp.make_samples(fastqs, metadata, field)]
+        self.assertEqual(names("targetid"), ["S01", "S02"])
+        self.assertEqual(names("sample_id"), ["Plant_01", "Plant_02"])
+        with self.assertRaisesRegex(mp.MadcError, "No 'filename' metadata for FASTQ sample S01"):
+            mp.make_samples(fastqs, metadata, "filename")
+
+    def test_two_fastqs_with_one_sample_id_are_named_in_the_error(self):
+        fastqs = [Path("run1/S01.fastq.gz"), Path("run2/S01.fq"), Path("run2/S02.fq")]
+        with self.assertRaisesRegex(mp.MadcError, r"run1/S01.fastq.gz and run2/S01.fq share the sample ID S01"):
+            mp.make_samples(fastqs, {}, "targetid")
+
+
+class ReadPassRecordTests(unittest.TestCase):
+    """Check the partial-read limit, which FASTQ a cache is reused for, and what the provenance line records."""
+
+    def test_partial_reads_meet_the_identity_over_the_bases_they_cover(self):
+        settings = mp.AssignmentSettings(tag_length=81, min_identity=0.80, primer_mismatches=1,
+                                         partial_min_length=72, gap_band=10)
+        self.assertEqual(settings.max_offtarget_mismatches, 16)
+        self.assertEqual(mp.mismatch_limit(0.80, 80), 16)   # 0.14.0 gave floor(16 x 80 / 81) = 15
+        self.assertEqual(mp.mismatch_limit(0.80, 75), 15)
+        self.assertEqual(mp.mismatch_limit(0.80, 72), 14)
+        # A 33-bp read of a 34-bp tag with 6 substitutions: floor(0.2 x 33) = 6 allows it.
+        rng = random.Random(31)
+        ref = "".join(rng.choice("ACGT") for _ in range(34))
+        alt = ref[:20] + ("A" if ref[20] != "A" else "C") + ref[21:]
+        locus = mp.Locus(0, "m1", ref[:8], "", ref[20], alt[20], 20, ref, alt)
+        allele = list(ref)
+        for position in (10, 13, 16, 24, 27, 30):
+            allele[position] = "T" if allele[position] != "T" else "G"
+        allele = "".join(allele)
+        with tempfile.TemporaryDirectory() as tmp:
+            fastq = Path(tmp) / "s1.fastq"
+            fastq.write_text("".join(f"@r{number}\n{allele[:33]}\n+\n{'I' * 33}\n" for number in range(5)))
+            settings = mp.AssignmentSettings(tag_length=34, min_identity=0.80, primer_mismatches=1,
+                                             partial_min_length=25, gap_band=10)
+            result = mp.process_sample(mp.Sample("s1", "s1", str(fastq), {}), [locus], mp.PrimerIndex([locus]), settings)
+        self.assertEqual(result.qc.get("reads_partial"), 5)
+        self.assertNotIn("reads_partial_offtarget", result.qc)
+
+    def test_cache_key_records_the_identity(self):
+        # 0.80 and 0.81 both allow 10 substitutions in a 54-bp read, but 9 and 8 in a 47-bp read.
+        loose = mp.AssignmentSettings(tag_length=54, min_identity=0.80, primer_mismatches=1, partial_min_length=45, gap_band=10)
+        strict = dataclasses.replace(loose, min_identity=0.81)
+        self.assertEqual(loose.max_offtarget_mismatches, strict.max_offtarget_mismatches)
+        self.assertNotEqual(mp.mismatch_limit(loose.min_identity, 47), mp.mismatch_limit(strict.min_identity, 47))
+        self.assertNotEqual(loose.cache_arguments(), strict.cache_arguments())
+
+    def test_a_cache_is_reused_only_for_the_fastq_bytes_it_was_built_from(self):
+        rng = random.Random(41)
+        ref = "".join(rng.choice("ACGT") for _ in range(30))
+        alt = ref[:15] + ("A" if ref[15] != "A" else "C") + ref[16:]
+        locus = mp.Locus(0, "m1", ref[:8], "", ref[15], alt[15], 15, ref, alt)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tags = root / "tags.csv"
+            mp.write_reference_tags(tags, [locus])
+            for run, reads in (("a", [ref] * 40 + [alt] * 30), ("b", [alt] * 40 + [ref] * 30)):
+                (root / run).mkdir()
+                with (root / run / "s1.fastq").open("w") as handle:
+                    for number, sequence in enumerate(reads):
+                        handle.write(f"@r{number}\n{sequence}\n+\n{'I' * 30}\n")
+            # Same sample ID, size and mtime, but different reads.
+            first = (root / "a" / "s1.fastq").stat()
+            os.utime(root / "b" / "s1.fastq", ns=(first.st_atime_ns, first.st_mtime_ns))
+            self.assertEqual((root / "b" / "s1.fastq").stat().st_size, first.st_size)
+
+            def generate(run, name, cache=True):
+                arguments = ["generate", "--fastq-dir", str(root / run), "--reference-tags", str(tags),
+                             "--tag-length", "30", "--jobs", "1", "--output", str(root / f"{name}.csv")]
+                if cache:
+                    arguments += ["--cache-dir", str(root / "cache")]
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(mp.main(arguments), 0)
+                return (root / f"{name}.csv").read_bytes()
+
+            generate("a", "a")
+            self.assertEqual(generate("b", "b_warm"), generate("b", "b_cold", cache=False))
+            self.assertNotEqual(generate("b", "b_cold", cache=False), generate("a", "a_cold", cache=False))
+            # The same bytes with a new mtime are the same FASTQ, so generate reuses its cache.
+            os.utime(root / "b" / "s1.fastq", ns=(first.st_atime_ns, first.st_mtime_ns + 10**9))
+            with mock.patch.object(mp, "_write_cache", side_effect=AssertionError("the cache was not used")):
+                self.assertEqual(generate("b", "b_touched"), generate("b", "b_cold", cache=False))
+
+    def test_numbered_match_ids_are_recorded(self):
+        arguments = ["generate", "--fastq-dir", "fastq", "--output", "madc.csv", "--reference-tags", "tags.csv"]
+        ref = "ACGTTGCA" + "AC" * 36
+        loci = [mp.Locus(0, "m1", ref[:8], "", ref[40], "T", 40, ref, ref[:40] + "T" + ref[41:])]
+        for extra, recorded in (([], False), (["--number-match-ids"], True)):
+            with self.subTest(extra=extra):
+                args = mp.build_parser().parse_args(arguments + extra)
+                mp._resolve_generate_defaults(args, loci)
+                provenance = mp._generate_provenance(args)
+                parameters = mp._generate_parameters(args, mp._assignment_settings(args), Path("madc.csv"))
+                self.assertEqual(" number_match_ids=on " in provenance, recorded)
+                self.assertEqual(parameters["number_match_ids"], recorded)

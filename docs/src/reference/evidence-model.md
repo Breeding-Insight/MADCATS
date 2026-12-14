@@ -32,7 +32,9 @@ prefix). Markers of one panel usually share a tag length, but each marker's tags
    default tag length − 9) are credited to a full-length allele only when they match its start
    exactly, that allele already passes the evidence rules, and the read is longer than any prefix
    shared by two alleles at that locus. Partial reads can therefore add depth to an established
-   allele without creating new alleles or distorting allele ratios.
+   allele without creating new alleles or distorting allele ratios. A partial read must meet the
+   same `--min-identity` as a full read, measured over the bases it covers (up to 16 mismatches in
+   80 bp at the default 80%).
 
 ### Mixed-length panels
 

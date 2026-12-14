@@ -10,12 +10,29 @@ Notable changes by version. Measurements behind each change are in the
   assigns the reads of each tag length as in a single-length panel, so one run writes the same rows
   as one run per tag length. The QC JSON reports the marker pairs of different lengths that accepted
   the same reads. `--tag-length` is optional with `--reference-tags`, and `design` accepts a
-  `TagLength` column in the probe design. A single-length panel gives the same table as 0.14.0 and
-  reuses its caches. See [Mixed-Length Panels](../commands/generate.md#mixed-length-panels).
+  `TagLength` column in the probe design. A single-length panel is read as before. See
+  [Mixed-Length Panels](../commands/generate.md#mixed-length-panels).
 - **Deprecated `--primers` and `--probe-design` in `generate`.** `generate` still builds the panel
   from the DArT design files and prints a warning with the `design` command to run instead.
   MADCATS will remove both options in 0.16, so run `design` once and pass the reference-tag CSV
   with `--reference-tags`. See [`design`](../commands/design.md).
+- **Caches are matched by FASTQ content.** Each cache now records the SHA-256 of its FASTQ, and
+  `generate` reuses a cache only for a file with the same content. Before, a different FASTQ with
+  the same sample ID, size and modification time was read from the old cache. `generate` does not
+  reuse caches written by 0.14.0, so the first run with this version repeats the read pass.
+- **Partial-read identity.** `generate` now applies `--min-identity` to the bases a partial read
+  covers, for example allowing 16 mismatches in an 80 bp read at the default 80%. Before, the limit
+  was rounded down twice and could be one lower (15 in that example). Tables change only where a
+  partial read has exactly as many mismatches as the new limit allows.
+- **Input checks.** `design` and `generate` now stop when the primer CSV's `VariantRef` and
+  `VariantAlt`, given on the tag's strand, describe a different indel from the probe-design bracket.
+  `generate` stops when `--reference-tags` is given with `--primers` or `--probe-design`, when
+  `--qc-output` names the table or its variants file, including through a hard link, and when two
+  FASTQs share one sample ID.
+- **Sample names and provenance.** `--sample-name-field sample_id` now takes sample names from the
+  `sample_id` column of the target metadata, as any field other than `targetid` does. Before,
+  `sample_id` and `filename` gave the FASTQ stem. `--number-match-ids` now appears in the provenance
+  line (`number_match_ids=on`) and in the QC parameters.
 
 ## 0.14.0
 

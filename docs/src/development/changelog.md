@@ -12,6 +12,10 @@ Notable changes by version. Measurements behind each change are in the
   the same reads. `--tag-length` is optional with `--reference-tags`, and `design` accepts a
   `TagLength` column in the probe design. A single-length panel gives the same table as 0.14.0 and
   reuses its caches. See [Mixed-Length Panels](../commands/generate.md#mixed-length-panels).
+- **Deprecated `--primers` and `--probe-design` in `generate`.** `generate` still builds the panel
+  from the DArT design files and prints a warning with the `design` command to run instead.
+  MADCATS will remove both options in 0.16, so run `design` once and pass the reference-tag CSV
+  with `--reference-tags`. See [`design`](../commands/design.md).
 
 ## 0.14.0
 

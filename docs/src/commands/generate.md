@@ -6,7 +6,6 @@ Generate a MADC microhaplotype count table from per-sample FASTQs and a panel.
 
 ```bash
 madcats generate --fastq-dir <DIR> --reference-tags <FILE> --output <FILE> [OPTIONS]
-madcats generate --fastq-dir <DIR> --primers <FILE> --probe-design <FILE> --output <FILE> [OPTIONS]
 ```
 
 ## Description
@@ -14,8 +13,7 @@ madcats generate --fastq-dir <DIR> --primers <FILE> --probe-design <FILE> --outp
 Every MADCATS workflow finishes with `generate`. It runs in seven sequential stages matching the
 option groups below:
 
-1. Load the panel definition from a reference-tag CSV (or construct it from DArT primer and
-   probe-design files) and discover one FASTQ file per sample.
+1. Load the panel definition from a reference-tag CSV and discover one FASTQ file per sample.
 2. Assign each read to its target locus using its left-primer or anchor prefix, extract the
    fixed-length tag, and accept reads meeting `--min-identity` against the marker's canonical Ref or
    Alt tag. Reads that fail the substitution-only check for all candidate markers receive one banded
@@ -47,8 +45,7 @@ See the [Evidence Model](../reference/evidence-model.md) for a detailed descript
 |----------|-------------|
 | `--fastq-dir <DIR>` | Folder containing one FASTQ(.gz) per sample |
 | `--output <FILE>` | MADC CSV to write |
-| `--reference-tags <FILE>` | Reference-tag CSV, or |
-| `--primers <FILE>` + `--probe-design <FILE>` | DArT design files |
+| `--reference-tags <FILE>` | Reference-tag CSV that defines the panel. Run [`design`](design.md), [`infer-design`](infer-design.md), or [`normalize-reads`](normalize-reads.md) to write this CSV |
 
 ## Panel and Samples (stage 1)
 
@@ -58,7 +55,8 @@ See the [Evidence Model](../reference/evidence-model.md) for a detailed descript
 | `--target-metadata <FILE>...` | `targets_*.csv` in the FASTQ folder | Target-manifest CSV(s) for sample metadata |
 | `--sample-name-field <FIELD>` | targetid / FASTQ stem | Unique metadata field used for sample columns |
 | `--sample-lookup <FILE>` | none | Two-column CSV/TSV mapping FASTQ-derived ids to sample names. Every run sample needs an entry |
-| `--tag-length <INT>` | each marker's own | Tag length of the panel. With `--reference-tags`, MADCATS reads each marker's tag length from its tags, so this option is only a check that every marker has this length. With `--primers` and `--probe-design`, it is the length to build (81 bp unless the probe design has a `TagLength` column). See [Mixed-Length Panels](#mixed-length-panels) |
+| `--tag-length <INT>` | no check | Tag length in bp that every marker must have. `generate` stops with an error if any marker in the reference-tag CSV has a different tag length. See [Mixed-Length Panels](#mixed-length-panels) |
+| `--primers <FILE>`, `--probe-design <FILE>` | none | Deprecated and will be removed in 0.16. Until then, `generate` builds the panel from the DArT design files and prints the [`design`](design.md) command to run instead |
 
 ## Read Assignment (stage 2)
 
@@ -138,8 +136,8 @@ Important considerations before enabling `--remove-primers on`:
 - **The panel must contain physical primer sequences.** In panels built by `infer-design`,
   `normalize-reads`, or from a vendor MADC, `LeftPrimerSequence` is an assignment anchor whose
   length may differ from the physical primer. Enabling primer removal on those panels strips the
-  anchor instead, so use `--remove-primers on` only with panels built from a physical primer file
-  (`design`, or `generate --primers --probe-design`).
+  anchor instead. Use `--remove-primers on` only with a reference-tag CSV from `design`, because
+  `design` copies the physical primer sequences from the DArT primer CSV.
 - **The right primer is trimmed only where detected.** The QC JSON reports the inferred amplicon
   length and per-marker outcomes under `primer_removal`. If a panel lacks a uniform amplicon length
   or its tags end before the right primer, rows lose their right primer only when a short product

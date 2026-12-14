@@ -42,6 +42,30 @@ class ExampleProjectTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.temporary.cleanup()
 
+    def test_generate_from_the_design_files_warns_and_writes_the_same_table(self):
+        # The design-file route is deprecated and will be removed in 0.16. Until then, generate should still write
+        # the same table as the reference-tag route and print a warning with the design command to run instead.
+        primers, probes = str(EXAMPLE / "primers.csv"), str(EXAMPLE / "probe_design.tsv")
+        output = Path(self.temporary.name) / "from_design_files.csv"
+        said = io.StringIO()
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(said):
+            code = madcats.main([
+                "generate", "--fastq-dir", str(EXAMPLE / "fastq"), "--primers", primers, "--probe-design", probes,
+                "--sample-lookup", str(EXAMPLE / "sample_names.csv"), "--jobs", "1", "--output", str(output),
+            ])
+        self.assertEqual(code, 0)
+        self.assertIn("warning: generate --primers/--probe-design is deprecated and will be removed in 0.16", said.getvalue())
+        self.assertIn(f"madcats design --primers {primers} --probe-design {probes} --output reference_tags.csv", said.getvalue())
+        self.assertEqual(output.read_text(), self.madc.read_text())
+        # The warning adds --tag-length to the design command when the user gives a tag length. Without a panel,
+        # generate asks for --reference-tags.
+        args = madcats.build_parser().parse_args([
+            "generate", "--fastq-dir", "f", "--primers", "p.csv", "--probe-design", "d.tsv", "--tag-length", "54", "--output", "o",
+        ])
+        self.assertIn("madcats design --primers p.csv --probe-design d.tsv --tag-length 54 --output", madcats._design_route_notice(args))
+        with self.assertRaisesRegex(madcats.MadcError, "Provide --reference-tags"):
+            madcats._define_panel(madcats.build_parser().parse_args(["generate", "--fastq-dir", "f", "--output", "o"]))
+
     def test_design_reconstructs_the_simulated_tags(self):
         tags = {row["MarkerName"]: row for row in read_csv(self.tags)}
         for haplotype in self.truth:

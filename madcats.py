@@ -62,11 +62,14 @@ cleans a finished table:
 
 Pipeline stages (the ``generate`` command; see ``run_generate``):
 
-1. Panel definition.  Reconstruct each marker's canonical Ref/Alt tags either
-   from the DArTag primer + probe-design files (``build_panel``) or from a
-   platform-neutral reference-tag CSV (``load_reference_tags``).  The tags are
-   the ground truth every later stage measures reads against, so this stage
-   validates aggressively and fails loudly on design inconsistencies.
+1. Panel definition.  Load each marker's canonical Ref and Alt tags from a
+   platform-neutral reference-tag CSV (``load_reference_tags``).  ``design``
+   writes that CSV from the DArTag primer and probe-design files
+   (``build_panel``).  ``generate`` can still build the tags from the design
+   files itself, but that route is deprecated and will be removed in 0.16.
+   The tags are the ground truth every later stage measures reads against,
+   so this stage validates aggressively and fails loudly on design
+   inconsistencies.
 2. Per-sample read processing (``process_sample``).  Assign each read to one
    locus by its left-primer prefix (``PrimerIndex`` trie), keep the fixed-
    length tag (one pass per tag length when the panel holds several),
@@ -251,7 +254,7 @@ PARTIAL_TAIL_DEFAULT = 9     # --min-partial-length defaults to --tag-length min
 LEADING_ANCHOR_SEARCH = 40   # --leading-anchor: the anchor must end within this many bases beyond its own length
 LEADING_ANCHOR_MISMATCHES_DEFAULT = 0  # --leading-anchor-mismatches: substitutions tolerated in the anchor
 LEADING_ANCHOR_MISMATCH_MIN_LENGTH = 12  # shortest anchor that may be matched with a substitution (fewer bases match junk by chance)
-DENOISE_LOOKUP_THRESHOLD = 2 # denoiser: look up single-substitution neighbours once centroids exceed this many per tag base
+DENOISE_LOOKUP_THRESHOLD = 2 # denoiser: look up single-substitution neighbors once centroids exceed this many per tag base
 GAP_OPEN_SCALE = 1 << 10     # annotation alignments weigh one edit this much more than one gap opening
 GZIP_LEVEL_DEFAULT = 6       # --gzip-level, --cache-gzip-level: level 9 takes nearly three times as long for files 5% smaller
 
@@ -789,7 +792,7 @@ def fewest_substitution_alignment(read: str, ref: str, band: int):
 
 
 def _three_state_alignment(read: str, ref: str, band: int, open_penalty: int, sub_penalty: int, whole: bool = False):
-    """Start-anchored, end-free banded alignment minimising ``edits * GAP_OPEN_SCALE``
+    """Start-anchored, end-free banded alignment minimizing ``edits * GAP_OPEN_SCALE``
     plus ``open_penalty`` per gap opening and ``sub_penalty`` per substitution.
     ``whole`` anchors the end as well: both sequences are used to their last base."""
     n, m = len(read), len(ref)
@@ -1230,7 +1233,7 @@ def _right_align(ops, read: str, ref: str):
 
 
 def _left_align(ops, read: str, ref: str):
-    """Shift every gap run left across matching bases (VCF-style left normalisation).
+    """Shift every gap run left across matching bases (VCF-style left normalization).
 
     Equivalent placements of an indel inside a repeat then describe it at
     one position, so the same haplotype yields the same tokens whichever
@@ -2491,7 +2494,7 @@ def detect_leading_anchor(fastqs: Sequence[Path], tag_prefixes: Set[str], sample
     file_prefixes: List[Tuple[str, int]] = []   # per file: its prefix, and the shifted reads behind it
     file_offsets: List[int] = []
     search = LEADING_ANCHOR_PREFIX + LEADING_ANCHOR_SEARCH + 20
-    # Spread the sample across the run: neighbouring files often share a
+    # Spread the sample across the run: neighboring files often share a
     # plate and part of their barcode, which must not be read as anchor.
     files = list(fastqs)
     if len(files) > LEADING_ANCHOR_FILES:
@@ -2757,7 +2760,7 @@ def same_tag_window(a: Locus, b: Locus) -> bool:
     True when their Ref tags have the same length and are IUPAC-compatible
     at every position other than the two markers' own variant positions.  That
     is what a DArTag tile looks like: tiles share a left primer (or one
-    primer extends the other), and each tile's tag carries the neighbouring
+    primer extends the other), and each tile's tag carries the neighboring
     tiles' SNPs as ambiguity codes, so every read from the amplicon fits each
     tile's tags equally well.  normalize-reads tiles excise different
     windows of their locus and never pass.
@@ -3810,7 +3813,7 @@ def denoise_counts(
     centroids: Dict[str, int] = {}
     mapping: Dict[str, str] = {}
     # At the default distance of 1 the eligible parents are the sequence's
-    # single-substitution neighbours, which are enumerated and looked up
+    # single-substitution neighbors, which are enumerated and looked up
     # rather than found by scanning every centroid: a paralogous locus can
     # carry thousands of unique sequences per sample, and the scan made the
     # pass quadratic in them.  Both paths select the same parent.
@@ -3821,8 +3824,8 @@ def denoise_counts(
             continue
         best_parent: Optional[Tuple[int, int, str]] = None
         minimum_skew = 2 ** (alpha + 1)
-        # Scanning a few centroids is cheaper than building 4L neighbours;
-        # the lookup pays off once the centroids outnumber the neighbours.
+        # Scanning a few centroids is cheaper than building 4L neighbors;
+        # the lookup pays off once the centroids outnumber the neighbors.
         if max_distance == 1 and len(centroids) > DENOISE_LOOKUP_THRESHOLD * len(sequence):
             for parent in _substitution_neighbours(sequence):
                 parent_abundance = centroids.get(parent)
@@ -3842,7 +3845,7 @@ def denoise_counts(
                 if parent_abundance < abundance * required_skew:
                     continue
                 # The CLOSEST parent wins, then the deepest: ranking by depth
-                # first could move a distance-1 neighbour of Alt onto a far
+                # first could move a distance-1 neighbor of Alt onto a far
                 # deeper Ref two edits away — a cross-allele dosage error.
                 candidate = (distance, -parent_abundance, parent)
                 if best_parent is None or candidate < best_parent:
@@ -4272,13 +4275,13 @@ def marker_type_label(locus: Locus, sequence: str, gap_band: int = GAP_BAND_DEFA
     """What a row carries beyond its canonical: '.', 'snp', 'indel' or 'both'.
 
     Derived from the row's Variants (variant_events, always against the Ref
-    tag): the Alt row is labelled by the design itself ('snp' for a
+    tag): the Alt row is labeled by the design itself ('snp' for a
     designed SNP, 'indel' for a designed indel), every other row by its
     events once the marker's designed events are removed, so an AltMatch of
     a designed indel that adds one SNP is 'snp' while its Variants list the
     inherited indel and the SNP.  'snp' = substitutions only, 'indel' =
     gaps only, 'both' = gaps plus substitutions, '.' = no concrete event
-    beyond the canonical (the Ref row; a row that merely realises an
+    beyond the canonical (the Ref row; a row that merely realizes an
     ambiguity code), 'unresolved' = the row's end is not read
     (row_decision), whatever the row carries before it: a gap there is
     likely but unverified.  Downstream users can keep or drop undesigned
@@ -4444,7 +4447,7 @@ def variant_events(
     Returns ``(kind, position, ref_allele, alt_allele)`` tuples in tag order:
     ``snp`` (``91, A, T``), ``ins`` and ``del`` anchored VCF-style on the
     preceding reference base (``55, C, CAAAA``; ``70, TAG, T``) and left
-    normalised, then the window geometry a fixed-length row cannot show:
+    normalized, then the window geometry a fixed-length row cannot show:
     ``clip`` (the reference bases an insertion pushed past the window, with
     their first position) and ``overhang`` (the downstream bases a deletion
     pulled in, positioned one past the tag).  The frame is always Ref, so an
@@ -6084,7 +6087,7 @@ def _normalize_learned_windows(
 
 def _predicted_full_coverage(member_cover: Mapping[Tuple[str, int, int], int], marker: str, start: int, tag_length: int) -> Optional[float]:
     """Fraction of a marker's located reads that fully cover the window at ``start``
-    (the quantity auto placement maximises), or ``None`` without observations."""
+    (the quantity auto placement maximizes), or ``None`` without observations."""
     observations = [(offset, length, count) for (m, offset, length), count in member_cover.items() if m == marker]
     total = sum(count for _, _, count in observations)
     if not total:
@@ -6364,13 +6367,17 @@ def _resolve_generate_defaults(args: argparse.Namespace, loci: Sequence[Locus]) 
 
 
 def _define_panel(args: argparse.Namespace) -> List[Locus]:
-    """Stage 1: panel definition — the canonical tags every read is measured
-    against, from either input route.
+    """Stage 1: define the panel, the canonical Ref and Alt tags that later
+    stages measure reads against.
 
-    A reference-tag CSV carries each marker's tag, and with it the tag's
-    length, so ``--tag-length`` is only a check there.  Tags built from the
-    design files are ``--tag-length`` long (81 by default) unless the probe
-    design gives the marker a ``TagLength``.
+    Each marker's tag length is read from its tags in the reference-tag
+    CSV, so ``--tag-length`` only checks that every marker has that length.
+
+    Building the panel from the DArT design files is deprecated and will be
+    removed in 0.16.  ``_design_route_notice`` gives the warning text.
+    Until then, ``build_panel`` builds tags of ``--tag-length`` bp, 81 bp by
+    default, unless the probe design gives a marker a ``TagLength``.
+    ``design`` builds the same tags.
     """
     if args.reference_tags:
         path = Path(args.reference_tags)
@@ -6385,12 +6392,35 @@ def _define_panel(args: argparse.Namespace) -> List[Locus]:
                 )
         return loci
     if not args.primers or not args.probe_design:
-        raise MadcError("Provide --reference-tags, or provide both --primers and --probe-design")
+        raise MadcError(
+            "Provide --reference-tags. madcats design writes the reference-tag CSV from the primer and probe-design files"
+        )
+    print(_design_route_notice(args), file=sys.stderr)
     loci = build_panel(Path(args.primers), Path(args.probe_design), args.tag_length or TAG_LENGTH_DEFAULT)
     note = _tag_length_note(loci, args.tag_length or TAG_LENGTH_DEFAULT)
     if note:
         print(f"generate: built {len(loci):,} markers from the design files{note}", file=sys.stderr)
     return loci
+
+
+DESIGN_ROUTE_REMOVED_IN = "0.16"
+
+
+def _design_route_notice(args: argparse.Namespace) -> str:
+    """Return the deprecation warning for ``generate --primers --probe-design``.
+
+    The warning gives the ``design`` command that writes the same panel to a
+    reference-tag CSV, and the ``generate`` command that reads that CSV.
+    """
+    length = f" --tag-length {args.tag_length}" if args.tag_length else ""
+    return (
+        f"warning: generate --primers/--probe-design is deprecated and will be removed in {DESIGN_ROUTE_REMOVED_IN}. "
+        "Run design once to write the panel to a reference-tag CSV, then pass the CSV to generate with "
+        "--reference-tags:\n"
+        f"  madcats design --primers {shlex.quote(args.primers)} --probe-design {shlex.quote(args.probe_design)}{length} "
+        "--output reference_tags.csv\n"
+        "  madcats generate --reference-tags reference_tags.csv ..."
+    )
 
 
 def _per_length_text(value: object) -> str:
@@ -7549,11 +7579,23 @@ def _add_generate_command(subparsers) -> None:
     )
     panel = generate.add_argument_group("panel and samples (stage 1)")
     _add_fastq_arguments(panel)
-    panel.add_argument("--primers", help="DArT primer-sequence CSV (use with --probe-design)")
-    panel.add_argument("--probe-design", help="DArT probe-design TSV or CSV (use with --primers)")
     panel.add_argument(
         "--reference-tags",
-        help="reference-tag CSV from design, infer-design, or normalize-reads (use instead of --primers/--probe-design)",
+        help="reference-tag CSV that defines the panel. Run design, infer-design, or normalize-reads to write this CSV",
+    )
+    panel.add_argument(
+        "--primers",
+        help=(
+            f"DArT primer-sequence CSV. Deprecated and will be removed in {DESIGN_ROUTE_REMOVED_IN}. "
+            "Run design and pass the reference-tag CSV with --reference-tags instead"
+        ),
+    )
+    panel.add_argument(
+        "--probe-design",
+        help=(
+            f"DArT probe-design TSV or CSV. Deprecated and will be removed in {DESIGN_ROUTE_REMOVED_IN}. "
+            "Run design and pass the reference-tag CSV with --reference-tags instead"
+        ),
     )
     panel.add_argument(
         "--target-metadata",
@@ -7577,9 +7619,8 @@ def _add_generate_command(subparsers) -> None:
         type=positive_int,
         default=None,
         help=(
-            "tag length every marker must have. With --reference-tags it is optional, and without it each marker "
-            "keeps the length of its own tags. With --primers/--probe-design it is the length to build "
-            f"(default: {TAG_LENGTH_DEFAULT}) unless the probe design has a TagLength column"
+            "tag length in bp that every marker must have. generate stops with an error if any marker in the "
+            "reference-tag CSV has a different tag length (default: no check)"
         ),
     )
 

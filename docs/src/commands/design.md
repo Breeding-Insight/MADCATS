@@ -27,9 +27,9 @@ For each marker, `design`:
 The same logic handles SNPs, insertions, deletions, and homopolymer-shifted indels, defining the
 variant position as the first base where the full Ref and Alt expansions differ.
 
-> **When to use.** Use it whenever you have both design files. `generate` can also read them directly
-> (`--primers` + `--probe-design`), but running `design` first gives you a reviewable panel you
-> can reuse without the vendor files.
+> **When to use.** Run `design` whenever you have both design files. `design` writes the
+> reference-tag CSV that `generate` reads with `--reference-tags`. You can review the reference-tag
+> CSV and reuse it without the vendor files.
 
 ## Required Arguments
 

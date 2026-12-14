@@ -21,7 +21,7 @@ sample metadata. They are optional.
 
 ## Primer CSV (DArT)
 
-Used by `design` and by `generate --primers`.
+Used by `design`.
 
 | Column | Description |
 |--------|-------------|
@@ -43,7 +43,7 @@ Used by `design`, `infer-design`, `normalize-reads` and `window-scan`.
 | `MarkerName` | Marker identifier |
 | `TargetSequence` | Target region with exactly one bracketed variant |
 | `LocusGroup` | *Optional.* Declares markers as tiles of one physical locus. See [Tiled Markers](#tiled-markers) |
-| `TagLength` | *Optional.* The marker's tag length in bp, for `design` and `generate --primers --probe-design`. Markers without a value use `--tag-length`, and both commands report how many markers each length has |
+| `TagLength` | *Optional.* The marker's tag length in bp. `design` uses it in place of `--tag-length` for that marker. When any marker's tag length differs from `--tag-length`, `design` prints the number of markers of each length |
 
 The bracketed variant can be a SNP such as `[C/T]` or an anchored-base indel such as `[A/ACTTG]` or
 `[TTTTTTG/T]`, with the reference allele listed first. Any DArT marker table containing `MarkerName`
@@ -63,8 +63,8 @@ Panel construction rejects:
 
 For `normalize-reads` and `window-scan`, members of a `LocusGroup` must present the same target
 region (identical Ref expansions differing only in which variant is bracketed), or the panel does
-not load. `design` and `generate --primers --probe-design` copy `LocusGroup` onto the panel
-without that requirement.
+not load. `design` copies `LocusGroup` into the reference-tag CSV and does not require the same
+target region.
 
 ## Reference Tags (CSV)
 
@@ -123,13 +123,12 @@ are active:
 | `declared` | Only markers sharing a `LocusGroup` that also pass the same-window test |
 | `off` | None (`generate` drops all ties as ambiguous) |
 
-You can declare `LocusGroup` in the reference-tag CSV or in the probe-design file when running
-`design` or `generate --primers --probe-design` (`design` copies the column into the generated
-reference tags). Tile detection uses only the primers and tag sequences, because reference-tag CSVs
-do not carry genomic coordinates and any two markers covering the same tag window tie during read
-assignment regardless of annotation. `generate` reports every active tile family on stderr and in
-the QC JSON (`tile_families`). Under `declared` or `off`, it warns about markers that pass the
-same-window test but remain unlinked.
+You can declare `LocusGroup` in the reference-tag CSV or in the probe-design file. `design` copies
+the `LocusGroup` column from the probe-design file into the reference-tag CSV. Tile detection uses
+only the primers and tag sequences, because reference-tag CSVs do not carry genomic coordinates and
+any two markers covering the same tag window tie during read assignment regardless of annotation.
+`generate` reports every active tile family on stderr and in the QC JSON (`tile_families`). Under
+`declared` or `off`, it warns about markers that pass the same-window test but remain unlinked.
 
 In `normalize-reads`, tiles within a `LocusGroup` are excised as distinct sequence windows rather
 than sharing one tag window, so `generate` assigns each normalized read to a single marker as usual.

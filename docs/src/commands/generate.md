@@ -53,7 +53,7 @@ See the [Evidence Model](../reference/evidence-model.md) for a detailed descript
 |--------|---------|-------------|
 | `--fastq-glob <GLOB>` | `*` | FASTQ filename glob within `--fastq-dir` |
 | `--target-metadata <FILE>...` | `targets_*.csv` in the FASTQ folder | Target-manifest CSV(s) for sample metadata |
-| `--sample-name-field <FIELD>` | targetid / FASTQ stem | Unique metadata field used for sample columns |
+| `--sample-name-field <FIELD>` | `targetid` | Target-metadata column whose unique values name the sample columns. The default, `targetid`, is the FASTQ stem |
 | `--sample-lookup <FILE>` | none | Two-column CSV/TSV mapping FASTQ-derived ids to sample names. Every run sample needs an entry |
 | `--tag-length <INT>` | no check | Tag length in bp that every marker must have. `generate` stops with an error if any marker in the reference-tag CSV has a different tag length. See [Mixed-Length Panels](#mixed-length-panels) |
 | `--primers <FILE>`, `--probe-design <FILE>` | none | Deprecated and will be removed in 0.16. Until then, `generate` builds the panel from the DArT design files and prints the [`design`](design.md) command to run instead |
@@ -216,7 +216,7 @@ either marker has. The list changes no count. Identical tag starts do not prove 
 read one locus, so check the undeclared pairs against the panel design.
 
 The provenance line and the QC JSON list every tag length (`tag_length=71/109` in the provenance
-line). A single-length panel gives the same table as 0.14.0 and reuses its caches. `infer-design`,
+line). A single-length panel is read as before. `infer-design`,
 `normalize-reads`, and `window-scan` still build single-length panels.
 
 ## Output Differences From 0.13.0

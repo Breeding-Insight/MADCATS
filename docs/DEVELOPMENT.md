@@ -2240,18 +2240,58 @@ panel was available, so how often such pairs occur is not known.
 
 **A single-length panel is unchanged.** On the simulated haplotypes of the pecan, sweetpotato, and
 alfalfa panels, the table and the variants sidecar match 0.14.0 byte for byte, from a fresh read
-pass and from cache. The QC JSON differs only in its timestamp and file paths, and a run reads the
-caches 0.14.0 wrote. The read pass of one simulated pecan sample, run alone three times and
-alternating with 0.14.0, took 51.2 to 52.7 s against 50.3 to 52.9 s (means 51.9 and 51.7 s). With
-1% of its bases changed at random, which turns 38,384 distinct tags into 629,153, it took 140.8 and
-143.8 s against 142.0 and 143.5 s. Whole cold runs with 4 jobs took 104, 107, and 65 s against 102,
-114, and 64 s, and peaked at 0.40 to 0.45 GB against 0.37 to 0.46 GB.
+pass and from cache. The QC JSON differs only in its timestamp and file paths. The read pass of one
+simulated pecan sample, run alone three times and alternating with 0.14.0, took 51.2 to 52.7 s
+against 50.3 to 52.9 s (means 51.9 and 51.7 s). With 1% of its bases changed at random, which turns
+38,384 distinct tags into 629,153, it took 140.8 and 143.8 s against 142.0 and 143.5 s. Whole cold
+runs with 4 jobs took 104, 107, and 65 s against 102, 114, and 64 s, and peaked at 0.40 to 0.45 GB
+against 0.37 to 0.46 GB.
 
 **The cache of a mixed-length run.** A mixed-length run also caches each marker's read-pass credits,
 so the shared-read pairs come out the same from cache. Those counts add about 5 KB to a 1.8 MB cache
 file per pecan sample. A warm run read all four samples from cache, and wrote the same table,
 sidecar, and QC JSON as the cold run. Its cache key carries a format number of its own,
 `MIXED_CACHE_FORMAT`, so a change to what it stores leaves single-length caches valid.
+
+## Cache identity, partial reads, and indel alleles (0.15.0)
+
+A 0.14.0 cache matched its FASTQ only by sample ID, size and modification
+time, so a different FASTQ that matched on all three was read from the old
+cache. In a test on the example data, every G in sample S01's FASTQ was
+changed to C, which leaves no read on a primer, and the run still took
+S01's 543 reads from the old cache. Each cache now records the FASTQ's
+SHA-256. Hashing a 48 MB FASTQ takes 0.02 s (about 2 GB/s on the test
+Mac), while its read pass takes about 50 s. The cache format version is
+now 0.15.0, so `generate` does not reuse 0.14.0 caches.
+
+In 0.14.0, a partial read's mismatch limit was the full-length limit
+scaled by the ratio of read length to tag length, then rounded down a
+second time. At the default identity of 0.80, this limit was one below
+floor(0.2 × read length) for 2 of the 9 partial lengths of an 81 bp tag
+(75 and 80 bp), and for 8 of the 9 partial lengths of 54 bp and 109 bp
+tags. An allele 16 substitutions from its tags was counted from its 81 bp
+reads, while its 80 bp reads were dropped as off-target. Both limits now
+come from one rule, floor((1 − min_identity) × length). The cache key
+records `min_identity` instead of the full-length limit, because two
+identities with the same full-length limit can differ for partial reads
+(0.80 and 0.81 both allow 10 mismatches in 54 bp, but 9 and 8 in 47 bp).
+The three simulated cohorts (pecan, sweetpotato, alfalfa) contain no reads
+shorter than the tag, so their tables are unchanged. The real cohorts with
+partial reads have not been rerun. Hop, for example, had 3.2 million
+partial reads assigned at 109 bp under 0.13.0.
+
+`design` now checks that the primer CSV's `VariantRef` and `VariantAlt`
+describe the indel in the probe-design bracket. The primer CSV gives indel
+alleles on the tag's strand, while the bracket is on the TargetSequence's
+strand, so for a marker whose primer lies on the reverse strand the check
+reverse-complements the bracket's expansions. Blackberry's design files
+hold 10 indels, 9 with the primer on the forward strand. The tenth,
+Ra04_033706991, has `-`/`CTCTGGAA` in the primer CSV and `[C/CTTCCAGAG]`
+in the probe design, and CTCTGGAA is the reverse complement of the
+inserted TTCCAGAG. On the eight real pairs of primer CSV and probe design
+we have (blackberry, pecan, alfalfa, sweetpotato, two delta smelt panels,
+and two grapevine panels), `design` writes the same tags as 0.14.0. Only
+blackberry has indels.
 
 ## Downstream fixed allele IDs
 
@@ -2289,7 +2329,12 @@ anchored-base indel such as `[A/ACTTG]` or `[TTTTTTG/T]`. Panel
 construction rejects designs whose variant lies inside the left primer
 (Alt reads could never carry the primer), identical alleles, and SNP
 designs whose constructed Alt tag does not appear among the bracket
-expansions (a primer-table/probe-design disagreement). An optional
+expansions (a primer-table/probe-design disagreement). For an indel,
+panel construction replaces `VariantRef` with `VariantAlt` in the
+bracket's Ref sequence, read on the tag's strand, and requires the
+result to equal its Alt sequence. Any position counts, so dash notation
+agrees with an anchored bracket, and so does a description shifted
+within a repeat. An optional
 `LocusGroup` column declares markers as tiles of one physical locus
 (see the 0.9.0 section). Members of a group must present the same
 target region, with identical Ref expansions that differ only in which
@@ -2358,9 +2403,9 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 298 unit and end-to-end tests across eleven files:
+The suite contains 311 unit and end-to-end tests across eleven files:
 
-- `test_madcats.py` (96): core `generate` pipeline and intake subcommands
+- `test_madcats.py` (109): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (23), `test_read_continuation.py` (27), and `test_reading_ties.py` (15):
   row alignment, unresolved-end handling, read continuation, and Ref/Alt tie-breaking
 - `test_remove_primers.py` (31): `--remove-primers` trimming, merging, and collision guards

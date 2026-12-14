@@ -76,7 +76,8 @@ annotation and primer removal read the same `row_decision`, so those stages alwa
   for per-sample denoising and per locus for the pooled pass), producing results identical to
   sequential execution.
 - The per-sample cache (`--cache-dir`) is keyed by the panel definition and all read-assignment
-  parameters, so downstream evidence or denoising changes do not invalidate it. Bump
+  parameters, so downstream evidence or denoising changes do not invalidate it. Each cache records
+  the SHA-256 of its FASTQ, and `process_sample` reuses it only for a file with the same hash. Bump
   `CACHE_FORMAT_VERSION` whenever the serialized cache layout or raw-read processing logic changes.
   The gzip level (`--cache-gzip-level`) is not part of the key, because a cache holds the same
   content at every level.

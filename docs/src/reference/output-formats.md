@@ -28,8 +28,8 @@ Chr01_000123|RefMatch,Chr01_000123,ACGT...,ACGT...,0,...,.,57,0,...
 | `RatioAvgCountRefAvgCountSnp` | `.` |
 | one column per sample | Integer read counts |
 
-MADCATS names sample columns by the FASTQ stem (or a unique `--sample-name-field` from target
-manifests), or `--sample-lookup` renames them.
+MADCATS names sample columns by the FASTQ stem (or by a unique `--sample-name-field` column of the
+target manifests), or `--sample-lookup` renames them.
 
 ### Annotations
 

@@ -4748,6 +4748,7 @@ def classify_sequence(
 TRIM_MIN_BASES = 10         # a row keeps its right primer when fewer of its own bases than this would remain
 PRIMER_TAIL_MIN = 8         # bases of a right primer's start that identify it at the end of a row, on a marker with a site
 PRIMER_TAIL_UNLOCATED = 10  # ... on a marker without one, where 8 bases match by chance (8 in 100,000 rows; none at 10)
+PRIMER_SHIFT_MIN = 3        # right-primer bases a row must end with before a deletion at its end moves the cut
 AMPLICON_MIN_OVERLAP = 6    # bases a tag's end must share with the start of its right primer to vote on the amplicon length
 AMPLICON_MIN_MARKERS = 20   # such votes a panel needs before its amplicon length is used
 AMPLICON_MAX_CLASH = 0.05   # share of the overlapping tags that may contradict the amplicon length
@@ -4849,15 +4850,18 @@ def _cheapest_ops(row: str, template: str, gap_band: int, slack: Sequence[int] =
     ``slack`` lists how many template bases beyond the row's length each
     alignment may use: none leaves room for a net insertion, ``gap_band``
     for a net deletion.  Cost is (edits, gap bases); gaps are left-aligned.
+    An alignment must reach the row's last base.  One that stops earlier
+    counts a deletion without comparing the bases after it, and the
+    alignment against more of the template compares them.
     """
     width = min(len(row), len(template))
     best = (tag_mismatches(row[:width], template[:width]), 0, tuple(("M", index, index) for index in range(width)))
     if gap_band > 0:
         for extra in slack:
             target = template[: len(row) + extra]
-            ops, _, _, edits = gapped_alignment(row, target, gap_band)
+            ops, end_read, _, edits = gapped_alignment(row, target, gap_band)
             gaps = sum(1 for kind, _, _ in ops if kind != "M")
-            if gaps and (edits, gaps) < best[:2]:
+            if gaps and end_read == len(row) and (edits, gaps) < best[:2]:
                 best = (edits, gaps, tuple(_left_align(ops, row, target)))
     return best[2]
 
@@ -4880,8 +4884,13 @@ def right_primer_cut(
     reading reaches the primer.  An indel in the last bases before the
     primer costs no less than substitutions there, so the reading misses
     it.  Two rules read such an end from the primer instead.  A deletion:
-    the row reads exactly as primer from 2 to ``gap_band`` bases earlier,
-    and the reading leaves two or more bases from there on unexplained.
+    the row matches the primer exactly from 2 to ``gap_band`` bases before
+    the position the reading gives the primer (which can be past the
+    row's end), over at least PRIMER_SHIFT_MIN bases, and the reading
+    leaves two or more bases from there on unexplained.  Fewer matching
+    bases occur too often by chance to indicate a deletion.  The same
+    shifts are then tried from the design's position, because a reading
+    can explain the bases a deletion moved as insertions.
     An insertion: the bases at the cut are not the primer's (two or more
     differ), and the row reads exactly as primer from up to ``gap_band``
     bases later.
@@ -4924,11 +4933,18 @@ def right_primer_cut(
         ops = _cheapest_ops(body, template, gap_band, (0, gap_band))
         inserted = sum(1 for kind, _, j in ops if kind == "I" and j <= start - after_left)
         deleted = sum(1 for kind, _, j in ops if kind == "D" and j < start - after_left)
-        cut = min(max(start - after_left + inserted - deleted, 0), size)
+        projected = start - after_left + inserted - deleted   # the primer's start in this reading; can be past the row's end
+        cut = min(max(projected, 0), size)
         aligned = {i: j for kind, i, j in ops if kind == "M"}
         moved = False
-        for shift in range(2, min(gap_band, cut - TRIM_MIN_BASES) + 1):
-            earlier = cut - shift
+        # Shifts are tried from the reading's position, then from the design's: a reading can
+        # explain the bases a deletion moved as insertions, which puts the primer too late.
+        earlier_starts = (
+            origin - shift
+            for origin in dict.fromkeys((projected, start - after_left))
+            for shift in range(max(2, origin - size + PRIMER_SHIFT_MIN), min(gap_band, origin - TRIM_MIN_BASES) + 1)
+        )
+        for earlier in earlier_starts:
             if primer_from(earlier, primer) and 2 <= sum(
                 1 for i in range(earlier, size) if i not in aligned or not _design_matches(body[i], template[aligned[i]])
             ):

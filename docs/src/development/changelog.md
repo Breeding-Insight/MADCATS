@@ -3,6 +3,15 @@
 Notable changes by version. Measurements behind each change are in the
 [development record](https://github.com/Breeding-Insight/MADCATS/blob/main/docs/DEVELOPMENT.md) on GitHub.
 
+## Unreleased
+
+- **Right-primer cuts near the end of a row.** `--remove-primers on` no longer removes a row's own
+  bases in three cases. MADCATS cut a row when its last bases happened to match the start of a
+  primer that begins more than 10 bases past the tag. It accepted a deletion at the end of a row
+  from two matching primer bases, and now requires three. It also accepted a deletion that left the
+  row's last base unread. These cases occur at markers whose right primer starts at or just past
+  the end of the tag.
+
 ## 0.15.0
 
 - **Mixed-length panels.** `generate` now reads each marker's tag length from the reference-tag

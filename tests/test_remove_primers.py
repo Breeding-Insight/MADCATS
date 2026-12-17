@@ -201,6 +201,60 @@ class CutTests(unittest.TestCase):
         self.assertEqual(self.trimmed(locus, insertion, site), (insert + "TG", None))
         self.assertEqual(self.trimmed(locus, locus.alt_tag, site), (substituted(insert, TARGET), None))
 
+    def end_locus(self, insert, right, tag):
+        """Build a marker whose tag is the first ``tag`` bases of left primer + insert + right primer: (locus, parts, site)."""
+        left = dna(random.Random(11), LEFT)
+        parts = (left, insert, right)
+        locus = mp.Locus(0, "m", left, right, insert[TARGET], other_base(insert[TARGET]), LEFT + TARGET,
+                         tag_of(parts, insert, tag), tag_of(parts, substituted(insert, TARGET), tag))
+        return locus, parts, (LEFT + len(insert), right)
+
+    def test_primer_past_the_row_is_not_found_at_its_end(self):
+        # The primer starts ten bases past the tag.  The row's last three bases differ from the Ref tag
+        # and happen to match the primer's first three.  MADCATS does not cut it, because a deletion
+        # would have to remove thirteen bases to bring the primer there, more than the indel limit.
+        insert = "GCTTAGGCTAACCGGTTACTTAGCAGTTCAGTCCATGAGCATGCTAAGCT"
+        locus, parts, site = self.end_locus(insert, "TGAACGGTCTGAACTGGA", LEFT + 40)
+        row = locus.ref_tag[:-3] + "TGA"
+        self.assertGreaterEqual(mp.tag_mismatches(row[-3:], locus.ref_tag[-3:]), 2)
+        self.assertEqual(self.trimmed(locus, row, site), (row[LEFT:], None))
+
+    def test_deletion_at_the_end_needs_three_primer_bases(self):
+        # The primer starts one base past the tag.  Two bases that match its start are too few to
+        # indicate a deletion.  Three are enough.
+        insert = "GCTTAGGCTAACCGGTTACTTAGCAGTTCAGTCCATGAGCA"
+        locus, parts, site = self.end_locus(insert, "TTGACGGTCTGAACTGGA", LEFT + 40)
+        self.assertEqual(mp.PRIMER_SHIFT_MIN, 3)
+        two = locus.ref_tag[:-2] + "TT"
+        self.assertEqual(mp.tag_mismatches(two[-2:], locus.ref_tag[-2:]), 2)
+        self.assertEqual(self.trimmed(locus, two, site), (two[LEFT:], None))
+        three = tag_of(parts, insert[:-4], LEFT + 40)   # four bases deleted right before the primer
+        self.assertEqual(three[-3:], "TTG")
+        self.assertEqual(self.trimmed(locus, three, site), (insert[:-4], None))
+
+    def test_deletion_at_the_end_is_found_when_the_reading_puts_the_primer_past_the_row(self):
+        # The primer starts one base past the tag.  The row has six fewer bases before the primer and
+        # ends in seven primer bases.  The alignment explains the row's end as insertions, which puts
+        # the primer past the row, so MADCATS also measures the deletion from the design's position.
+        insert = "ATATCACACCCAACCTTCAAATGCCGTGCCCTAACGCCCT"
+        locus, parts, site = self.end_locus(insert, "AATCCTGCGCTAGGGGTT", LEFT + len(insert) + 1)
+        short = insert[:32] + "GC"
+        row = tag_of(parts, short, LEFT + len(insert) + 1)
+        self.assertEqual(row[-7:], "AATCCTG")
+        self.assertEqual(self.trimmed(locus, row, site), (short, None))
+
+    def test_deletion_is_not_read_from_a_row_whose_last_base_it_leaves_unread(self):
+        # The primer starts where the tag ends.  Two substitutions at the row's end look like one
+        # deletion only if the alignment skips the row's last base.  Compared against the primer, that
+        # base makes the deletion cost as much as the substitutions, so MADCATS does not cut the row.
+        insert = "GCTTAGGCTAACCGGTTACTTAGCAGTTCAGTCCTCAATATAGA"
+        locus, parts, site = self.end_locus(insert, "GGTTCACGTCTGAACTGG", LEFT + len(insert))
+        row = locus.ref_tag[:-3] + "GAA"
+        self.assertEqual(self.trimmed(locus, row, site), (row[LEFT:], None))
+        # A row with a real deletion there ends in the primer's first base, and MADCATS cuts it.
+        deleted = insert[:-3] + insert[-2:]
+        self.assertEqual(self.trimmed(locus, tag_of(parts, deleted, LEFT + len(insert)), site), (deleted, None))
+
     def test_short_product_is_found_without_a_site(self):
         locus = self.loci[0]
         parts = self.parts[locus.marker]

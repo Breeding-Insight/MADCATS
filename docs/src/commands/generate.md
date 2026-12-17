@@ -119,7 +119,9 @@ biological variation in the sample, `--remove-primers on` removes them before wr
   definition. On platforms with a uniform amplicon length (such as DArTag), tags that reach the
   right primer share a consistent amplicon length. Because an upstream indel shifts where the right
   primer begins, MADCATS cuts each row where its alignment to the Ref tag reaches the right primer,
-  so trimmed rows at the same marker can differ in length.
+  so trimmed rows at the same marker can differ in length. When the reference-tag CSV gives a
+  marker's `RightPrimerStartInTagSequence`, MADCATS uses that position and infers nothing for the
+  marker. See [Right-Primer Start](../getting-started/input-formats.md#right-primer-start).
 - **Merged rows.** Rows within the same allele group that become identical after primer removal are
   merged into a single row with summed read counts. Most merged pairs differed only within a primer
   region.
@@ -141,7 +143,9 @@ Important considerations before enabling `--remove-primers on`:
 - **The right primer is trimmed only where detected.** The QC JSON reports the inferred amplicon
   length and per-marker outcomes under `primer_removal`. If a panel lacks a uniform amplicon length
   or its tags end before the right primer, rows lose their right primer only when a short product
-  brings either the full right primer or at least its first 10 bp into the tag.
+  brings either the full right primer or at least its first 10 bp into the tag. To trim such a
+  panel, give each marker's `RightPrimerStartInTagSequence` in the reference-tag CSV. The QC JSON
+  counts those markers as `supplied` under `markers_by_right_primer`.
 - **Right-primer cuts are estimates.** Evaluated against full-length reads on pecan and sweetpotato
   DArTag cohorts, 99.4% and 99.2% of reads belonged to rows cut at the exact primer boundary. Rare
   misplaced cuts are usually caused by an indel within ~5 bp of the right primer, which appears as
@@ -200,7 +204,8 @@ separate runs, since each length alone may detect a different one or none):
   (`partial_reads_added_to_counts`).
 - **Tiled markers are linked within each tag length.** Tiles and `LocusGroup` declarations of one
   length do not change how the other length is assigned.
-- **`--remove-primers on` infers one amplicon length per tag length.**
+- **`--remove-primers on` infers one amplicon length per tag length.** A marker with a
+  `RightPrimerStartInTagSequence` uses its own position.
 
 **Markers of two lengths that accept the same reads.** Separate runs count a read for every marker
 that accepts it, even when the two markers are different loci such as paralogs or homeologs. A

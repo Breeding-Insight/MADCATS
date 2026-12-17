@@ -283,6 +283,10 @@ class Locus:
     # member that reads the same tag window (tile_families).  Empty = the
     # marker is its own group (the universal pre-0.9 case).
     locus_group: str = ""
+    # Zero-based start of the right primer on the Ref tag, from the
+    # RightPrimerStartInTagSequence column.  It can lie past the end of the
+    # tag.  None means primer removal infers the start (right_primer_site).
+    right_primer_start: Optional[int] = None
 
     @property
     def group(self) -> str:
@@ -1610,21 +1614,58 @@ def load_reference_tags(path: Path, tag_length: Optional[int] = None) -> List[Lo
         # A variant inside the left primer is impossible here: the declared
         # position is a Ref/Alt difference, and both tags begin with the same
         # primer, so the difference must lie beyond it.
+        right = (row.get("RightPrimerSequence") or "").upper()
         loci.append(
             Locus(
                 index=len(loci),
                 marker=marker,
                 left_primer=left,
-                right_primer=(row.get("RightPrimerSequence") or "").upper(),
+                right_primer=right,
                 ref_base=ref_base,
                 alt_base=alt_base,
                 variant_pos=variant_pos,
                 ref_tag=ref_tag,
                 alt_tag=alt_tag,
                 locus_group=(row.get("LocusGroup") or "").strip(),
+                right_primer_start=_right_primer_start(row, marker, path, ref_tag, right, variant_pos),
             )
         )
     return loci
+
+
+def _right_primer_start(
+    row: Mapping[str, str], marker: str, path: Path, ref_tag: str, right_primer: str, variant_pos: int
+) -> Optional[int]:
+    """Return a marker's RightPrimerStartInTagSequence as a zero-based index, or None for an empty cell.
+
+    The column gives the 1-based position in the Ref tag where the right
+    primer begins.  A position past the end of the tag is valid, and the
+    tag then holds no primer base.  RightPrimerSequence must be in the same
+    orientation as the tag, and the tag must match it wherever the two
+    overlap.  IUPAC codes in either sequence are compatible base sets.
+    """
+    text = (row.get("RightPrimerStartInTagSequence") or "").strip()
+    if not text:
+        return None
+    try:
+        start = int(text) - 1
+    except ValueError as exc:
+        raise MadcError(f"Invalid RightPrimerStartInTagSequence for {marker} in {path}") from exc
+    if not right_primer:
+        raise MadcError(f"{marker} has a RightPrimerStartInTagSequence but no RightPrimerSequence in {path}")
+    if start <= variant_pos:
+        raise MadcError(
+            f"RightPrimerStartInTagSequence for {marker} is {start + 1}, at or before the variant at position "
+            f"{variant_pos + 1}: the right primer must begin after the variant"
+        )
+    shown = ref_tag[start : start + len(right_primer)]
+    if compatible_mismatches(shown, right_primer[: len(shown)], 0):
+        raise MadcError(
+            f"RefSequence for {marker} does not match RightPrimerSequence from position {start + 1}. "
+            "RightPrimerStartInTagSequence is the 1-based position in the Ref tag where the right primer begins, "
+            "and RightPrimerSequence must be in the same orientation as the tag"
+        )
+    return start
 
 
 def write_reference_tags(path: Path, loci: Sequence[Locus]) -> None:
@@ -1632,6 +1673,8 @@ def write_reference_tags(path: Path, loci: Sequence[Locus]) -> None:
     # The LocusGroup column appears only when some locus actually uses
     # grouping, so every pre-tiling panel stays byte-identical.
     grouped = any(locus.locus_group for locus in loci)
+    # The same applies to RightPrimerStartInTagSequence.
+    with_start = any(locus.right_primer_start is not None for locus in loci)
     with path.open("w", newline="") as handle:
         writer = csv.writer(handle, lineterminator="\n")
         header = [
@@ -1646,6 +1689,8 @@ def write_reference_tags(path: Path, loci: Sequence[Locus]) -> None:
         ]
         if grouped:
             header.append("LocusGroup")
+        if with_start:
+            header.append("RightPrimerStartInTagSequence")
         writer.writerow(header)
         for locus in loci:
             row = [
@@ -1660,6 +1705,8 @@ def write_reference_tags(path: Path, loci: Sequence[Locus]) -> None:
             ]
             if grouped:
                 row.append(locus.locus_group)
+            if with_start:
+                row.append("" if locus.right_primer_start is None else locus.right_primer_start + 1)
             writer.writerow(row)
 
 
@@ -2705,9 +2752,16 @@ def _cache_fingerprint(loci: Sequence[Locus], arguments: Mapping[str, object]) -
     # entry is only reusable for the exact panel that produced it, so two
     # window panels over the same FASTQs — e.g. fresh versus frozen windows —
     # can never cross-contaminate even in a shared cache directory.
+    # A locus without a right-primer start is hashed without that field, so
+    # a panel that does not use RightPrimerStartInTagSequence keeps the key
+    # it had before the column existed.
+    hashed_loci = [dataclasses.asdict(locus) for locus in loci]
+    for fields in hashed_loci:
+        if fields["right_primer_start"] is None:
+            del fields["right_primer_start"]
     payload = {
         "version": CACHE_FORMAT_VERSION,
-        "loci": [dataclasses.asdict(locus) for locus in loci],
+        "loci": hashed_loci,
         "arguments": dict(arguments),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -4803,23 +4857,33 @@ def amplicon_geometry(loci: Sequence[Locus]) -> Optional[Tuple[int, bool]]:
 
 
 def right_primer_site(locus: Locus, geometry: Optional[Tuple[int, bool]]) -> Tuple[Optional[Tuple[int, str]], str]:
-    """Where a marker's right primer starts on its Ref tag: ``((start, primer), "located")`` or ``(None, reason)``.
+    """Where a marker's right primer starts on its Ref tag: ``((start, primer), how)`` or ``(None, reason)``.
 
     ``primer`` is the right primer as the tag reads it.  ``start`` may lie
     past the end of the tag: the Ref tag then holds no primer base, but a
-    deletion can still bring the primer into a row.  With a panel amplicon
-    length the primer starts where that length puts it.  A whole copy of
-    the primer elsewhere in the tag is then part of the insert, unless the
-    tag does not read as the primer at that place: such a marker has an
-    amplicon of another length, and its primer is the copy.  Without a
-    panel amplicon length (``geometry`` is None) only a primer that lies
-    whole inside the Ref tag is located.  A marker whose target would fall
+    deletion can still bring the primer into a row.
+
+    ``how`` is "supplied" when the reference tags give the start
+    (RightPrimerStartInTagSequence, validated at load).  MADCATS infers
+    nothing for that marker, so this also covers a panel with several
+    amplicon lengths.  For every other marker, ``how`` is "located" and
+    the start is inferred as follows.
+
+    With a panel amplicon length the primer starts where that length puts
+    it.  A whole copy of the primer elsewhere in the tag is then part of
+    the insert, unless the tag does not read as the primer at that place:
+    such a marker has an amplicon of another length, and its primer is the
+    copy.  Without a panel amplicon length (``geometry`` is None) only a
+    primer that lies whole inside the Ref tag is located.  A marker whose
+    target would fall
     inside the primer, or whose tag contradicts the amplicon length and
     holds no whole primer, is not located: its rows are cut on the right
     only where right_primer_cut finds the primer itself.
     """
     if not locus.right_primer:
         return None, "no_right_primer"
+    if locus.right_primer_start is not None:
+        return (locus.right_primer_start, locus.right_primer), "supplied"
     after_left = len(locus.left_primer)
     if geometry is None:
         hits = [
@@ -5105,6 +5169,7 @@ def trim_locus_rows(
         locus,
         left_primer="",
         right_primer="",
+        right_primer_start=None,
         variant_pos=locus.variant_pos - after_left,
         ref_tag=without_primers(locus.ref_tag),
         alt_tag=without_primers(locus.alt_tag),
@@ -6068,7 +6133,7 @@ def _normalize_reused_windows(
                 left_primer=locus.left_primer, right_primer=locus.right_primer,
                 ref_base=locus.ref_base, alt_base=locus.alt_base,
                 variant_pos=locus.variant_pos, ref_tag=locus.ref_tag, alt_tag=locus.alt_tag,
-                locus_group=locus.locus_group,
+                locus_group=locus.locus_group, right_primer_start=locus.right_primer_start,
             )
         )
     # Same distinct-window invariant fresh placement enforces: two group
@@ -6918,11 +6983,18 @@ def primer_removal_notice(removal: Mapping[str, object], marker_count: int) -> s
     the table itself does not mark them.
     """
     length = removal["amplicon_length"]
+    by_site = removal["markers_by_right_primer"]
+    supplied = by_site.get("supplied", 0)
+    if supplied == marker_count:
+        how = "from RightPrimerStartInTagSequence"
+    else:
+        how = f"amplicon length {length}" if length else "the panel shows no single amplicon length"
+        if supplied:
+            how = f"{supplied:,} from RightPrimerStartInTagSequence; for the others, {how}"
     notice = (
-        f"Removed primers: the right primer was located at {removal['markers_by_right_primer'].get('located', 0):,} "
-        f"of {marker_count:,} markers ("
-        + (f"amplicon length {length}" if length else "the panel shows no single amplicon length")
-        + f"); {removal['rows_merged']:,} rows became identical to another and were added to it"
+        f"Removed primers: the right primer was located at {by_site.get('located', 0) + supplied:,} "
+        f"of {marker_count:,} markers ({how}); "
+        f"{removal['rows_merged']:,} rows became identical to another and were added to it"
     )
     reasons = Counter(row["reason"] for row in removal["rows_right_primer_kept"])
     if reasons:

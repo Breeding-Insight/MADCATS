@@ -5,6 +5,13 @@ Notable changes by version. Measurements behind each change are in the
 
 ## Unreleased
 
+- **Right-primer start in the reference tags.** The reference-tag CSV accepts an optional
+  `RightPrimerStartInTagSequence` column, the 1-based position in `RefSequence` where the right
+  primer begins. `generate --remove-primers on` uses it for that marker and infers nothing, so
+  MADCATS can now trim a panel with several amplicon lengths. The position may lie past the end of
+  the tag. `generate` stops if `RefSequence` does not match `RightPrimerSequence` from that
+  position. MADCATS trims a panel without the column as before. See
+  [Right-Primer Start](../getting-started/input-formats.md#right-primer-start).
 - **Right-primer cuts near the end of a row.** `--remove-primers on` no longer removes a row's own
   bases in three cases. MADCATS cut a row when its last bases happened to match the start of a
   primer that begins more than 10 bases past the tag. It accepted a deletion at the end of a row

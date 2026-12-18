@@ -16,6 +16,10 @@ Notable changes by version. Measurements behind each change are in the
   the tag. `generate` stops if `RefSequence` does not match `RightPrimerSequence` from that
   position. MADCATS trims a panel without the column as before. See
   [Right-Primer Start](../getting-started/input-formats.md#right-primer-start).
+- **`design` reports every marker it cannot build.** `design` used to stop at the first such marker.
+  It now checks all markers, prints the number that failed for each reason, and lists them in
+  `OUTPUT.failed_markers.tsv`. The reason says, for example, that the left primer differs from the
+  probe-design sequence by one base. `design` still writes no table when any marker fails.
 - **Right-primer cuts near the end of a row.** `--remove-primers on` no longer removes a row's own
   bases in three cases. MADCATS cut a row when its last bases happened to match the start of a
   primer that begins more than 10 bases past the tag. It accepted a deletion at the end of a row

@@ -1861,6 +1861,26 @@ class DesignFailureTests(unittest.TestCase):
                          [("ok_forward", tag, 22), ("ok_reverse", tag, 22)])
         self.assertEqual({locus.alt_tag for locus in loci}, {tag[:22] + "G" + tag[23:]})
 
+    def test_run_that_stops_on_a_file_problem_leaves_no_earlier_list(self):
+        # A duplicate MarkerName stops the run before any marker is checked, so the old list would describe another run.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = [marker for marker in self.markers() if marker[0].startswith("ok_")]
+            primers, designs = self.write_design(root, [good[0], good[0]])
+            for name, command in (("tags.csv", "design"), ("madc.csv", "generate")):
+                with self.subTest(command=command):
+                    output = root / name
+                    listed = root / f"{name}.failed_markers.tsv"
+                    listed.write_text("marker\treason\texplanation\nold\told\told\n")
+                    arguments = [command, "--primers", str(primers), "--probe-design", str(designs), "--tag-length", str(self.TAG),
+                                 "--output", str(output)]
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(mp.MadcError):
+                        if command == "design":
+                            mp.run_design(mp.build_parser().parse_args(arguments))
+                        else:
+                            mp._define_panel(mp.build_parser().parse_args(arguments + ["--fastq-dir", str(root)]))
+                    self.assertFalse(listed.exists())
+
     def test_generate_from_the_design_files_removes_an_earlier_list(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

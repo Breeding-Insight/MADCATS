@@ -6764,11 +6764,11 @@ def _define_panel(args: argparse.Namespace) -> List[Locus]:
             "Provide --reference-tags. madcats design writes the reference-tag CSV from the primer and probe-design files"
         )
     print(_design_route_notice(args), file=sys.stderr)
+    failed_markers_path(Path(args.output)).unlink(missing_ok=True)   # a list from an earlier run no longer applies
     try:
         loci = build_panel(Path(args.primers), Path(args.probe_design), args.tag_length or TAG_LENGTH_DEFAULT)
     except DesignFailures as found:
         raise _reported_design_failures(found, Path(args.output)) from found
-    failed_markers_path(Path(args.output)).unlink(missing_ok=True)   # a list from an earlier run no longer applies
     note = _tag_length_note(loci, args.tag_length or TAG_LENGTH_DEFAULT)
     if note:
         print(f"generate: built {len(loci):,} markers from the design files{note}", file=sys.stderr)
@@ -7267,11 +7267,11 @@ def run_design(args: argparse.Namespace) -> int:
     in-memory step of generation.
     """
     output = Path(args.output)
+    failed_markers_path(output).unlink(missing_ok=True)   # a list from an earlier run no longer applies
     try:
         loci = build_panel(Path(args.primers), Path(args.probe_design), args.tag_length)
     except DesignFailures as found:
         raise _reported_design_failures(found, output) from found
-    failed_markers_path(output).unlink(missing_ok=True)   # a list from an earlier run no longer applies
     write_reference_tags(output, loci)
     print(f"Wrote {len(loci):,} reference-tag definitions to {output}{_tag_length_note(loci, args.tag_length)}", file=sys.stderr)
     return 0

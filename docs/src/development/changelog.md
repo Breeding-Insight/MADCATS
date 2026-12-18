@@ -5,6 +5,10 @@ Notable changes by version. Measurements behind each change are in the
 
 ## Unreleased
 
+- **Adapter rows.** `generate --adapter SEQUENCE` lists the rows that contain the sequence that
+  follows the right primer in the reads, in the QC JSON under `adapter_rows`. These rows come from
+  products shorter than the tag, and some of them end before the target. The option does not change
+  any row or count. See [Adapter Rows](../commands/generate.md#adapter-rows).
 - **Right-primer start in the reference tags.** The reference-tag CSV accepts an optional
   `RightPrimerStartInTagSequence` column, the 1-based position in `RefSequence` where the right
   primer begins. `generate --remove-primers on` uses it for that marker and infers nothing, so

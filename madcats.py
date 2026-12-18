@@ -450,6 +450,7 @@ class OutputOptions:
     annotations: bool = True
     variants_path: Optional[Path] = None
     remove_primers: bool = False   # rows that become identical are then one row with their reads added
+    adapter: str = ""              # rows that contain it are listed in the QC file; no row or count changes
 
 
 # ============================================================================
@@ -4805,6 +4806,7 @@ def classify_sequence(
 # Primer removal (--remove-primers): the same rows, shown without their primers
 # ----------------------------------------------------------------------------
 
+ADAPTER_MIN_LENGTH = 8       # --adapter: a shorter sequence occurs too often by chance to mark a row
 TRIM_MIN_BASES = 10         # a row keeps its right primer when fewer of its own bases than this would remain
 PRIMER_TAIL_MIN = 8         # bases of a right primer's start that identify it at the end of a row, on a marker with a site
 PRIMER_TAIL_UNLOCATED = 10  # ... on a marker without one, where 8 bases match by chance (8 in 100,000 rows; none at 10)
@@ -5491,6 +5493,8 @@ def write_madc(
     read_continuation = {"bases_after_tag": bases_after_tag, "rows_settled": 0, "reads_settled": 0}
     primer_tally: Counter = Counter()
     primer_kept_rows: List[Dict[str, str]] = []
+    adapter_rows: List[Dict[str, object]] = []
+    adapter_in_design: List[str] = []
     if options.remove_primers:
         # Infer the amplicon length separately for each tag length, from the markers without a
         # start in the reference tags.  A marker with one can have an amplicon of another length.
@@ -5554,6 +5558,11 @@ def write_madc(
                     kept_primer,
                 )
                 designed = _describe(locus.ref_tag, locus.alt_tag, gap_band, *readings[locus.alt_tag])
+            # A marker whose own Ref or Alt row holds the adapter sequence is not searched: there it is the design's.
+            search_adapter = bool(options.adapter)
+            if search_adapter and any(options.adapter in tag[len(locus.left_primer) :] for tag in (locus.ref_tag, locus.alt_tag)):
+                adapter_in_design.append(locus.marker)
+                search_adapter = False
             type_serials = Counter()
             ref_counts = counts_by_sequence[locus.ref_tag]
             alt_counts = counts_by_sequence[locus.alt_tag]
@@ -5570,6 +5579,14 @@ def write_madc(
                 if sequence in kept_primer:
                     primer_kept_rows.append({
                         "marker": locus.marker, "allele_id": allele_id, "sequence": sequence, "reason": kept_primer[sequence],
+                    })
+                adapter_at = sequence.find(options.adapter, len(locus.left_primer)) if search_adapter else -1
+                if adapter_at >= 0:
+                    adapter_rows.append({
+                        "marker": locus.marker, "allele_id": allele_id, "sequence": sequence, "position": adapter_at + 1,
+                        "reads": sum(counts),
+                        # The designed position of the target, so an indel before the adapter can move it by its length.
+                        "target_before_adapter": locus.variant_pos < adapter_at,
                     })
                 if category in ("Ref", "Alt"):
                     call_rate = format_number(canonical_call_rate)
@@ -5655,8 +5672,22 @@ def write_madc(
             # counts above are taken before rows merge, so they can exceed this list.
             "rows_right_primer_kept": primer_kept_rows,
         }
+    adapter_summary = {}
+    if options.adapter:
+        without_target = [row for row in adapter_rows if not row["target_before_adapter"]]
+        adapter_summary["adapter_rows"] = {
+            "adapter": options.adapter,
+            "rows": len(adapter_rows),
+            "reads": sum(row["reads"] for row in adapter_rows),
+            "markers": len({row["marker"] for row in adapter_rows}),
+            "rows_target_not_before_adapter": len(without_target),
+            "reads_target_not_before_adapter": sum(row["reads"] for row in without_target),
+            "markers_with_adapter_in_design": adapter_in_design,
+            "rows_listed": adapter_rows,
+        }
     return {
         **primer_removal,
+        **adapter_summary,
         "rows": rows_written,
         "categories": dict(category_counts),
         "marker_types": dict(marker_type_counts),
@@ -6809,6 +6840,7 @@ def _generate_provenance(args: argparse.Namespace) -> str:
             ),
             *(["remove_primers=on"] if args.remove_primers == "on" else []),   # absent when off: the default line is unchanged
             *(["number_match_ids=on"] if args.number_match_ids else []),        # likewise
+            *([f"adapter={args.adapter.upper()}"] if getattr(args, "adapter", None) else []),   # likewise
             f"denoise_distance={args.denoise_distance}",
             f"global_denoise_distance={args.global_denoise_distance}",
             f"denoise_alpha={args.denoise_alpha}",
@@ -6835,6 +6867,7 @@ def _output_options(args: argparse.Namespace, samples: Sequence[Sample], output:
         annotations=args.annotations == "on",
         variants_path=output.with_suffix(output.suffix + ".variants.csv"),
         remove_primers=args.remove_primers == "on",
+        adapter=(getattr(args, "adapter", None) or "").upper(),
     )
 
 
@@ -6892,6 +6925,7 @@ def _generate_parameters(args: argparse.Namespace, settings: AssignmentSettings,
         "tile_groups": args.tile_groups,
         "annotations": args.annotations,
         "remove_primers": args.remove_primers,
+        "adapter": (getattr(args, "adapter", None) or "").upper() or None,
         "partial_read_mode": args.partial_read_mode,
         "minimum_partial_length": _per_length_value(args.min_partial_length),
         "leading_anchor": (getattr(args, "leading_anchor", None) or "").upper() or None,
@@ -6923,6 +6957,9 @@ def _write_json(path: Path, payload: Mapping[str, object]) -> None:
 
 def run_generate(args: argparse.Namespace) -> int:
     """The pipeline, stage by stage (see the module docstring)."""
+    adapter = (getattr(args, "adapter", None) or "").upper()
+    if adapter and (set(adapter) - set("ACGT") or len(adapter) < ADAPTER_MIN_LENGTH):
+        raise MadcError(f"--adapter needs at least {ADAPTER_MIN_LENGTH} bases of A, C, G or T; got {args.adapter!r}.")
     if args.remove_primers == "on" and args.annotations == "off":
         # Only the Variants column records which rows of a table without primers end at their right
         # primer and which were read through an indel a primer verified.  A table without it cannot
@@ -6999,6 +7036,8 @@ def run_generate(args: argparse.Namespace) -> int:
     _report_shared_read_pairs(pairs)
     if "primer_removal" in output_summary:
         print(primer_removal_notice(output_summary["primer_removal"], len(loci)), file=sys.stderr)
+    if "adapter_rows" in output_summary:
+        print(adapter_rows_notice(output_summary["adapter_rows"]), file=sys.stderr)
     print(f"Wrote {output_summary['rows']:,} allele rows to {output}", file=sys.stderr)
     print(f"Wrote QC/provenance to {qc_path}", file=sys.stderr)
     return 0
@@ -7033,6 +7072,21 @@ def primer_removal_notice(removal: Mapping[str, object], marker_count: int) -> s
         )
     if removal["markers_right_primer_kept"]:
         notice += f"; markers that kept the right primer on every row: {removal['markers_right_primer_kept']:,}"
+    return notice
+
+
+def adapter_rows_notice(found: Mapping[str, object]) -> str:
+    """The line ``generate`` prints about the rows that contain the --adapter sequence."""
+    notice = f"Found adapter {found['adapter']} in {found['rows']:,} rows"
+    if found["rows"]:
+        notice += (
+            f" at {found['markers']:,} markers ({found['reads']:,} reads; target not before the adapter in "
+            f"{found['rows_target_not_before_adapter']:,} rows). See adapter_rows in the QC file"
+        )
+    notice += "."
+    skipped = len(found["markers_with_adapter_in_design"])
+    if skipped:
+        notice += f" Skipped {skipped:,} markers whose Ref or Alt row holds it."
     return notice
 
 
@@ -8033,6 +8087,14 @@ def _add_generate_command(subparsers) -> None:
             "trim primer sequences from emitted rows and sum counts for rows that become identical. Assignment, "
             "counting, denoising, and classification still run on the full tags. Requires --annotations on "
             "(default: off)"
+        ),
+    )
+    output.add_argument(
+        "--adapter",
+        metavar="SEQUENCE",
+        help=(
+            "sequence that follows the right primer in the reads, 8 bases or more (DArTag: ACCGATCTG). Lists the "
+            "rows that contain it in the QC file. Changes no row or count (default: none)"
         ),
     )
     output.add_argument(

@@ -103,6 +103,7 @@ See the [Evidence Model](../reference/evidence-model.md) for a detailed descript
 | `--annotations {on,off}` | `on` | Repurpose `PICSnp` as `Variants` and `AvgPIC` as `MarkerType`, and write `OUTPUT.variants.csv`. `off` restores the exact vendor header and omits the sidecar |
 | `--remove-primers {on,off}` | `off` | Trim primer sequences from emitted rows and sum counts for rows that become identical (requires `--annotations on`, see [Removing Primers](#removing-primers)) |
 | `--number-match-ids` | off | Append stable per-file serial numbers to Match and Other `AlleleID`s |
+| `--adapter SEQUENCE` | none | List the rows that contain this sequence in the QC JSON, without changing any row or count (see [Adapter Rows](#adapter-rows)) |
 | `--dart-preamble` | off | Prepend the seven vendor-style starred preamble rows expected by HapApp |
 | `--preamble-project <STR>` | output name before its first dot | Project or service label written in the first preamble row |
 
@@ -180,6 +181,38 @@ Important considerations before enabling `--remove-primers on`:
   `BIGr::madc2vcf_multi` did not produce a VCF because polyRAD truncates every row at a marker to
   the shortest row's length. `filter-paralogs` has not yet been evaluated on primer-trimmed tables,
   where shorter sequences are harder to place uniquely on a reference genome.
+
+## Adapter Rows
+
+A product that is shorter than the tag does not fill it. The read continues through the right primer
+into the adapter, so the row holds adapter bases and often a run of `G` after them. Such a row can
+end before the target. The base at the target position is then not from the sample.
+
+`--adapter SEQUENCE` lists these rows. Give the sequence that follows the right primer in the reads,
+at least 8 bases. For DArTag reads this is `ACCGATCTG`. `generate` searches each row as the table
+shows it, after the left primer, and writes what it finds to the QC JSON under `adapter_rows`:
+
+- `rows`, `reads` and `markers`: the rows that hold the sequence, their reads, and their markers
+- `rows_target_not_before_adapter` and `reads_target_not_before_adapter`: the rows whose designed
+  target position is at or after the adapter, so the row cannot show the target
+- `rows_listed`: each row's marker, `AlleleID`, sequence, the 1-based position of the adapter, its
+  reads, and `target_before_adapter`
+- `markers_with_adapter_in_design`: the markers whose own Ref or Alt row holds the sequence.
+  `generate` does not search these, because there the sequence belongs to the design
+
+The option only reports. It does not change any row, count or category, and `generate` reuses its
+caches when you add it. Decide downstream whether to drop the listed rows.
+
+A longer sequence matches less often by chance. With equal base frequencies, an 8-base sequence is
+expected about 7 times in 10,000 rows of 50 bases, and a 9-base sequence about twice.
+
+Two limits apply:
+
+- `target_before_adapter` compares positions only. In a short product the right primer sits before
+  the adapter, and the target position can fall inside that primer. The row then reports `true`
+  although it does not show the target.
+- With `--remove-primers on`, a row that MADCATS cut before the adapter no longer holds it and is
+  not listed.
 
 ## Mixed-Length Panels
 

@@ -22,6 +22,9 @@ Notable changes by version. Measurements behind each change are in the
   from two matching primer bases, and now requires three. It also accepted a deletion that left the
   row's last base unread. These cases occur at markers whose right primer starts at or just past
   the end of the tag.
+- **`--leading-anchor` accepts only a sequence or `auto`.** `generate` and `infer-design` stop when
+  the value is anything else. Before, a value such as `off` or `none` was used as the anchor, no
+  read carried it, and the run assigned no reads.
 
 ## 0.15.0
 

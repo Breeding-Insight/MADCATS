@@ -7502,6 +7502,17 @@ def compression_level(value: str) -> int:
     return parsed
 
 
+def leading_anchor_value(value: str) -> str:
+    """Check ``--leading-anchor``: a sequence of A, C, G and T, or ``auto``."""
+    if value.lower() == "auto":
+        return "auto"
+    if not value or set(value.upper()) - set("ACGT"):
+        raise argparse.ArgumentTypeError(
+            f"expected a sequence of A, C, G and T, or 'auto'; got {value!r}. Omit the option for no anchor"
+        )
+    return value.upper()
+
+
 def probability(value: str) -> float:
     parsed = float(value)
     if not 0 < parsed <= 1:
@@ -7587,6 +7598,7 @@ def _add_infer_design_command(subparsers) -> None:
     _add_fastq_arguments(infer)
     infer.add_argument(
         "--leading-anchor",
+        type=leading_anchor_value,
         default=None,
         help="constant sequence before the amplicon in raw deliveries, or 'auto' to detect it (reads without an exact match do not vote)",
     )
@@ -7899,6 +7911,7 @@ def _add_generate_command(subparsers) -> None:
     )
     assignment.add_argument(
         "--leading-anchor",
+        type=leading_anchor_value,
         default=None,
         help=(
             "constant sequence preceding the amplicon in raw deliveries (DArT: GATGGATCCAGTGC). Cuts each read "

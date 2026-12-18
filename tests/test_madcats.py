@@ -1828,6 +1828,23 @@ class ReviewFixTests(unittest.TestCase):
         self.assertEqual(result.qc["reads_n_mapped"], 5)
         self.assertEqual(result.qc["reads_n_dropped"], 4)      # N at the target fits Ref and Alt: ambiguous
 
+    def test_leading_anchor_must_be_a_sequence_or_auto(self):
+        # "off" and "none" used to be taken as the anchor, so no read carried it and none was assigned.
+        commands = {
+            "generate": ["generate", "--fastq-dir", "fastq", "--output", "madc.csv", "--reference-tags", "tags.csv"],
+            "infer-design": ["infer-design", "--fastq-dir", "fastq", "--probe-design", "probes.csv", "--output", "tags.csv"],
+        }
+        for command, arguments in commands.items():
+            parse = lambda value: mp.build_parser().parse_args(arguments + ["--leading-anchor", value]).leading_anchor
+            self.assertEqual(parse("gatggatccagtgc"), "GATGGATCCAGTGC")
+            self.assertEqual(parse("AUTO"), "auto")
+            for value in ("off", "none", "GATGGATNCAGTGC", ""):
+                with self.subTest(command=command, value=value):
+                    captured = io.StringIO()
+                    with contextlib.redirect_stderr(captured), self.assertRaises(SystemExit):
+                        parse(value)
+                    self.assertIn("--leading-anchor: expected a sequence of A, C, G and T, or 'auto'", captured.getvalue())
+
     def test_leading_anchor_cuts_raw_reads_at_the_common_sequence(self):
         # Raw DArT deliveries keep an inline barcode and the common sequence in
         # front of the amplicon; with --leading-anchor the read starts where

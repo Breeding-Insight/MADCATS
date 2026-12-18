@@ -226,6 +226,9 @@ class SuppliedStartTests(unittest.TestCase):
         payload = {"version": mp.CACHE_FORMAT_VERSION, "loci": fields, "arguments": arguments}
         before = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
         self.assertEqual(mp._cache_fingerprint(without, arguments), before)
+        legacy = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+        self.assertEqual(mp.panel_fingerprint(without), legacy)
+        self.assertNotEqual(mp.panel_fingerprint(self.loci), legacy)
         # Adding a start, or changing one, changes the key.
         self.assertNotEqual(mp._cache_fingerprint(self.loci, arguments), before)
         moved = [dataclasses.replace(self.loci[0], right_primer_start=self.loci[0].right_primer_start + 1)] + self.loci[1:]
@@ -271,6 +274,55 @@ class SuppliedStartTests(unittest.TestCase):
             deleted = insert[:18] + insert[22:]
             cut, kept = mp.right_primer_cut(locus, tag_of(self.parts[locus.marker], deleted), site, GAP_BAND)
             self.assertEqual((cut, kept), (len(deleted), None))
+
+    def test_insert_that_ends_like_the_primer_is_not_cut(self):
+        # The primer starts 16 bases past the tag, and the insert's last 8 bases in the tag happen to
+        # match the primer's first 8.  The reference tags say those bases are insert, so MADCATS keeps them.
+        rng = random.Random(21)
+        left, right = dna(rng, LEFT), "GATTACAGCTGGAACCTG"
+        insert = dna(rng, TAG - LEFT - 8) + right[:8] + dna(rng, 16)
+        parts = (left, insert, right)
+        locus = mp.Locus(
+            0, "m", left, right, insert[TARGET], other_base(insert[TARGET]), LEFT + TARGET,
+            tag_of(parts, insert), tag_of(parts, substituted(insert, TARGET)), right_primer_start=LEFT + len(insert),
+        )
+        site = mp.right_primer_site(locus, None)[0]
+        for row in (locus.ref_tag, locus.alt_tag, substituted(locus.ref_tag, LEFT + 20)):
+            self.assertEqual(mp.right_primer_cut(locus, row, site, GAP_BAND), (TAG - LEFT, None))
+        # A shorter product that ends in 8 primer bases somewhere else is still cut.
+        short = tag_of(parts, insert[:30], LEFT + 30 + 8)
+        self.assertEqual(mp.right_primer_cut(locus, short, site, GAP_BAND), (30, None))
+        # Without a start in the reference tags, the same row end counts as the primer.
+        inferred = dataclasses.replace(locus, right_primer_start=None)
+        self.assertEqual(mp.right_primer_cut(inferred, locus.ref_tag, site, GAP_BAND), (TAG - LEFT - 8, None))
+
+    def test_start_far_past_the_tag_needs_no_long_template(self):
+        locus = dataclasses.replace(self.loci[2], right_primer_start=10**15)   # a tag that holds no primer base
+        site = mp.right_primer_site(locus, None)[0]
+        self.assertEqual(mp.right_primer_cut(locus, locus.ref_tag, site, GAP_BAND), (TAG - LEFT, None))
+
+    def test_markers_with_a_start_do_not_stop_inference_for_the_others(self):
+        # Forty markers share one amplicon length.  Ten have another length and a start in the
+        # reference tags.  Counted together, the ten contradict the shared length.
+        uniform, _ = make_panel(markers=40)
+        others = [locus for locus in self.loci if len(self.parts[locus.marker][1]) == INSERT + 5][:10]
+        others = [dataclasses.replace(locus, index=40 + i, marker=f"x{i:02d}") for i, locus in enumerate(others)]
+        loci = uniform + others
+        self.assertIsNone(mp.amplicon_geometry(loci))
+        results = [
+            mp.SampleResult(
+                mp.Sample("s0", "s0", "unused.fastq", {}),
+                {(locus.index, tag): 20 for locus in loci for tag in (locus.ref_tag, locus.alt_tag)}, {}, {}, {}, {},
+            )
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "madc.csv"
+            options = mp.OutputOptions(variants_path=output.with_suffix(".variants.csv"), remove_primers=True)
+            summary = mp.write_madc(output, loci, results, mp.EvidenceRule(1, 20, 0, 0, 0, 5, 0.0), options, GAP_BAND)
+        removal = summary["primer_removal"]
+        self.assertEqual(removal["amplicon_length"], LEFT + INSERT + RIGHT)
+        self.assertEqual(removal["markers_by_right_primer"], {"located": 40, "supplied": 10})
+        self.assertEqual(removal["rows_right_primer_removed"], 2 * len(loci))
 
     def test_qc_and_notice_report_supplied_starts(self):
         results = [

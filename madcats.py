@@ -1951,8 +1951,21 @@ def choose_anchor_lengths(
             return lengths
 
 
+def _hashed_locus(locus: Locus) -> Dict[str, object]:
+    """Return the fields of a locus that the panel and cache fingerprints hash.
+
+    A locus without a right-primer start is hashed without that field, so a
+    panel that does not use RightPrimerStartInTagSequence keeps the
+    fingerprints it had before the column existed.
+    """
+    fields = dataclasses.asdict(locus)
+    if fields["right_primer_start"] is None:
+        del fields["right_primer_start"]
+    return fields
+
+
 def panel_fingerprint(loci: Sequence[Locus]) -> str:
-    payload = [dataclasses.asdict(locus) for locus in loci]
+    payload = [_hashed_locus(locus) for locus in loci]
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
 
 
@@ -2752,16 +2765,9 @@ def _cache_fingerprint(loci: Sequence[Locus], arguments: Mapping[str, object]) -
     # entry is only reusable for the exact panel that produced it, so two
     # window panels over the same FASTQs — e.g. fresh versus frozen windows —
     # can never cross-contaminate even in a shared cache directory.
-    # A locus without a right-primer start is hashed without that field, so
-    # a panel that does not use RightPrimerStartInTagSequence keeps the key
-    # it had before the column existed.
-    hashed_loci = [dataclasses.asdict(locus) for locus in loci]
-    for fields in hashed_loci:
-        if fields["right_primer_start"] is None:
-            del fields["right_primer_start"]
     payload = {
         "version": CACHE_FORMAT_VERSION,
-        "loci": hashed_loci,
+        "loci": [_hashed_locus(locus) for locus in loci],
         "arguments": dict(arguments),
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
@@ -4952,9 +4958,10 @@ def right_primer_cut(
     the position the reading gives the primer (which can be past the
     row's end), over at least PRIMER_SHIFT_MIN bases, and the reading
     leaves two or more bases from there on unexplained.  Fewer matching
-    bases occur too often by chance to indicate a deletion.  The same
-    shifts are then tried from the design's position, because a reading
-    can explain the bases a deletion moved as insertions.
+    bases occur too often by chance to indicate a deletion.  When the
+    reading puts the primer past the design's position, the same shifts
+    are then tried from the design's position, because a reading can
+    explain the bases a deletion moved as insertions.
     An insertion: the bases at the cut are not the primer's (two or more
     differ), and the row reads exactly as primer from up to ``gap_band``
     bases later.
@@ -4964,7 +4971,10 @@ def right_primer_cut(
     as an exact start of PRIMER_TAIL_MIN bases or more that ends the row
     (PRIMER_TAIL_UNLOCATED without a site, where nothing says the primer is
     near and either strand is tried).  That finds products shorter than
-    ``gap_band`` allows for.  The whole primer is not looked for on a
+    ``gap_band`` allows for.  When the reference tags give the start
+    (RightPrimerStartInTagSequence), a row's end does not count where the
+    Ref or Alt tag ends the same way before that start: those bases are
+    the insert's.  The whole primer is not looked for on a
     marker whose own Ref tag holds a copy of it before the site: there a
     copy in a row is the insert's, not the end of a shorter product.
 
@@ -4987,13 +4997,26 @@ def right_primer_cut(
         """A cut at ``index`` takes the base the row's category was read from."""
         return read_from is not None and index <= read_from - after_left
 
+    def in_insert(index: int, primer: str) -> bool:
+        """A canonical tag matches ``primer`` from ``index`` to its end, before the start the reference tags give.
+
+        Those bases are the insert's, so a row that ends the same way is not a shorter product.
+        An inferred site gives no such assurance: the marker's amplicon can be shorter than the panel's.
+        """
+        if locus.right_primer_start is None or index >= locus.right_primer_start - after_left:
+            return False
+        tails = (tag[after_left + index :] for tag in (locus.ref_tag, locus.alt_tag))
+        return any(tail and compatible_mismatches(tail, primer[: len(tail)], 0) == 0 for tail in tails)
+
     primers: Tuple[str, ...] = ()
     if site is not None:
         start, primer = site
         primers = (primer,)
+        reach = size + gap_band   # the template bases an alignment can use
         ref_part = locus.ref_tag[after_left : min(start, len(locus.ref_tag))]
-        template = ref_part + "N" * (start - after_left - len(ref_part)) + primer
-        template += "N" * max(0, size + gap_band - len(template))   # what follows the primer is unknown
+        # A start past ``reach`` needs no padding beyond it: the primer then lies outside every alignment.
+        template = ref_part + "N" * max(0, min(start - after_left, reach) - len(ref_part)) + primer
+        template += "N" * max(0, reach - len(template))   # what follows the primer is unknown
         ops = _cheapest_ops(body, template, gap_band, (0, gap_band))
         inserted = sum(1 for kind, _, j in ops if kind == "I" and j <= start - after_left)
         deleted = sum(1 for kind, _, j in ops if kind == "D" and j < start - after_left)
@@ -5001,11 +5024,13 @@ def right_primer_cut(
         cut = min(max(projected, 0), size)
         aligned = {i: j for kind, i, j in ops if kind == "M"}
         moved = False
-        # Shifts are tried from the reading's position, then from the design's: a reading can
-        # explain the bases a deletion moved as insertions, which puts the primer too late.
+        # Shifts are tried from the reading's position.  When that lies past the design's, they are
+        # tried from the design's too: a reading can explain the bases a deletion moved as
+        # insertions, which puts the primer too late.
+        designed = start - after_left
         earlier_starts = (
             origin - shift
-            for origin in dict.fromkeys((projected, start - after_left))
+            for origin in ((projected, designed) if projected > designed else (projected,))
             for shift in range(max(2, origin - size + PRIMER_SHIFT_MIN), min(gap_band, origin - TRIM_MIN_BASES) + 1)
         )
         for earlier in earlier_starts:
@@ -5033,7 +5058,7 @@ def right_primer_cut(
             if hit < 0:
                 least = PRIMER_TAIL_MIN if site is not None else PRIMER_TAIL_UNLOCATED
                 tails = range(1, min(cut, size - least + 1))
-                hit = next((index for index in tails if primer_from(index, primer)), -1)
+                hit = next((index for index in tails if primer_from(index, primer) and not in_insert(index, primer)), -1)
             if 0 < hit < cut:
                 cut = hit
                 break
@@ -5467,9 +5492,12 @@ def write_madc(
     primer_tally: Counter = Counter()
     primer_kept_rows: List[Dict[str, str]] = []
     if options.remove_primers:
-        # Infer the amplicon length separately for each tag length.
+        # Infer the amplicon length separately for each tag length, from the markers without a
+        # start in the reference tags.  A marker with one can have an amplicon of another length.
         geometries = {
-            length: amplicon_geometry([locus for locus in loci if len(locus.ref_tag) == length])
+            length: amplicon_geometry(
+                [locus for locus in loci if len(locus.ref_tag) == length and locus.right_primer_start is None]
+            )
             for length in sorted({len(locus.ref_tag) for locus in loci})
         }
         geometry = next(iter(geometries.values())) if len(geometries) == 1 else None

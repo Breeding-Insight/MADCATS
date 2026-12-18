@@ -9,6 +9,7 @@ import csv
 import random
 import contextlib
 import dataclasses
+import hashlib
 import io
 import json
 import tempfile
@@ -53,6 +54,28 @@ def make_panel(markers=30, tag=TAG, seed=7, reverse=False):
                 index, marker, left, mp.reverse_complement(right) if reverse else right,
                 insert[TARGET], alt_insert[TARGET], LEFT + TARGET,
                 (left + insert + right + ADAPTER)[:tag], (left + alt_insert + right + ADAPTER)[:tag],
+            )
+        )
+    return loci, parts
+
+
+def make_mixed_panel(markers=30, seed=5):
+    """Build a panel with three amplicon lengths and a right-primer start for every marker: (loci, parts).
+
+    The tags hold 8, 3 or 0 bases of the right primer.  Tags with 0 end 2 bases before it.
+    """
+    rng = random.Random(seed)
+    loci, parts = [], {}
+    for index in range(markers):
+        left, insert, right = dna(rng, LEFT), dna(rng, INSERT + 5 * (index % 3)), dna(rng, RIGHT)
+        alt_insert = substituted(insert, TARGET)
+        marker = f"m{index:02d}"
+        parts[marker] = (left, insert, right)
+        loci.append(
+            mp.Locus(
+                index, marker, left, right, insert[TARGET], alt_insert[TARGET], LEFT + TARGET,
+                (left + insert + right + ADAPTER)[:TAG], (left + alt_insert + right + ADAPTER)[:TAG],
+                right_primer_start=LEFT + len(insert),
             )
         )
     return loci, parts
@@ -155,6 +178,183 @@ class GeometryTests(unittest.TestCase):
                     self.assertEqual((row[LEFT:][:cut], kept), (row_insert, None))
 
 
+class SuppliedStartTests(unittest.TestCase):
+    """The RightPrimerStartInTagSequence column gives each marker's right-primer start."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.loci, cls.parts = make_mixed_panel()
+
+    def load(self, directory, **cells):
+        """Load the first marker's reference tags with some cells replaced."""
+        locus = self.loci[0]
+        row = {
+            "MarkerName": locus.marker, "LeftPrimerSequence": locus.left_primer,
+            "RightPrimerSequence": locus.right_primer, "RefSequence": locus.ref_tag, "AltSequence": locus.alt_tag,
+            "RightPrimerStartInTagSequence": str(LEFT + INSERT + 1), **cells,
+        }
+        path = Path(directory) / "tags.csv"
+        with path.open("w", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(row))
+            writer.writeheader()
+            writer.writerow(row)
+        return mp.load_reference_tags(path)[0]
+
+    def test_start_is_written_and_read_back(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "tags.csv"
+            some = [dataclasses.replace(locus, right_primer_start=None) if locus.index == 1 else locus for locus in self.loci]
+            mp.write_reference_tags(path, some)
+            self.assertEqual([locus.right_primer_start for locus in mp.load_reference_tags(path)],
+                             [locus.right_primer_start for locus in some])
+            with path.open(newline="") as handle:
+                rows = list(csv.DictReader(handle))
+            self.assertEqual(rows[0]["RightPrimerStartInTagSequence"], str(LEFT + INSERT + 1))   # 1-based
+            self.assertEqual(rows[1]["RightPrimerStartInTagSequence"], "")
+            # The writer omits the column when no marker has a start.
+            mp.write_reference_tags(path, make_panel()[0])
+            with path.open(newline="") as handle:
+                self.assertNotIn("RightPrimerStartInTagSequence", next(csv.reader(handle)))
+
+    def test_cache_key_includes_the_start_only_when_a_marker_has_one(self):
+        arguments = {"gap_band": GAP_BAND}
+        without = [dataclasses.replace(locus, right_primer_start=None) for locus in self.loci]
+        # A panel without starts keeps the key it had before the field existed.
+        fields = [dataclasses.asdict(locus) for locus in without]
+        for locus_fields in fields:
+            del locus_fields["right_primer_start"]
+        payload = {"version": mp.CACHE_FORMAT_VERSION, "loci": fields, "arguments": arguments}
+        before = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+        self.assertEqual(mp._cache_fingerprint(without, arguments), before)
+        legacy = hashlib.sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
+        self.assertEqual(mp.panel_fingerprint(without), legacy)
+        self.assertNotEqual(mp.panel_fingerprint(self.loci), legacy)
+        # Adding a start, or changing one, changes the key.
+        self.assertNotEqual(mp._cache_fingerprint(self.loci, arguments), before)
+        moved = [dataclasses.replace(self.loci[0], right_primer_start=self.loci[0].right_primer_start + 1)] + self.loci[1:]
+        self.assertNotEqual(mp._cache_fingerprint(moved, arguments), mp._cache_fingerprint(self.loci, arguments))
+
+    def test_start_is_checked_against_the_tag(self):
+        locus = self.loci[0]
+        left, insert, right = self.parts[locus.marker]
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(self.load(directory).right_primer_start, LEFT + INSERT)
+            self.assertIsNone(self.load(directory, RightPrimerStartInTagSequence=" ").right_primer_start)
+            # A start past the end of the tag leaves no primer bases to compare.
+            self.assertEqual(self.load(directory, RightPrimerStartInTagSequence=str(TAG + 12)).right_primer_start, TAG + 11)
+            # A degenerate primer base is compatible with the tag's base.
+            degenerate = "N" + right[1:]
+            self.assertEqual(self.load(directory, RightPrimerSequence=degenerate).right_primer, degenerate)
+            errors = {
+                "Invalid RightPrimerStartInTagSequence": {"RightPrimerStartInTagSequence": "53.0"},
+                "but no RightPrimerSequence": {"RightPrimerSequence": ""},
+                "must begin after the variant": {"RightPrimerStartInTagSequence": str(LEFT + TARGET + 1)},
+                "does not match RightPrimerSequence from position 54": {"RightPrimerStartInTagSequence": "54"},
+                "must be in the same orientation as the tag": {"RightPrimerSequence": mp.reverse_complement(right)},
+            }
+            for message, cells in errors.items():
+                with self.subTest(error=message), self.assertRaisesRegex(mp.MadcError, message):
+                    self.load(directory, **cells)
+
+    def test_panel_with_several_amplicon_lengths_is_cut_at_the_supplied_starts(self):
+        inferred = [dataclasses.replace(locus, right_primer_start=None) for locus in self.loci]
+        self.assertIsNone(mp.amplicon_geometry(inferred))
+        for locus, without in zip(self.loci, inferred):
+            left, insert, right = self.parts[locus.marker]
+            site, how = mp.right_primer_site(locus, None)
+            self.assertEqual((site, how), ((LEFT + len(insert), right), "supplied"))
+            self.assertEqual(mp.right_primer_site(without, None), (None, "no_amplicon_length"))
+            for row, row_insert in ((locus.ref_tag, insert), (locus.alt_tag, substituted(insert, TARGET))):
+                with self.subTest(marker=locus.marker, primer_bases_in_tag=max(0, TAG - LEFT - len(insert))):
+                    cut, kept = mp.right_primer_cut(locus, row, site, GAP_BAND)
+                    self.assertEqual((row[LEFT:][:cut], kept), (row_insert[: TAG - LEFT], None))
+                    # Without the start, the 3 or 8 primer bases stay in the row.
+                    self.assertEqual(mp.right_primer_cut(without, row, None, GAP_BAND), (TAG - LEFT, None))
+            # A deletion brings more of the primer into the row, including at markers whose Ref tag holds none of it.
+            deleted = insert[:18] + insert[22:]
+            cut, kept = mp.right_primer_cut(locus, tag_of(self.parts[locus.marker], deleted), site, GAP_BAND)
+            self.assertEqual((cut, kept), (len(deleted), None))
+
+    def test_insert_that_ends_like_the_primer_is_not_cut(self):
+        # The primer starts 16 bases past the tag, and the insert's last 8 bases in the tag happen to
+        # match the primer's first 8.  The reference tags say those bases are insert, so MADCATS keeps them.
+        rng = random.Random(21)
+        left, right = dna(rng, LEFT), "GATTACAGCTGGAACCTG"
+        insert = dna(rng, TAG - LEFT - 8) + right[:8] + dna(rng, 16)
+        parts = (left, insert, right)
+        locus = mp.Locus(
+            0, "m", left, right, insert[TARGET], other_base(insert[TARGET]), LEFT + TARGET,
+            tag_of(parts, insert), tag_of(parts, substituted(insert, TARGET)), right_primer_start=LEFT + len(insert),
+        )
+        site = mp.right_primer_site(locus, None)[0]
+        for row in (locus.ref_tag, locus.alt_tag, substituted(locus.ref_tag, LEFT + 20)):
+            self.assertEqual(mp.right_primer_cut(locus, row, site, GAP_BAND), (TAG - LEFT, None))
+        # A shorter product that ends in 8 primer bases somewhere else is still cut.
+        short = tag_of(parts, insert[:30], LEFT + 30 + 8)
+        self.assertEqual(mp.right_primer_cut(locus, short, site, GAP_BAND), (30, None))
+        # Without a start in the reference tags, the same row end counts as the primer.
+        inferred = dataclasses.replace(locus, right_primer_start=None)
+        self.assertEqual(mp.right_primer_cut(inferred, locus.ref_tag, site, GAP_BAND), (TAG - LEFT - 8, None))
+
+    def test_start_far_past_the_tag_needs_no_long_template(self):
+        locus = dataclasses.replace(self.loci[2], right_primer_start=10**15)   # a tag that holds no primer base
+        site = mp.right_primer_site(locus, None)[0]
+        self.assertEqual(mp.right_primer_cut(locus, locus.ref_tag, site, GAP_BAND), (TAG - LEFT, None))
+
+    def test_markers_with_a_start_do_not_stop_inference_for_the_others(self):
+        # Forty markers share one amplicon length.  Ten have another length and a start in the
+        # reference tags.  Counted together, the ten contradict the shared length.
+        uniform, _ = make_panel(markers=40)
+        others = [locus for locus in self.loci if len(self.parts[locus.marker][1]) == INSERT + 5][:10]
+        others = [dataclasses.replace(locus, index=40 + i, marker=f"x{i:02d}") for i, locus in enumerate(others)]
+        loci = uniform + others
+        self.assertIsNone(mp.amplicon_geometry(loci))
+        results = [
+            mp.SampleResult(
+                mp.Sample("s0", "s0", "unused.fastq", {}),
+                {(locus.index, tag): 20 for locus in loci for tag in (locus.ref_tag, locus.alt_tag)}, {}, {}, {}, {},
+            )
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "madc.csv"
+            options = mp.OutputOptions(variants_path=output.with_suffix(".variants.csv"), remove_primers=True)
+            summary = mp.write_madc(output, loci, results, mp.EvidenceRule(1, 20, 0, 0, 0, 5, 0.0), options, GAP_BAND)
+        removal = summary["primer_removal"]
+        self.assertEqual(removal["amplicon_length"], LEFT + INSERT + RIGHT)
+        self.assertEqual(removal["markers_by_right_primer"], {"located": 40, "supplied": 10})
+        self.assertEqual(removal["rows_right_primer_removed"], 2 * len(loci))
+
+    def test_qc_and_notice_report_supplied_starts(self):
+        results = [
+            mp.SampleResult(
+                mp.Sample("s0", "s0", "unused.fastq", {}),
+                {(locus.index, tag): 20 for locus in self.loci for tag in (locus.ref_tag, locus.alt_tag)}, {}, {}, {}, {},
+            )
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "madc.csv"
+            options = mp.OutputOptions(variants_path=output.with_suffix(".variants.csv"), remove_primers=True)
+            summary = mp.write_madc(output, self.loci, results, mp.EvidenceRule(1, 20, 0, 0, 0, 5, 0.0), options, GAP_BAND)
+            with open(output, newline="") as handle:
+                table = list(csv.DictReader(handle))
+        removal = summary["primer_removal"]
+        self.assertEqual(removal["markers_by_right_primer"], {"supplied": len(self.loci)})
+        self.assertIsNone(removal["amplicon_length"])
+        self.assertEqual(
+            {row["AlleleSequence"] for row in table},
+            {(insert if which == "ref" else substituted(insert, TARGET))[: TAG - LEFT]
+             for _, insert, _ in self.parts.values() for which in ("ref", "alt")},
+        )
+        notice = mp.primer_removal_notice(removal, len(self.loci))
+        self.assertIn(f"located at {len(self.loci)} of {len(self.loci)} markers (from RightPrimerStartInTagSequence)", notice)
+        mixed = {**removal, "markers_by_right_primer": {"supplied": 4, "no_amplicon_length": 26}}
+        self.assertIn(
+            "located at 4 of 30 markers (4 from RightPrimerStartInTagSequence; for the others, the panel shows "
+            "no single amplicon length)",
+            mp.primer_removal_notice(mixed, 30),
+        )
+
+
 class CutTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -200,6 +400,60 @@ class CutTests(unittest.TestCase):
         insertion = tag_of(parts, insert + "TG", tag)
         self.assertEqual(self.trimmed(locus, insertion, site), (insert + "TG", None))
         self.assertEqual(self.trimmed(locus, locus.alt_tag, site), (substituted(insert, TARGET), None))
+
+    def end_locus(self, insert, right, tag):
+        """Build a marker whose tag is the first ``tag`` bases of left primer + insert + right primer: (locus, parts, site)."""
+        left = dna(random.Random(11), LEFT)
+        parts = (left, insert, right)
+        locus = mp.Locus(0, "m", left, right, insert[TARGET], other_base(insert[TARGET]), LEFT + TARGET,
+                         tag_of(parts, insert, tag), tag_of(parts, substituted(insert, TARGET), tag))
+        return locus, parts, (LEFT + len(insert), right)
+
+    def test_primer_past_the_row_is_not_found_at_its_end(self):
+        # The primer starts ten bases past the tag.  The row's last three bases differ from the Ref tag
+        # and happen to match the primer's first three.  MADCATS does not cut it, because a deletion
+        # would have to remove thirteen bases to bring the primer there, more than the indel limit.
+        insert = "GCTTAGGCTAACCGGTTACTTAGCAGTTCAGTCCATGAGCATGCTAAGCT"
+        locus, parts, site = self.end_locus(insert, "TGAACGGTCTGAACTGGA", LEFT + 40)
+        row = locus.ref_tag[:-3] + "TGA"
+        self.assertGreaterEqual(mp.tag_mismatches(row[-3:], locus.ref_tag[-3:]), 2)
+        self.assertEqual(self.trimmed(locus, row, site), (row[LEFT:], None))
+
+    def test_deletion_at_the_end_needs_three_primer_bases(self):
+        # The primer starts one base past the tag.  Two bases that match its start are too few to
+        # indicate a deletion.  Three are enough.
+        insert = "GCTTAGGCTAACCGGTTACTTAGCAGTTCAGTCCATGAGCA"
+        locus, parts, site = self.end_locus(insert, "TTGACGGTCTGAACTGGA", LEFT + 40)
+        self.assertEqual(mp.PRIMER_SHIFT_MIN, 3)
+        two = locus.ref_tag[:-2] + "TT"
+        self.assertEqual(mp.tag_mismatches(two[-2:], locus.ref_tag[-2:]), 2)
+        self.assertEqual(self.trimmed(locus, two, site), (two[LEFT:], None))
+        three = tag_of(parts, insert[:-4], LEFT + 40)   # four bases deleted right before the primer
+        self.assertEqual(three[-3:], "TTG")
+        self.assertEqual(self.trimmed(locus, three, site), (insert[:-4], None))
+
+    def test_deletion_at_the_end_is_found_when_the_reading_puts_the_primer_past_the_row(self):
+        # The primer starts one base past the tag.  The row has six fewer bases before the primer and
+        # ends in seven primer bases.  The alignment explains the row's end as insertions, which puts
+        # the primer past the row, so MADCATS also measures the deletion from the design's position.
+        insert = "ATATCACACCCAACCTTCAAATGCCGTGCCCTAACGCCCT"
+        locus, parts, site = self.end_locus(insert, "AATCCTGCGCTAGGGGTT", LEFT + len(insert) + 1)
+        short = insert[:32] + "GC"
+        row = tag_of(parts, short, LEFT + len(insert) + 1)
+        self.assertEqual(row[-7:], "AATCCTG")
+        self.assertEqual(self.trimmed(locus, row, site), (short, None))
+
+    def test_deletion_is_not_read_from_a_row_whose_last_base_it_leaves_unread(self):
+        # The primer starts where the tag ends.  Two substitutions at the row's end look like one
+        # deletion only if the alignment skips the row's last base.  Compared against the primer, that
+        # base makes the deletion cost as much as the substitutions, so MADCATS does not cut the row.
+        insert = "GCTTAGGCTAACCGGTTACTTAGCAGTTCAGTCCTCAATATAGA"
+        locus, parts, site = self.end_locus(insert, "GGTTCACGTCTGAACTGG", LEFT + len(insert))
+        row = locus.ref_tag[:-3] + "GAA"
+        self.assertEqual(self.trimmed(locus, row, site), (row[LEFT:], None))
+        # A row with a real deletion there ends in the primer's first base, and MADCATS cuts it.
+        deleted = insert[:-3] + insert[-2:]
+        self.assertEqual(self.trimmed(locus, tag_of(parts, deleted, LEFT + len(insert)), site), (deleted, None))
 
     def test_short_product_is_found_without_a_site(self):
         locus = self.loci[0]

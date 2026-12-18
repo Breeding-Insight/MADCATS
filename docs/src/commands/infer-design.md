@@ -43,7 +43,7 @@ figures.
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--fastq-glob <GLOB>` | `*` | FASTQ filename glob within `--fastq-dir` |
-| `--leading-anchor <SEQ\|auto>` | none | Constant sequence before the amplicon in raw deliveries, or `auto` to detect it. Reads without an exact copy do not vote |
+| `--leading-anchor <SEQ\|auto>` | none | Constant sequence before the amplicon in raw deliveries, or `auto` to detect it. Reads without an exact copy do not vote. Any value other than a sequence of A, C, G and T or `auto` stops with an error |
 | `--tag-length <INT>` | 81 | Tag length of the panel (e.g. 54, 81, 109) |
 | `--min-identity <FLOAT>` | 0.80 | Minimum identity for fuzzy-tier votes, as in `generate` |
 | `--dominance-ratio <FLOAT>` | 10 | A winning window needs at least this many times the runner-up's votes |

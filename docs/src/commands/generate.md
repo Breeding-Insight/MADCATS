@@ -63,7 +63,7 @@ See the [Evidence Model](../reference/evidence-model.md) for a detailed descript
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--min-identity <FLOAT>` | 0.80 | Minimum substitution-only identity to the marker's Ref or Alt tag. Gapped rescue alignments use the same edit limit |
-| `--leading-anchor <SEQ\|auto>` | none | Constant sequence preceding the amplicon in raw deliveries (for DArT, `GATGGATCCAGTGC`). MADCATS cuts each read immediately after the anchor, which must end within 40 bp beyond the anchor's length. `auto` detects the prefix from up to 24 FASTQ files (with only one or two files, the detected prefix may include sample barcode bases and MADCATS prints a warning) |
+| `--leading-anchor <SEQ\|auto>` | none | Constant sequence preceding the amplicon in raw deliveries (for DArT, `GATGGATCCAGTGC`). MADCATS cuts each read immediately after the anchor, which must end within 40 bp beyond the anchor's length. `auto` detects the prefix from up to 24 FASTQ files (with only one or two files, the detected prefix may include sample barcode bases and MADCATS prints a warning). The value must be a sequence of A, C, G and T, or `auto`. Any other value, such as `off` or `none`, stops with an error. Omit the option for no anchor |
 | `--leading-anchor-mismatches {0,1}` | 0 | Substitutions allowed in the leading anchor. `0` requires an exact match (matching 0.13.0). With `1`, reads without an exact anchor match are cut after their unique one-substitution match and tallied as `reads_leading_anchor_mismatch`. Anchors shorter than 12 bp always require an exact match |
 | `--primer-mismatches {0,1}` | 1 | Mismatches allowed when matching a read's start to a left primer or assignment anchor. Setting `0` drops reads from Match haplotypes that carry a SNP inside the primer or anchor |
 | `--gapped-rescue {on,off}` | `on` | Rescue indel reads via gapped alignment and classify targets and `Variants` through accepted gaps. With `off`, indel rows are read at fixed offsets and may receive the wrong category (see [Classification](../reference/evidence-model.md#classification)) |
@@ -103,6 +103,7 @@ See the [Evidence Model](../reference/evidence-model.md) for a detailed descript
 | `--annotations {on,off}` | `on` | Repurpose `PICSnp` as `Variants` and `AvgPIC` as `MarkerType`, and write `OUTPUT.variants.csv`. `off` restores the exact vendor header and omits the sidecar |
 | `--remove-primers {on,off}` | `off` | Trim primer sequences from emitted rows and sum counts for rows that become identical (requires `--annotations on`, see [Removing Primers](#removing-primers)) |
 | `--number-match-ids` | off | Append stable per-file serial numbers to Match and Other `AlleleID`s |
+| `--adapter SEQUENCE` | none | List the rows that contain this sequence in the QC JSON, without changing any row or count (see [Adapter Rows](#adapter-rows)) |
 | `--dart-preamble` | off | Prepend the seven vendor-style starred preamble rows expected by HapApp |
 | `--preamble-project <STR>` | output name before its first dot | Project or service label written in the first preamble row |
 
@@ -119,7 +120,9 @@ biological variation in the sample, `--remove-primers on` removes them before wr
   definition. On platforms with a uniform amplicon length (such as DArTag), tags that reach the
   right primer share a consistent amplicon length. Because an upstream indel shifts where the right
   primer begins, MADCATS cuts each row where its alignment to the Ref tag reaches the right primer,
-  so trimmed rows at the same marker can differ in length.
+  so trimmed rows at the same marker can differ in length. When the reference-tag CSV gives a
+  marker's `RightPrimerStartInTagSequence`, MADCATS uses that position and infers nothing for the
+  marker. See [Right-Primer Start](../getting-started/input-formats.md#right-primer-start).
 - **Merged rows.** Rows within the same allele group that become identical after primer removal are
   merged into a single row with summed read counts. Most merged pairs differed only within a primer
   region.
@@ -141,7 +144,9 @@ Important considerations before enabling `--remove-primers on`:
 - **The right primer is trimmed only where detected.** The QC JSON reports the inferred amplicon
   length and per-marker outcomes under `primer_removal`. If a panel lacks a uniform amplicon length
   or its tags end before the right primer, rows lose their right primer only when a short product
-  brings either the full right primer or at least its first 10 bp into the tag.
+  brings either the full right primer or at least its first 10 bp into the tag. To trim such a
+  panel, give each marker's `RightPrimerStartInTagSequence` in the reference-tag CSV. The QC JSON
+  counts those markers as `supplied` under `markers_by_right_primer`.
 - **Right-primer cuts are estimates.** Evaluated against full-length reads on pecan and sweetpotato
   DArTag cohorts, 99.4% and 99.2% of reads belonged to rows cut at the exact primer boundary. Rare
   misplaced cuts are usually caused by an indel within ~5 bp of the right primer, which appears as
@@ -177,6 +182,38 @@ Important considerations before enabling `--remove-primers on`:
   the shortest row's length. `filter-paralogs` has not yet been evaluated on primer-trimmed tables,
   where shorter sequences are harder to place uniquely on a reference genome.
 
+## Adapter Rows
+
+A product that is shorter than the tag does not fill it. The read continues through the right primer
+into the adapter, so the row holds adapter bases and often a run of `G` after them. Such a row can
+end before the target. The base at the target position is then not from the sample.
+
+`--adapter SEQUENCE` lists these rows. Give the sequence that follows the right primer in the reads,
+at least 8 bases. For DArTag reads this is `ACCGATCTG`. `generate` searches each row as the table
+shows it, after the left primer, and writes what it finds to the QC JSON under `adapter_rows`:
+
+- `rows`, `reads` and `markers`: the rows that hold the sequence, their reads, and their markers
+- `rows_target_not_before_adapter` and `reads_target_not_before_adapter`: the rows whose designed
+  target position is at or after the adapter, so the row cannot show the target
+- `rows_listed`: each row's marker, `AlleleID`, sequence, the 1-based position of the adapter, its
+  reads, and `target_before_adapter`
+- `markers_with_adapter_in_design`: the markers whose own Ref or Alt row holds the sequence.
+  `generate` does not search these, because there the sequence belongs to the design
+
+The option only reports. It does not change any row, count or category, and `generate` reuses its
+caches when you add it. Decide downstream whether to drop the listed rows.
+
+A longer sequence matches less often by chance. With equal base frequencies, an 8-base sequence is
+expected about 7 times in 10,000 rows of 50 bases, and a 9-base sequence about twice.
+
+Two limits apply:
+
+- `target_before_adapter` compares positions only. In a short product the right primer sits before
+  the adapter, and the target position can fall inside that primer. The row then reports `true`
+  although it does not show the target.
+- With `--remove-primers on`, a row that MADCATS cut before the adapter no longer holds it and is
+  not listed.
+
 ## Mixed-Length Panels
 
 A panel can mix tag lengths, for example 71 bp and 109 bp markers from two design rounds. The
@@ -200,7 +237,8 @@ separate runs, since each length alone may detect a different one or none):
   (`partial_reads_added_to_counts`).
 - **Tiled markers are linked within each tag length.** Tiles and `LocusGroup` declarations of one
   length do not change how the other length is assigned.
-- **`--remove-primers on` infers one amplicon length per tag length.**
+- **`--remove-primers on` infers one amplicon length per tag length.** A marker with a
+  `RightPrimerStartInTagSequence` uses its own position.
 
 **Markers of two lengths that accept the same reads.** Separate runs count a read for every marker
 that accepts it, even when the two markers are different loci such as paralogs or homeologs. A

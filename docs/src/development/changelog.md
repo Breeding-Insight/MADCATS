@@ -3,6 +3,33 @@
 Notable changes by version. Measurements behind each change are in the
 [development record](https://github.com/Breeding-Insight/MADCATS/blob/main/docs/DEVELOPMENT.md) on GitHub.
 
+## Unreleased
+
+- **Adapter rows.** `generate --adapter SEQUENCE` lists the rows that contain the sequence that
+  follows the right primer in the reads, in the QC JSON under `adapter_rows`. These rows come from
+  products shorter than the tag, and some of them end before the target. The option does not change
+  any row or count. See [Adapter Rows](../commands/generate.md#adapter-rows).
+- **Right-primer start in the reference tags.** The reference-tag CSV accepts an optional
+  `RightPrimerStartInTagSequence` column, the 1-based position in `RefSequence` where the right
+  primer begins. `generate --remove-primers on` uses it for that marker and infers nothing, so
+  MADCATS can now trim a panel with several amplicon lengths. The position may lie past the end of
+  the tag. `generate` stops if `RefSequence` does not match `RightPrimerSequence` from that
+  position. MADCATS trims a panel without the column as before. See
+  [Right-Primer Start](../getting-started/input-formats.md#right-primer-start).
+- **`design` reports every marker it cannot build.** `design` used to stop at the first such marker.
+  It now checks all markers, prints the number that failed for each reason, and lists them in
+  `OUTPUT.failed_markers.tsv`. The reason says, for example, that the left primer differs from the
+  probe-design sequence by one base. `design` still writes no table when any marker fails.
+- **Right-primer cuts near the end of a row.** `--remove-primers on` no longer removes a row's own
+  bases in three cases. MADCATS cut a row when its last bases happened to match the start of a
+  primer that begins more than 10 bases past the tag. It accepted a deletion at the end of a row
+  from two matching primer bases, and now requires three. It also accepted a deletion that left the
+  row's last base unread. These cases occur at markers whose right primer starts at or just past
+  the end of the tag.
+- **`--leading-anchor` accepts only a sequence or `auto`.** `generate` and `infer-design` stop when
+  the value is anything else. Before, a value such as `off` or `none` was used as the anchor, no
+  read carried it, and the run assigned no reads.
+
 ## 0.15.0
 
 - **Mixed-length panels.** `generate` now reads each marker's tag length from the reference-tag

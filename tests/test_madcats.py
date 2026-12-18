@@ -1656,6 +1656,264 @@ class MadcPipelineTests(unittest.TestCase):
             )
 
 
+class DesignFailureTests(unittest.TestCase):
+    """``design`` reports every marker it cannot build, with the reason, and writes no table."""
+
+    LEFT = "ACGGTCATGCAAGTCC"          # 16 bases
+    MID = "TTCTTC"                     # 6 bases with no A or G, so no other position holds an allele of the variant
+    TAG, POSITION = 30, 23             # tag = left primer + MID + variant + 7 more bases; the variant is base 23
+    PRE, POST = "GATTACAGAT", "CCTTGCTCTGTTCCTTTCTCCTGTTTCCTC"
+
+    def target(self, left=None, reverse=False):
+        """A TargetSequence that holds the left primer and, 6 bases after it, the variant A/G."""
+        forward = self.PRE + (left or self.LEFT) + self.MID + "A" + self.POST
+        at = len(self.PRE) + 16 + len(self.MID)
+        if not reverse:
+            return forward[:at] + "[A/G]" + forward[at + 1 :]
+        flipped = mp.reverse_complement(forward)
+        at = len(forward) - 1 - at
+        return flipped[:at] + "[T/C]" + flipped[at + 1 :]
+
+    def write_design(self, root, markers):
+        """Write the two design files.  ``markers`` holds (name, left primer, ref, alt, position, target or None)."""
+        primers, designs = root / "primers.csv", root / "design.tsv"
+        with primers.open("w", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(["MarkerName", "LeftPrimerSequence", "RightPrimerSequence", "VariantRef", "VariantAlt",
+                             "VariantPositionInTagSequence"])
+            for name, left, ref, alt, position, _ in markers:
+                writer.writerow([name, left, "", ref, alt, position])
+        with designs.open("w", newline="") as handle:
+            writer = csv.writer(handle, delimiter="\t")
+            writer.writerow(["MarkerName", "TargetSequence"])
+            for name, _, _, _, _, target in markers:
+                if target is not None:
+                    writer.writerow([name, target])
+        return primers, designs
+
+    def markers(self):
+        one_off = "T" + self.LEFT[1:]
+        two_off = "TT" + self.LEFT[2:]
+        unrelated = "GGGGAAAAGGGGAAAA"
+        good = (self.LEFT, "A", "G", self.POSITION)
+        return [
+            ("ok_forward", *good, self.target()),
+            ("one_base", one_off, "A", "G", self.POSITION, self.target()),
+            ("two_bases", two_off, "A", "G", self.POSITION, self.target()),
+            ("unrelated", unrelated, "A", "G", self.POSITION, self.target()),
+            ("position", self.LEFT, "A", "G", self.POSITION - 2, self.target()),
+            ("position_reverse", self.LEFT, "A", "G", self.POSITION - 2, self.target(reverse=True)),
+            ("same_alleles", self.LEFT, "A", "A", self.POSITION, self.target()),
+            ("absent", *good, None),
+            ("ok_reverse", *good, self.target(reverse=True)),
+        ]
+
+    EXPECTED = [
+        ("one_base", "left primer differs from TargetSequence by 1 base",
+         "Left primer of one_base is not in its TargetSequence. The closest copy differs by 1 base"),
+        ("two_bases", "left primer differs from TargetSequence by 2 bases",
+         "Left primer of two_bases is not in its TargetSequence. The closest copy differs by 2 bases"),
+        ("unrelated", "left primer differs from TargetSequence by more than 3 bases",
+         "Left primer of unrelated is not in its TargetSequence, and no copy is within 3 bases of it"),
+        ("position", "variant not at the stated position",
+         "VariantPositionInTagSequence of position is 21, but the variant is at position 23 of the tag"),
+        ("position_reverse", "variant not at the stated position",
+         "VariantPositionInTagSequence of position_reverse is 21, but the variant is at position 23 of the tag"),
+        ("same_alleles", "VariantRef equals VariantAlt", "VariantRef and VariantAlt are identical for same_alleles"),
+    ]
+
+    def test_every_marker_that_cannot_be_built_is_reported_with_its_reason(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            primers, designs = self.write_design(Path(tmp), self.markers())
+            with self.assertRaises(mp.DesignFailures) as raised:
+                mp.build_panel(primers, designs, self.TAG)
+        found = raised.exception
+        self.assertEqual(found.marker_count, 9)
+        self.assertEqual(found.failures[:6], self.EXPECTED)
+        self.assertEqual(found.failures[6][:2], ("absent", "not in the probe design"))
+        self.assertEqual(
+            str(found).splitlines(),
+            [
+                "Could not build 7 of 9 markers.",
+                "  2  variant not at the stated position",
+                "  1  left primer differs from TargetSequence by 1 base",
+                "  1  left primer differs from TargetSequence by 2 bases",
+                "  1  left primer differs from TargetSequence by more than 3 bases",
+                "  1  VariantRef equals VariantAlt",
+                "  1  not in the probe design",
+                "First markers: one_base, two_bases, unrelated, position, position_reverse",
+            ],
+        )
+
+    def diagnosis(self, marker, tag_length=None):
+        """The (reason, explanation) ``build_panel`` gives for one marker that cannot be built."""
+        with tempfile.TemporaryDirectory() as tmp:
+            primers, designs = self.write_design(Path(tmp), [marker])
+            with self.assertRaises(mp.DesignFailures) as raised:
+                mp.build_panel(primers, designs, tag_length or self.TAG)
+        return raised.exception.failures[0][1:]
+
+    def test_wrong_position_that_holds_the_same_base_is_reported_as_a_wrong_position(self):
+        # Base 19 of the tag is also an A, so both allele expansions hold VariantRef at the stated position.
+        target = self.PRE + self.LEFT + "TTATTC" + "[A/G]" + self.POST
+        self.assertEqual(
+            self.diagnosis(("same_base", self.LEFT, "A", "G", 19, target)),
+            ("variant not at the stated position",
+             "VariantPositionInTagSequence of same_base is 19, but the variant is at position 23 of the tag"),
+        )
+
+    def test_wrong_position_names_every_position_when_the_primer_occurs_twice(self):
+        target = self.PRE + self.LEFT + "TT" + self.LEFT + self.MID + "[A/G]" + self.POST + "CT" * 11
+        self.assertEqual(
+            self.diagnosis(("marker_7", self.LEFT, "A", "G", 20, target), tag_length=45),
+            ("variant not at the stated position",
+             "VariantPositionInTagSequence of marker_7 is 20, but the variant is at position 23 or 41 of the tag. "
+             "The left primer occurs more than once in TargetSequence"),
+        )
+
+    def test_two_tags_with_the_variant_at_the_stated_position_are_ambiguous(self):
+        # The primer lies on both strands, 6 bases from the variant, and A is an allele on each.
+        target = self.PRE + self.LEFT + self.MID + "[A/T]" + "CCTTGC" + mp.reverse_complement(self.LEFT) + self.PRE
+        self.assertEqual(
+            self.diagnosis(("both_strands", self.LEFT, "A", "T", self.POSITION, target)),
+            ("more than one possible tag", "Ambiguous reference-tag reconstruction for both_strands"),
+        )
+
+    def test_primer_that_holds_the_alt_allele_is_found(self):
+        # The left primer covers the variant and carries its Alt allele, so only the Alt expansion holds the primer.
+        left = self.LEFT[:5] + "G" + self.LEFT[6:]
+        target = self.PRE + self.LEFT[:5] + "[A/G]" + self.LEFT[6:] + self.MID + self.POST
+        self.assertEqual(
+            self.diagnosis(("over_variant", left, "A", "G", self.POSITION, target)),
+            ("variant not at the stated position",
+             "VariantPositionInTagSequence of over_variant is 23, but the variant is at position 6 of the tag"),
+        )
+
+    def test_indel_in_the_probe_design_and_snp_in_the_primer_file(self):
+        forward = self.PRE + self.LEFT + self.MID + "A" + self.POST
+        at = len(forward) - 1 - (len(self.PRE) + 16 + len(self.MID))
+        flipped = mp.reverse_complement(forward)
+        target = flipped[:at] + "[TA/T]" + flipped[at + 1 :]
+        self.assertEqual(
+            self.diagnosis(("indel_bracket", self.LEFT, "C", "G", self.POSITION, target)),
+            ("probe design does not give a SNP",
+             "The primer file gives a SNP for indel_bracket, but its TargetSequence holds [TA/T]"),
+        )
+
+    def test_less_common_reasons(self):
+        far = self.PRE + self.LEFT + self.POST + self.POST[:10] + "[A/G]" + self.POST
+        short = self.PRE + self.LEFT + self.MID + "[A/G]" + self.POST[:3]
+        cases = [
+            (("far", self.LEFT, "A", "G", self.POSITION, far),
+             ("tag does not reach the variant", "No 30-bp tag of far that starts at its left primer reaches the variant")),
+            (("short", self.LEFT, "A", "G", self.POSITION, short),
+             ("TargetSequence too short for the tag", "TargetSequence of short ends before its 30-bp tag does")),
+            (("other_allele", self.LEFT, "C", "G", self.POSITION, self.target()),
+             ("VariantRef is not an allele of the probe design",
+              "VariantRef C of other_allele is not an allele of the bracketed variant on the tag's strand")),
+        ]
+        for marker, expected in cases:
+            with self.subTest(marker=marker[0]):
+                self.assertEqual(self.diagnosis(marker), expected)
+
+    def test_design_lists_the_markers_beside_the_output_and_writes_no_table(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primers, designs = self.write_design(root, self.markers())
+            output = root / "tags.csv"
+            said = io.StringIO()
+            with contextlib.redirect_stderr(said), self.assertRaises(SystemExit) as stopped:
+                mp.main(["design", "--primers", str(primers), "--probe-design", str(designs), "--tag-length", str(self.TAG),
+                         "--output", str(output)])
+            listed = root / "tags.csv.failed_markers.tsv"
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertFalse(output.exists())
+            self.assertTrue(said.getvalue().startswith("error: Could not build 7 of 9 markers.\n"))
+            self.assertTrue(said.getvalue().endswith(f"Listed in {listed}\n"))
+            with listed.open(newline="") as handle:
+                rows = list(csv.reader(handle, delimiter="\t"))
+        self.assertEqual(rows[0], ["marker", "reason", "explanation"])
+        self.assertEqual([tuple(row) for row in rows[1:7]], self.EXPECTED)
+        self.assertEqual(len(rows), 8)
+
+    def test_one_marker_that_cannot_be_built_gives_its_own_message(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            primers, designs = self.write_design(Path(tmp), self.markers()[:2])
+            with self.assertRaises(mp.DesignFailures) as raised:
+                mp.build_panel(primers, designs, self.TAG)
+        self.assertEqual(str(raised.exception), self.EXPECTED[0][2])
+
+    def test_panel_without_failures_is_written_and_an_earlier_list_is_removed(self):
+        tag = self.LEFT + self.MID + "A" + self.POST[:7]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = [marker for marker in self.markers() if marker[0].startswith("ok_")]
+            primers, designs = self.write_design(root, good)
+            output = root / "tags.csv"
+            listed = root / "tags.csv.failed_markers.tsv"
+            listed.write_text("marker\treason\texplanation\nold\told\told\n")
+            with contextlib.redirect_stderr(io.StringIO()):
+                mp.main(["design", "--primers", str(primers), "--probe-design", str(designs), "--tag-length", str(self.TAG),
+                         "--output", str(output)])
+            self.assertFalse(listed.exists())
+            loci = mp.load_reference_tags(output)
+        self.assertEqual([(locus.marker, locus.ref_tag, locus.variant_pos) for locus in loci],
+                         [("ok_forward", tag, 22), ("ok_reverse", tag, 22)])
+        self.assertEqual({locus.alt_tag for locus in loci}, {tag[:22] + "G" + tag[23:]})
+
+    def test_run_that_stops_on_a_file_problem_leaves_no_earlier_list(self):
+        # A duplicate MarkerName stops the run before any marker is checked, so the old list would describe another run.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = [marker for marker in self.markers() if marker[0].startswith("ok_")]
+            primers, designs = self.write_design(root, [good[0], good[0]])
+            for name, command in (("tags.csv", "design"), ("madc.csv", "generate")):
+                with self.subTest(command=command):
+                    output = root / name
+                    listed = root / f"{name}.failed_markers.tsv"
+                    listed.write_text("marker\treason\texplanation\nold\told\told\n")
+                    arguments = [command, "--primers", str(primers), "--probe-design", str(designs), "--tag-length", str(self.TAG),
+                                 "--output", str(output)]
+                    with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(mp.MadcError):
+                        if command == "design":
+                            mp.run_design(mp.build_parser().parse_args(arguments))
+                        else:
+                            mp._define_panel(mp.build_parser().parse_args(arguments + ["--fastq-dir", str(root)]))
+                    self.assertFalse(listed.exists())
+
+    def test_generate_from_the_design_files_removes_an_earlier_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good = [marker for marker in self.markers() if marker[0].startswith("ok_")]
+            primers, designs = self.write_design(root, good)
+            output = root / "madc.csv"
+            listed = root / "madc.csv.failed_markers.tsv"
+            listed.write_text("marker\treason\texplanation\nold\told\told\n")
+            args = mp.build_parser().parse_args(["generate", "--fastq-dir", str(root), "--primers", str(primers),
+                                                 "--probe-design", str(designs), "--tag-length", str(self.TAG),
+                                                 "--output", str(output)])
+            with contextlib.redirect_stderr(io.StringIO()):
+                loci = mp._define_panel(args)
+            self.assertFalse(listed.exists())
+        self.assertEqual([locus.marker for locus in loci], ["ok_forward", "ok_reverse"])
+
+    def test_generate_from_the_design_files_gives_the_same_report(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            primers, designs = self.write_design(root, self.markers())
+            output = root / "madc.csv"
+            args = mp.build_parser().parse_args(["generate", "--fastq-dir", str(root), "--primers", str(primers),
+                                                 "--probe-design", str(designs), "--tag-length", str(self.TAG),
+                                                 "--output", str(output)])
+            with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(mp.MadcError) as raised:
+                mp._define_panel(args)
+            listed = root / "madc.csv.failed_markers.tsv"
+            self.assertTrue(listed.exists())
+        message = str(raised.exception)
+        self.assertTrue(message.startswith("Could not build 7 of 9 markers.\n"))
+        self.assertTrue(message.endswith(f"Listed in {listed}"))
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1827,6 +2085,23 @@ class ReviewFixTests(unittest.TestCase):
         self.assertFalse(any("N" in key[1] for key in result.counts))
         self.assertEqual(result.qc["reads_n_mapped"], 5)
         self.assertEqual(result.qc["reads_n_dropped"], 4)      # N at the target fits Ref and Alt: ambiguous
+
+    def test_leading_anchor_must_be_a_sequence_or_auto(self):
+        # "off" and "none" used to be taken as the anchor, so no read carried it and none was assigned.
+        commands = {
+            "generate": ["generate", "--fastq-dir", "fastq", "--output", "madc.csv", "--reference-tags", "tags.csv"],
+            "infer-design": ["infer-design", "--fastq-dir", "fastq", "--probe-design", "probes.csv", "--output", "tags.csv"],
+        }
+        for command, arguments in commands.items():
+            parse = lambda value: mp.build_parser().parse_args(arguments + ["--leading-anchor", value]).leading_anchor
+            self.assertEqual(parse("gatggatccagtgc"), "GATGGATCCAGTGC")
+            self.assertEqual(parse("AUTO"), "auto")
+            for value in ("off", "none", "GATGGATNCAGTGC", ""):
+                with self.subTest(command=command, value=value):
+                    captured = io.StringIO()
+                    with contextlib.redirect_stderr(captured), self.assertRaises(SystemExit):
+                        parse(value)
+                    self.assertIn("--leading-anchor: expected a sequence of A, C, G and T, or 'auto'", captured.getvalue())
 
     def test_leading_anchor_cuts_raw_reads_at_the_common_sequence(self):
         # Raw DArT deliveries keep an inline barcode and the common sequence in

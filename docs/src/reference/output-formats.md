@@ -142,6 +142,9 @@ right primer.
 - with `--remove-primers on`, `primer_removal`: the panel's amplicon length, the markers by whether
   `generate` located their right primer (and if not, why), and the rows merged, cut at their right
   primer, or keeping it
+- with `--adapter`, `adapter_rows`: the rows that contain the adapter sequence, their reads and
+  markers, and how many have the target at or after the adapter (see
+  [Adapter Rows](../commands/generate.md#adapter-rows))
 
 `normalize-reads`, `infer-design`, `window-scan` and `filter-paralogs` write their own QC JSONs. See
 each command's page.

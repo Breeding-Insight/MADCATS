@@ -81,6 +81,7 @@ This is the platform-neutral panel definition that `generate --reference-tags` c
 | `VariantRef`, `VariantAlt` | no | Validated for IUPAC compatibility with the tag bases |
 | `RightPrimerSequence` | no | |
 | `LocusGroup` | no | Tile grouping, written only when some locus uses it. See [Tiled Markers](#tiled-markers) |
+| `RightPrimerStartInTagSequence` | no | 1-based position in `RefSequence` where the right primer begins, used by `generate --remove-primers on`. See [Right-Primer Start](#right-primer-start) |
 
 Markers may differ in tag length. `generate` reads each marker's length from its `RefSequence`, so
 the file needs no length column. The `RefSequence` and `AltSequence` of one marker must have the
@@ -89,6 +90,27 @@ same length.
 MADCATS rejects identical Ref/Alt sequences. Curated tags may contain IUPAC codes, and the
 [evidence model](../reference/evidence-model.md#iupac-codes-and-n-bases) explains what that means
 for counts.
+
+## Right-Primer Start
+
+`generate --remove-primers on` needs to know where each marker's right primer begins. On a panel
+with one amplicon length, MADCATS infers this from the tags. When amplicon lengths differ among
+markers, MADCATS cannot infer it, so add a `RightPrimerStartInTagSequence` column to the
+reference-tag CSV to give the position for each marker:
+
+- The value is the 1-based position in `RefSequence` where the right primer begins. This is the
+  left primer length plus the Ref insert length plus 1.
+- The position may lie past the end of the tag. The tag then holds no primer base, but a deletion
+  can still bring the primer into a row, and MADCATS uses the position to find it.
+- Give `RightPrimerSequence` in the same orientation as the tag, not reverse-complemented.
+- Where the tag overlaps the primer, `RefSequence` must match `RightPrimerSequence` from that
+  position. MADCATS treats IUPAC codes in either sequence as compatible base sets. `generate` stops
+  with an error if the two disagree, or if the position is at or before the variant.
+- For a marker with an empty cell, MADCATS infers the position from the panel's amplicon length, as
+  before.
+
+`design` does not write this column. Add it to the reference-tag CSV from the panel design. The
+cache key includes each position, so `generate` repeats the read pass after you add or change one.
 
 ## Tiled Markers
 

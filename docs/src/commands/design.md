@@ -21,15 +21,15 @@ For each marker, `design`:
    in duplicated flanking regions that do not reach the variant).
 3. Builds the Ref and Alt tags from the verbatim primer sequence followed by the genomic
    continuation, preserving any degenerate (IUPAC) primer bases exactly as reported by the vendor.
-4. Validates consistency between the primer table and probe design and stops with an error if they
-   disagree.
+4. Checks that the primer table and the probe design agree. If any marker fails, `design` reports
+   all of them and writes no table (see [Errors](#errors)).
 
 The same logic handles SNPs, insertions, deletions, and homopolymer-shifted indels, defining the
 variant position as the first base where the full Ref and Alt expansions differ.
 
-> **When to use.** Use it whenever you have both design files. `generate` can also read them directly
-> (`--primers` + `--probe-design`), but running `design` first gives you a reviewable panel you
-> can reuse without the vendor files.
+> **When to use.** Run `design` whenever you have both design files. `design` writes the
+> reference-tag CSV that `generate` reads with `--reference-tags`. You can review the reference-tag
+> CSV and reuse it without the vendor files.
 
 ## Required Arguments
 
@@ -43,7 +43,7 @@ variant position as the first base where the full Ref and Alt expansions differ.
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `--tag-length <INT>` | 81 | Tag length to reconstruct (e.g. 54, 81, 109) |
+| `--tag-length <INT>` | 81 | Tag length to reconstruct (e.g. 54, 81, 109). A `TagLength` column in the probe design gives a marker its own length |
 
 ## Examples
 
@@ -74,11 +74,36 @@ number of definitions it wrote to stderr.
 
 ## Errors
 
-The run stops, naming the marker, when:
+`design` checks every marker before it stops. If any marker cannot be built, it writes no table. It
+prints the number of failed markers for each reason and lists every one in
+`OUTPUT.failed_markers.tsv`, with the columns `marker`, `reason` and `explanation`:
+
+```text
+error: Could not build 4 of 3,000 markers.
+  2  left primer differs from TargetSequence by 1 base
+  1  variant not at the stated position
+  1  VariantRef equals VariantAlt
+First markers: marker_0041, marker_0312, marker_1207, marker_2250
+Listed in reference_tags.csv.failed_markers.tsv
+```
+
+With one failed marker, `design` prints that marker's explanation.
+
+A marker fails when:
+- its left primer is not in the probe-design `TargetSequence` on either strand. The reason gives the
+  number of bases by which the closest copy differs (1, 2, 3, or more than 3)
+- the variant is not at `VariantPositionInTagSequence` in the tag that starts at the left primer.
+  The explanation gives the position where the tag holds it, or each position when the left primer
+  occurs more than once
 - the variant lies inside the left primer (Alt reads could never carry the primer)
 - both alleles are identical
 - a SNP's constructed Alt tag is not among the bracket expansions (the primer table and probe design
   disagree)
+- an indel is described differently in the two files, or one file gives a SNP and the other an indel
+- the marker is not in the probe design
+
+A problem with a whole file, such as a missing column or a duplicate `MarkerName`, stops the run at
+once.
 
 ## Accuracy
 

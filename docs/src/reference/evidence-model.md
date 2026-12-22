@@ -9,7 +9,7 @@ rationale and benchmark measurements behind each default are recorded in the
 
 For each marker, the panel definition specifies a fixed-length canonical Ref tag and Alt tag, both
 beginning with an assignment anchor (either the physical left primer or a synthetic assignment
-prefix).
+prefix). Markers of one panel usually share a tag length, but each marker's tags set its own length.
 
 1. **Primer trie lookup.** `generate` walks the start of each read along a trie containing every
    panel anchor, allowing up to one mismatch by default (`--primer-mismatches 1`) to account for
@@ -18,8 +18,8 @@ prefix).
    read matches multiple markers, it is assigned to the marker whose canonical tag it matches most
    closely. Ties across unrelated markers are dropped as ambiguous, except within a family of
    [tiled markers](#tiled-markers).
-2. **Substitution-only identity check.** MADCATS extracts the first tag-length bases and compares
-   them against the marker's canonical Ref and Alt tags. The read is accepted if it meets
+2. **Substitution-only identity check.** MADCATS cuts the read to the marker's tag length and
+   compares it against the marker's canonical Ref and Alt tags. The read is accepted if it meets
    `--min-identity` (default 80%) to either canonical tag using substitutions alone (for example, up
    to 10 mismatches on a 54 bp tag).
 3. **Indel rescue.** If a read matches at least one primer but fails the substitution-only identity
@@ -28,11 +28,26 @@ prefix).
    paralogous reads that require many substitutions, an alignment is accepted only if it contains at
    most 6 substitutions and 6 gap events. A Myers bit-vector prescreen skips tags that cannot meet
    the edit bound before running dynamic programming.
-4. **Partial-read salvage.** Reads shorter than `--tag-length` (but at least `--min-partial-length`,
+4. **Partial-read salvage.** Reads shorter than the marker's tag (but at least `--min-partial-length`,
    default tag length − 9) are credited to a full-length allele only when they match its start
    exactly, that allele already passes the evidence rules, and the read is longer than any prefix
    shared by two alleles at that locus. Partial reads can therefore add depth to an established
-   allele without creating new alleles or distorting allele ratios.
+   allele without creating new alleles or distorting allele ratios. A partial read must meet the
+   same `--min-identity` as a full read, measured over the bases it covers (up to 16 mismatches in
+   80 bp at the default 80%).
+
+### Mixed-length panels
+
+When a panel mixes tag lengths, MADCATS applies the steps above to each tag length separately, as if
+each length were its own panel. The mismatch limit follows the tag (14 mismatches at 71 bp and 21 at
+109 bp for 80% identity), and a read counts as partial only for markers whose tag is longer than the
+read. Tile families and `LocusGroup` declarations are resolved within each tag length.
+
+Markers of different lengths never compete for a read. When markers of both lengths accept one,
+`generate` credits each of them, as two separate runs would. That is correct when the two markers
+read one amplicon. When they are different loci under similar primers, reads of one locus can be
+counted for the other, and `generate` reports the marker pairs that accepted the same reads (see
+[Mixed-Length Panels](../commands/generate.md#mixed-length-panels)).
 
 ### Tiled markers
 
@@ -240,3 +255,10 @@ tiled markers, credits and reads are identical. The ledger satisfies:
 reads_in_final_count_table = reads_assigned_full_length + tile_extra_credits_full_length
                              − reads_n_dropped + partial_reads_added_to_counts
 ```
+
+A mixed-length panel also counts each read once. A read credited at a second tag length adds to
+`cross_length_extra_credits_full_length` or `cross_length_extra_credits_partial`, and
+`reads_multiple_tag_lengths` counts those reads. The ledger then adds
+`cross_length_extra_credits_full_length` to the right-hand side. A read that no tag length accepts
+is also counted once, under one reason. When the read is too short for a longer marker whose primer it
+carries, MADCATS counts it as `reads_too_short`, as a run of the longer markers alone would.

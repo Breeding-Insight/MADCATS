@@ -401,7 +401,7 @@ class QualityTallyTests(unittest.TestCase):
                 for number, sequence in enumerate([ref] * 12 + [locus.alt_tag] * 9 + [ref[:33]] * 3):
                     handle.write(f"@r{number}\n{sequence}\n+\n{'I' * len(sequence)}\n")
             settings = mp.AssignmentSettings(
-                tag_length=40, max_offtarget_mismatches=8, primer_mismatches=1, gap_band=BAND, partial_min_length=31,
+                tag_length=40, min_identity=0.80, primer_mismatches=1, gap_band=BAND, partial_min_length=31,
             )
             sample = mp.Sample("s1", "s1", str(fastq), {})
             with_tallies, without = (

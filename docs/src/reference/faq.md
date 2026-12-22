@@ -56,7 +56,8 @@ also runs in parallel across workers.
 
 Pass `--cache-dir`. MADCATS caches per-sample assignment results and keys them by the
 read-assignment settings, so a change to evidence, denoising or output options regenerates from
-cache in a fraction of the time. A change to the panel, tag length, identity, anchor, primer
+cache in a fraction of the time. Each cache records the SHA-256 of its FASTQ, so MADCATS reuses it
+only for the same file content. A change to the panel, tag length, identity, anchor, primer
 mismatches, gapped alignment, partial-read length or tile families starts new caches.
 
 ## Panels

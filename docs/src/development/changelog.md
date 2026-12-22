@@ -3,6 +3,67 @@
 Notable changes by version. Measurements behind each change are in the
 [development record](https://github.com/Breeding-Insight/MADCATS/blob/main/docs/DEVELOPMENT.md) on GitHub.
 
+## 0.15.0
+
+- **Adapter rows.** `generate --adapter SEQUENCE` lists the rows that contain the sequence that
+  follows the right primer in the reads, in the QC JSON under `adapter_rows`. These rows come from
+  products shorter than the tag, and some of them end before the target. The option does not change
+  any row or count. See [Adapter Rows](../commands/generate.md#adapter-rows).
+- **Right-primer start in the reference tags.** The reference-tag CSV accepts an optional
+  `RightPrimerStartInTagSequence` column, the 1-based position in `RefSequence` where the right
+  primer begins. `generate --remove-primers on` uses it for that marker and infers nothing, so
+  MADCATS can now trim a panel with several amplicon lengths. The position may lie past the end of
+  the tag. `generate` stops if `RefSequence` does not match `RightPrimerSequence` from that
+  position. MADCATS trims a panel without the column as before. See
+  [Right-Primer Start](../getting-started/input-formats.md#right-primer-start).
+- **`design` reports every marker it cannot build.** `design` used to stop at the first such marker.
+  It now checks all markers, prints the number that failed for each reason, and lists them in
+  `OUTPUT.failed_markers.tsv`. The reason says, for example, that the left primer differs from the
+  probe-design sequence by one base. `design` still writes no table when any marker fails.
+- **Right-primer cuts near the end of a row.** `--remove-primers on` no longer removes a row's own
+  bases in three cases. MADCATS cut a row when its last bases happened to match the start of a
+  primer that begins more than 10 bases past the tag. It accepted a deletion at the end of a row
+  from two matching primer bases, and now requires three. It also accepted a deletion that left the
+  row's last base unread. These cases occur at markers whose right primer starts at or just past
+  the end of the tag. A row that ends in 8 or more primer bases is now cut there even when a few
+  bases at the expected position match the primer by chance. One case is cut less often than
+  before: a row with a deletion longer than `--max-indel-length` keeps its primer bases when it
+  holds fewer than 8 of them. With `RightPrimerStartInTagSequence`, the Alt row of a designed
+  deletion longer than `--max-indel-length` can keep its primer bases. Setting `--max-indel-length`
+  to at least the deletion's length trims more of these rows, but it also changes which reads the
+  gapped alignment assigns.
+- **`--leading-anchor` accepts only a sequence or `auto`.** `generate` and `infer-design` stop when
+  the value is anything else. Before, a value such as `off` or `none` was used as the anchor, no
+  read carried it, and the run assigned no reads.
+- **Mixed-length panels.** `generate` now reads each marker's tag length from the reference-tag
+  CSV, so a panel that mixes lengths (for example 71 bp and 109 bp) runs in one command. MADCATS
+  assigns the reads of each tag length as in a single-length panel, so one run writes the same rows
+  as one run per tag length. The QC JSON reports the marker pairs of different lengths that accepted
+  the same reads. `--tag-length` is optional with `--reference-tags`, and `design` accepts a
+  `TagLength` column in the probe design. A single-length panel is read as before. See
+  [Mixed-Length Panels](../commands/generate.md#mixed-length-panels).
+- **Deprecated `--primers` and `--probe-design` in `generate`.** `generate` still builds the panel
+  from the DArT design files and prints a warning with the `design` command to run instead.
+  MADCATS will remove both options in 0.16, so run `design` once and pass the reference-tag CSV
+  with `--reference-tags`. See [`design`](../commands/design.md).
+- **Caches are matched by FASTQ content.** Each cache now records the SHA-256 of its FASTQ, and
+  `generate` reuses a cache only for a file with the same content. Before, a different FASTQ with
+  the same sample ID, size and modification time was read from the old cache. `generate` does not
+  reuse caches written by 0.14.0, so the first run with this version repeats the read pass.
+- **Partial-read identity.** `generate` now applies `--min-identity` to the bases a partial read
+  covers, for example allowing 16 mismatches in an 80 bp read at the default 80%. Before, the limit
+  was rounded down twice and could be one lower (15 in that example). Tables change only where a
+  partial read has exactly as many mismatches as the new limit allows.
+- **Input checks.** `design` and `generate` now stop when the primer CSV's `VariantRef` and
+  `VariantAlt`, given on the tag's strand, describe a different indel from the probe-design bracket.
+  `generate` stops when `--reference-tags` is given with `--primers` or `--probe-design`, when
+  `--qc-output` names the table or its variants file, including through a hard link, and when two
+  FASTQs share one sample ID.
+- **Sample names and provenance.** `--sample-name-field sample_id` now takes sample names from the
+  `sample_id` column of the target metadata, as any field other than `targetid` does. Before,
+  `sample_id` and `filename` gave the FASTQ stem. `--number-match-ids` now appears in the provenance
+  line (`number_match_ids=on`) and in the QC parameters.
+
 ## 0.14.0
 
 - **New optional command `filter-paralogs` (experimental).** It drops or flags MADC rows that a

@@ -275,7 +275,7 @@ names, but only when both carry the same target allele, so no move can
 change a sample's Ref/Alt dosage (0.9.x moved reads across alleles, which
 could turn a private 25/25 heterozygote into Ref=50). The denoiser never
 absorbs evidence-passing and canonical sequences. Reads whose sequences
-pass no route remain visible in the QC read accounting rather than silently vanishing. At the default distance of 1 the eligible parents of a sequence are its single-substitution neighbours, which the denoiser enumerates and looks up rather than finding by scanning every centroid. The selection is identical, and a paralogous locus with thousands of unique sequences per sample (the pecan 3K panel has one) no longer makes the pass quadratic.
+pass no route remain visible in the QC read accounting rather than silently vanishing. At the default distance of 1 the eligible parents of a sequence are its single-substitution neighbors, which the denoiser enumerates and looks up rather than finding by scanning every centroid. The selection is identical, and a paralogous locus with thousands of unique sequences per sample (the pecan 3K panel has one) no longer makes the pass quadratic.
 
 Classification against the design is IUPAC-aware on the design side. With an
 ambiguity-coded design allele, a compatible concrete observed base classifies
@@ -1118,7 +1118,7 @@ counts. The release left out a synthesized-primer mask (worse still on
 blackberry), an unconditional merge of indel families in long homopolymer
 runs (it absorbed 66 real indel alleles on the DArTag project at its
 Ion-safe default), a hard-coded ubiquity filter, and a single-gap-only
-indel tier with its downstream-context columns, in favour of the one
+indel tier with its downstream-context columns, in favor of the one
 mechanism above.
 
 **Validation on identical inputs, 0.9.1 → 0.10.0, for every platform in
@@ -1156,7 +1156,7 @@ N-bearing rows that 0.10.0 never does (29 of the 30 sweetpotato rows that
 the vendor classifies at the fixed offset while 0.10.0 reads through the
 gap (153 sweetpotato rows, mostly vendor `Other` becoming Ref/AltMatch or
 Ref/AltMatch swapping). The smelt truth VCF settled that question in
-favour of the gapped reading. Where an indel allele carries the alternate
+favor of the gapped reading. Where an indel allele carries the alternate
 base, the recovered rows create heterozygotes the vendor calls homozygous
 (in red clover, updog dosage agreement with the vendor MADC fell 97.86% →
 95.95% at DP≥10, with 13,797 new indel-driven heterozygotes). The
@@ -1200,7 +1200,7 @@ consumers see the same 16-column layout.
   for a designed indel). Every other row takes its label from its events
   after removing the marker's designed events, so it is `snp`
   (substitutions only), `indel` (gaps only), `both`, or `.` (no concrete
-  event beyond the canonical, as in a row that merely realises an
+  event beyond the canonical, as in a row that merely realizes an
   ambiguity code). A downstream user who wants
   SNP-only microhaplotypes drops `indel`/`both` rows by this label alone
   and keeps designed-indel markers intact.
@@ -1209,14 +1209,14 @@ consumers see the same 16-column layout.
   the tag as printed (design strand, and a consumer that knows the strand
   flips them, as it already does for substitutions). Substitutions are
   `91:A>T`. Insertions and deletions are VCF-anchored on the preceding
-  reference base and left-normalised (`55:C>CAAAA`, `70:TAG>T`). Then
+  reference base and left-normalized (`55:C>CAAAA`, `70:TAG>T`). Then
   comes the window geometry a fixed-length row cannot show, with `clip=k`
   when an insertion pushed the last *k* Ref bases out of the window and
   `overhang=k` when a deletion pulled *k* downstream bases in. The Ref
   row is `.`, the Alt row of a designed SNP is exactly the design
   (`46:C>G`), and an AltMatch row lists the designed substitution among
   its events. A position where the Ref tag carries an ambiguity code is
-  never an event (a concrete base realises the code), matching the IUPAC
+  never an event (a concrete base realizes the code), matching the IUPAC
   handling elsewhere.
 - **`OUTPUT.variants.csv`** lists the same events one per line, as
   `CloneID, AlleleID, AlleleSequence, Position, Ref, Alt, Type` with Type
@@ -1340,8 +1340,8 @@ identical, 16 under vendor IUPAC codes). Any DArT marker table with
 extra markers included.
 
 **Denoiser scaling.** At the default distance of 1 the eligible parents of
-a sequence are its single-substitution neighbours, which `denoise_counts`
-now enumerates and looks up once the centroids outnumber those neighbours
+a sequence are its single-substitution neighbors, which `denoise_counts`
+now enumerates and looks up once the centroids outnumber those neighbors
 (the scan stays cheaper at an ordinary locus with a few dozen centroids,
 and the function chooses per sequence). The selection is identical (a
 randomized test checks it against the scan, the sweetpotato table
@@ -1351,15 +1351,15 @@ the 0.11.0 denoiser).
 The pecan panel has one paralogous locus (Chr04_23494647, with reads 10–16
 mismatches from the design tags around a GGGGGG homopolymer, about 6,000
 unique sequences per sample, and 409 rows in the vendor table) that made
-the old pass quadratic. Its finalisation ran for more than 90 minutes
+the old pass quadratic. Its finalization ran for more than 90 minutes
 before being stopped, and now completes in minutes. The generate QC does
 not flag the locus yet, and a per-locus diversity and paralog warning is
 the natural next addition.
 
 At 0.12.0, the test suite had 80 unit tests.
 
-**In 0.12.1 the finalisation runs across the workers.** `generate`'s
-finalisation (protection, per-sample denoising, the pooled pass, the
+**In 0.12.1 the finalization runs across the workers.** `generate`'s
+finalization (protection, per-sample denoising, the pooled pass, the
 bookkeeping) ran in one process. On a family of 169 rhAmpSeq runs with
 150-bp windows and 637K reads per sample (311K distinct sequences per
 sample, 67 per locus, so the lookup rule above never triggers) that stage
@@ -1449,7 +1449,7 @@ never shift, and a read that does not reach the target base is always
 ambiguous), and `--min-partial-length` defaults to `--tag-length` minus 9,
 so at most nine tail bases go unobserved and primer-dimer fragments never
 qualify. The default is `--partial-read-mode assign`, and `off` restores
-the drop behaviour. An `extend` mode that borrowed the design Ref suffix
+the drop behavior. An `extend` mode that borrowed the design Ref suffix
 to turn an unmatched prefix into a provisional allele existed through
 0.11.0 and is now gone, because on the project above it manufactured a
 RefMatch row from a 30-bp primer-dimer. A tag table that carries identical Ref
@@ -1527,7 +1527,7 @@ designed substitution never counts against an AltMatch row's indel
 reading. A reading that fails is not a reading of the row at all. Both
 consumers then classify the row at the fixed offset and describe it as
 substitutions. On the project above this
-re-labelled 76 of 28,793 rows (53 `Other` rows became RefMatch/AltMatch,
+re-labeled 76 of 28,793 rows (53 `Other` rows became RefMatch/AltMatch,
 16 swapped between RefMatch and AltMatch, 7 became `Other`) and rewrote the
 annotation of 554 rows whose listed indel sat inside the last 12 bases or
 whose composition failed the guard (`both`/`indel` → `snp`). Counts moved by
@@ -1540,7 +1540,7 @@ delivers. `normalize-reads --reuse-tags` therefore still runs the coverage
 pass fresh placement would use and scores every frozen window against it.
 The QC's `markers` table carries each window's predicted full coverage on
 this run beside the window fresh placement would choose today and its
-coverage, and `freeze_health` summarises the read-weighted coverage of
+coverage, and `freeze_health` summarizes the read-weighted coverage of
 the frozen panel against the fresh one, the markers losing more than ten
 points, and the ten worst. One line on stderr reports what freezing costs
 this run, and `--window-placement center` skips the pass. The check
@@ -1599,7 +1599,7 @@ Design:
   the marker is `unplaced`. `--clone-positions ignore` turns these uses off,
   for a genome other than the one the CloneIDs refer to. On the lettuce
   vendor MADC against v8 it changes 11 markers. The 9 fallback windows
-  become `unplaced`, keeping 1,032 rows labelled `paralog`, and 1 tie stays
+  become `unplaced`, keeping 1,032 rows labeled `paralog`, and 1 tie stays
   multi-copy. `Chr2_001081815` goes back to Chr4, dropping 11 rows that
   `use` keeps. The id95 labels do not change.
 - **Labels.** Each haplotype gets its best score at its marker's site and
@@ -1790,7 +1790,7 @@ lies. That answer is the 81 bases from its forward primer,
 found by exact search of both primers in the genome (GCA_021917145.1,
 437 Mb). The MADC has 368 markers, 1,527 rows and 10.2 million reads.
 
-| Run | Markers at the expected site | Unplaced | Rows labelled |
+| Run | Markers at the expected site | Unplaced | Rows labeled |
 |---|---|---|---|
 | CloneIDs renamed to CHROM_POS of the target | 368 | 0 | 1,527 on_target |
 | The same, `--clone-positions ignore` | 368 | 0 | 1,527 on_target |
@@ -1798,7 +1798,7 @@ found by exact search of both primers in the genome (GCA_021917145.1,
 | The same, `--clone-positions ignore` | 368 | 0 | 1,527 on_target |
 | CloneIDs as generated (locus names such as `NC_061060_1_U618`) | 354 | 14 | 1,494 on_target, 33 unplaced |
 
-The filter labelled no row `paralog` or `ambiguous` and dropped none. The
+The filter labeled no row `paralog` or `ambiguous` and dropped none. The
 panel has no paralogs in this genome, so this checks placement and false
 positives. A marker with a wrong position is left unplaced, not misplaced.
 In the last run 100 locus names end in an underscore and digits, and the
@@ -1817,7 +1817,7 @@ substitution, with half the Ref row's reads each). The runs used fifteen
 markers per class, three random draws, CloneIDs in CHROM_POS form and the
 default options:
 
-| Planted copy | Rows from the copy labelled `paralog` | Rows of the marker itself labelled `on_target` |
+| Planted copy | Rows from the copy labeled `paralog` | Rows of the marker itself labeled `on_target` |
 |---|---|---|
 | None (263 markers per draw) | | 3,348 of 3,348 |
 | 1 substitution from the Ref tag | 90 of 90 | 173 of 179 (4 `ambiguous`, 2 `paralog`) |
@@ -1828,8 +1828,8 @@ default options:
 | Identical copy | | 1 of 192 and 191 `ambiguous`, of which the filter kept 90 canonical rows |
 | 4 substitutions, copy not added to the genome | 0 of 90 because all are `on_target` | 177 of 177 |
 
-- The filter labelled every row from a copy that is in the genome `paralog`
-  and dropped it, 450 of 450, and mislabelled no row of an unplanted marker.
+- The filter labeled every row from a copy that is in the genome `paralog`
+  and dropped it, 450 of 450, and mislabeled no row of an unplanted marker.
 - Of the 864 rows of markers with a copy in the genome, the filter lost 8
   rows, all at copies one or two bases from the Ref tag. An allele of the
   marker that is as near the copy as its own site is `ambiguous`, and one
@@ -1933,7 +1933,7 @@ row is linked at home when 60% or more of them lie within 15 Mb of its
 marker, and linked elsewhere when 60% or more lie on one chromosome and
 fewer than 20% near the marker. No alignment of the row enters this.
 
-| Family, run | Rows judged | Kept rows linked at home | Rows labelled `paralog` that are linked elsewhere, at home with the other site far away, and at home with it near |
+| Family, run | Rows judged | Kept rows linked at home | Rows labeled `paralog` that are linked elsewhere, at home with the other site far away, and at home with it near |
 |---|---|---|---|
 | E115 x F628, positions | 2,877 | 2,701 of 2,768 (97.6%) | 38, 7, 29 |
 | E115 x F628, `ignore` | 2,816 | 2,671 of 2,736 (97.6%) | 36, 5, 21 |
@@ -2012,7 +2012,7 @@ position.
   with several sites unsettled and makes no other change), and the filter
   places the 54-base tags as well as the 81-base ones. On the other
   cultivar's genome 1 to 7% were unplaced.
-- Fewer rows are labelled, with 207 `paralog` and 136 `ambiguous` in the
+- Fewer rows are labeled, with 207 `paralog` and 136 `ambiguous` in the
   larger family against 357 and 297 on the other genome, and no row
   `unplaced` against 140. A genome of another cultivar makes some alleles
   look like copies.
@@ -2050,7 +2050,7 @@ With the second haplotype in the genome the filter drops two thirds of the
 RefMatch and AltMatch rows where it dropped one in nine, and keeps 1,271 to
 1,523 Ref and Alt rows only because it always keeps canonical rows. A row
 that is the other haplotype's allele matches that haplotype better and is
-labelled `paralog`, and one that both haplotypes carry is `ambiguous`.
+labeled `paralog`, and one that both haplotypes carry is `ambiguous`.
 CloneID positions place the markers (1,148 at one site against 648) and do
 not help the rows.
 
@@ -2200,6 +2200,161 @@ shortcuts, the three cohorts' tables and variants sidecars are the same byte for
 the cache contents are the same, and the QC files are the same apart from the time stamp and the
 output paths.
 
+## Mixed-length panels (0.15.0)
+
+A DArTag panel can mix tag lengths, for example 71 bp and 109 bp markers from two design rounds.
+`generate` reads each marker's tag length from its tags and makes one pass per tag length over each
+read. Each pass uses only that length's markers, mismatch limit, and partial-read rule, and resolves
+tile families and `LocusGroup` declarations within the length. The passes share one primer lookup,
+and a read start seen before reuses its answer. The reference is one run per tag length with 0.14.0,
+and a mixed-length run must write the same rows in every case.
+
+Markers of different lengths do not compete for a read. Comparing them would need a rule across
+lengths, such as edits per base, and no data could set one. Sequencing errors also gather toward
+the end of a read, so a 109 bp tag carries more errors per base than a 71 bp tag cut from the same
+read.
+
+**A mixed-length panel beside one run per length.** On the simulated haplotypes of the pecan and
+sweetpotato panels, about a quarter of the markers were cut to 61 bp (805 of 3,100 and 816 of
+3,120). One run wrote the same rows, cell for cell, as two 0.14.0 runs, one per length (37,612 rows
+on pecan and 37,877 on sweetpotato). Rows with an unresolved end (5,020 and 4,785) and rows settled
+by read continuation (946 and 1,145) matched the two runs. The mixed runs took 85 s and 87 s with 4
+jobs and peaked at 0.41 and 0.44 GB. The two separate runs took 111 s and 104 s together, and the
+longer-tag run of each peaked at 0.35 and 0.38 GB.
+
+**Reads that two lengths take.** The cut sweetpotato panel held one pair across the lengths with
+the same tag start (`Chr06_006128887` at 61 bp and `Chr06_006128910` at 81 bp). Both markers got
+its 6,000 reads, as in the two separate runs. The QC JSON counts each read once and reports the
+second credit under `cross_length_extra_credits_full_length`, so `reads_assigned_full_length` is
+6,000 lower than the sum of the two runs and `reads_assigned_gapped` is 720 lower. The QC JSON lists
+the pair under `mixed_tag_lengths.shared_read_pairs`, with its 6,000 shared reads beside the read-pass
+credits of each marker over all samples (6,360 for the 61 bp marker and 6,000 for the 81 bp marker).
+No pecan pair shared a read.
+
+**Loci under similar primers.** When two loci share a primer and fall within the identity limit
+of each other, as paralogs or homeologs can, a pass can count a read of one locus for the marker of
+the other length. Two separate runs do the same, while a single-length panel holding both markers
+would give the read to the closer one. After the read pass, `generate` lists the pairs that shared
+reads in the QC JSON and warns about the pairs not declared in one `LocusGroup`. No real mixed-length
+panel was available, so how often such pairs occur is not known.
+
+**A single-length panel is unchanged.** On the simulated haplotypes of the pecan, sweetpotato, and
+alfalfa panels, the table and the variants sidecar match 0.14.0 byte for byte, from a fresh read
+pass and from cache. The QC JSON differs only in its timestamp and file paths. The read pass of one
+simulated pecan sample, run alone three times and alternating with 0.14.0, took 51.2 to 52.7 s
+against 50.3 to 52.9 s (means 51.9 and 51.7 s). With 1% of its bases changed at random, which turns
+38,384 distinct tags into 629,153, it took 140.8 and 143.8 s against 142.0 and 143.5 s. Whole cold
+runs with 4 jobs took 104, 107, and 65 s against 102, 114, and 64 s, and peaked at 0.40 to 0.45 GB
+against 0.37 to 0.46 GB.
+
+**The cache of a mixed-length run.** A mixed-length run also caches each marker's read-pass credits,
+so the shared-read pairs come out the same from cache. Those counts add about 5 KB to a 1.8 MB cache
+file per pecan sample. A warm run read all four samples from cache, and wrote the same table,
+sidecar, and QC JSON as the cold run. Its cache key carries a format number of its own,
+`MIXED_CACHE_FORMAT`, so a change to what it stores leaves single-length caches valid.
+
+## Cache identity, partial reads, and indel alleles (0.15.0)
+
+A 0.14.0 cache matched its FASTQ only by sample ID, size and modification
+time, so a different FASTQ that matched on all three was read from the old
+cache. In a test on the example data, every G in sample S01's FASTQ was
+changed to C, which leaves no read on a primer, and the run still took
+S01's 543 reads from the old cache. Each cache now records the FASTQ's
+SHA-256. Hashing a 48 MB FASTQ takes 0.02 s (about 2 GB/s on the test
+Mac), while its read pass takes about 50 s. The cache format version is
+now 0.15.0, so `generate` does not reuse 0.14.0 caches.
+
+In 0.14.0, a partial read's mismatch limit was the full-length limit
+scaled by the ratio of read length to tag length, then rounded down a
+second time. At the default identity of 0.80, this limit was one below
+floor(0.2 × read length) for 2 of the 9 partial lengths of an 81 bp tag
+(75 and 80 bp), and for 8 of the 9 partial lengths of 54 bp and 109 bp
+tags. An allele 16 substitutions from its tags was counted from its 81 bp
+reads, while its 80 bp reads were dropped as off-target. Both limits now
+come from one rule, floor((1 − min_identity) × length). The cache key
+records `min_identity` instead of the full-length limit, because two
+identities with the same full-length limit can differ for partial reads
+(0.80 and 0.81 both allow 10 mismatches in 54 bp, but 9 and 8 in 47 bp).
+The three simulated cohorts (pecan, sweetpotato, alfalfa) contain no reads
+shorter than the tag, so their tables are unchanged. The real cohorts with
+partial reads have not been rerun. Hop, for example, had 3.2 million
+partial reads assigned at 109 bp under 0.13.0.
+
+`design` now checks that the primer CSV's `VariantRef` and `VariantAlt`
+describe the indel in the probe-design bracket. The primer CSV gives indel
+alleles on the tag's strand, while the bracket is on the TargetSequence's
+strand, so for a marker whose primer lies on the reverse strand the check
+reverse-complements the bracket's expansions. Blackberry's design files
+hold 10 indels, 9 with the primer on the forward strand. The tenth,
+Ra04_033706991, has `-`/`CTCTGGAA` in the primer CSV and `[C/CTTCCAGAG]`
+in the probe design, and CTCTGGAA is the reverse complement of the
+inserted TTCCAGAG. On the eight real pairs of primer CSV and probe design
+we have (blackberry, pecan, alfalfa, sweetpotato, two delta smelt panels,
+and two grapevine panels), `design` writes the same tags as 0.14.0. Only
+blackberry has indels.
+
+## Right-primer start and cuts near the row end (0.15.0)
+
+The changelog says what each change does. This section separates what was checked on real panels
+from what rests on simulated rows.
+
+**Real panels.** Every row of the pecan, sweetpotato and alfalfa DArTag cohorts was cut with
+`RightPrimerStartInTagSequence` filled in and without it. The column held the start MADCATS infers
+for each marker, so this shows that a supplied start is cut like an inferred one. It does not test
+starts from an independent source. Each row's cut was compared with where that row's
+full-length reads put the primer. The reads settle the position for 12,346 of pecan's 13,880 rows
+and 14,856 of sweetpotato's 18,865. Among those rows, 99.2% of pecan's reads and 99.6% of
+sweetpotato's are in rows cut at exactly that base. Rows cut too far hold 0.23% and 0.17% of the
+reads (73 and 58 rows), and three quarters of them lose 1 to 3 bases (8 at most). Rows with primer
+bases left hold 0.49% and 0.24%. On alfalfa's 54-base tags the reads settle only 549 of 8,302
+rows; none is cut too far and 18 keep primer bases. The change for chance primer matches leaves
+every pecan and sweetpotato cut as it was and changes 3 alfalfa rows (809 reads), all short
+products that were cut at the wrong place before and now keep their primer and are listed in the
+QC JSON.
+
+**Designed tags.** On pecan, sweetpotato, alfalfa and blackberry, every Ref and Alt tag of a SNP
+marker is cut at the supplied start (12,225 markers). Blackberry is the only one of these panels
+with designed indels. Its 10 indel markers have a right primer that starts 23 or more bases past
+the 109-base tag, so neither tag holds primer bases and both rows are left whole. No panel we ran
+has a designed indel whose Alt tag reaches the right primer. How those rows are trimmed is
+therefore known from simulated rows and unit tests only.
+
+**Simulated rows.** Two sets of random markers, each with one amplicon length and right primers of
+several lengths, so that some primers start inside the tag and some past it. Set A has 3,000
+markers with 81-base tags, a 20-base left primer, a 104-base amplicon and right primers of 18 to
+30 bases. Set B has 2,000 markers with 64-base tags, a 24-base left primer, an 86-base amplicon,
+right primers of 17 to 26 bases and 66% A+T. Each marker has one row with one event, placed at
+least 5 bases after the left primer and at least 6 before the right primer. Every row carries the
+event, so these counts are not rates for a real table.
+
+*Designed deletions of 11 to 20 bases, start column given.* At the default `--max-indel-length` of
+10, the Alt row is cut correctly in 336 of 3,000 markers in set A and 217 of 2,000 in set B, and
+keeps primer bases in the rest. At 20 it is cut correctly in 2,986 and 1,979. No row is cut too
+far at either limit. We tried a rule that looked for the primer's shifted position in the Alt tag
+and dropped it: it removed 8 of the row's own bases from an Alt tag that carries a second
+substitution near its end.
+
+*Insertions of 1 to 10 bases.* The cut removes some of the row's own bases in 93 of 3,000 rows in
+set A (1 to 9 bases) and 125 of 2,000 in set B, with the start column given (122 in set B when the
+insertion is the marker's designed Alt allele). MADCATS reads these insertions as substitutions
+and cuts at the designed position. It happens where the insertion is close to the primer:
+
+| Bases between the insertion and the primer | Set A | Set B |
+|--------------------------------------------|------:|------:|
+| 6 to 8 | 44 of 170 | 45 of 182 |
+| 9 to 12 | 35 of 263 | 48 of 302 |
+| 13 to 20 | 12 of 455 | 26 of 548 |
+| 21 or more | 2 of 2,112 | 6 of 968 |
+
+0.14.0 cuts 110 of set A's rows too far. Without the start column, set A gives the same 93, and
+set B's tags show at most 4 primer bases, so no start is inferred there and no row is trimmed.
+
+*A row end that matches the primer by chance.* A row is cut too far when its last 3 to 8 bases
+equal the primer's first bases and two or more of them differ from the Ref tag, because MADCATS
+reads that end as a deletion that moved the primer. An Alt tag designed with two such
+substitutions is cut the same way, as it is in 0.14.0. On the four panels above, no Alt tag
+differs from its Ref tag at more than the target position, apart from blackberry's indel markers.
+
 ## Downstream fixed allele IDs
 
 This pipeline's responsibility ends with generation of the raw MADC-like
@@ -2236,7 +2391,12 @@ anchored-base indel such as `[A/ACTTG]` or `[TTTTTTG/T]`. Panel
 construction rejects designs whose variant lies inside the left primer
 (Alt reads could never carry the primer), identical alleles, and SNP
 designs whose constructed Alt tag does not appear among the bracket
-expansions (a primer-table/probe-design disagreement). An optional
+expansions (a primer-table/probe-design disagreement). For an indel,
+panel construction replaces `VariantRef` with `VariantAlt` in the
+bracket's Ref sequence, read on the tag's strand, and requires the
+result to equal its Alt sequence. Any position counts, so dash notation
+agrees with an anchored bracket, and so does a description shifted
+within a repeat. An optional
 `LocusGroup` column declares markers as tiles of one physical locus
 (see the 0.9.0 section). Members of a group must present the same
 target region, with identical Ref expansions that differ only in which
@@ -2305,19 +2465,22 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 268 unit and end-to-end tests across ten files:
+The suite contains 348 unit and end-to-end tests across twelve files:
 
-- `test_madcats.py` (96): core `generate` pipeline and intake subcommands
+- `test_madcats.py` (124): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (23), `test_read_continuation.py` (27), and `test_reading_ties.py` (15):
   row alignment, unresolved-end handling, read continuation, and Ref/Alt tie-breaking
-- `test_remove_primers.py` (31): `--remove-primers` trimming, merging, and collision guards
+- `test_remove_primers.py` (47): `--remove-primers` trimming, merging, and collision guards
+- `test_adapter_rows.py` (6): the rows `--adapter` lists, with primers kept and removed
 - `test_filter_paralogs.py` (49): genome-based paralog filtering (13 tests invoking the
   real `mappy` aligner are skipped when `mappy` is not installed)
 - `test_tiled_markers.py` (4): tiled markers across `generate` and `filter-paralogs` (1 `mappy`
   test is skipped when `mappy` is not installed)
 - `test_same_answers.py` (17): each shortcut that saves time or memory in `generate` beside the
   plain computation it stands in for
-- `test_example.py` (5): bundled `examples/madcats-demo` project against simulated truth
+- `test_mixed_tag_lengths.py` (29): a mixed-length panel beside one run per tag length, the read-pass
+  cases where two lengths meet, and the shared-read pairs, fresh and from cache
+- `test_example.py` (6): bundled `examples/madcats-demo` project against simulated truth
 - `test_docs.py` (1): synchronization between `docs/src/commands/` tables and the CLI parser
 
 Coverage in `test_madcats.py` includes:

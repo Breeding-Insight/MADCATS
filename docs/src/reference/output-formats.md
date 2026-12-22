@@ -28,8 +28,8 @@ Chr01_000123|RefMatch,Chr01_000123,ACGT...,ACGT...,0,...,.,57,0,...
 | `RatioAvgCountRefAvgCountSnp` | `.` |
 | one column per sample | Integer read counts |
 
-MADCATS names sample columns by the FASTQ stem (or a unique `--sample-name-field` from target
-manifests), or `--sample-lookup` renames them.
+MADCATS names sample columns by the FASTQ stem (or by a unique `--sample-name-field` column of the
+target manifests), or `--sample-lookup` renames them.
 
 ### Annotations
 
@@ -142,6 +142,9 @@ right primer.
 - with `--remove-primers on`, `primer_removal`: the panel's amplicon length, the markers by whether
   `generate` located their right primer (and if not, why), and the rows merged, cut at their right
   primer, or keeping it
+- with `--adapter`, `adapter_rows`: the rows that contain the adapter sequence, their reads and
+  markers, and how many have the target at or after the adapter (see
+  [Adapter Rows](../commands/generate.md#adapter-rows))
 
 `normalize-reads`, `infer-design`, `window-scan` and `filter-paralogs` write their own QC JSONs. See
 each command's page.

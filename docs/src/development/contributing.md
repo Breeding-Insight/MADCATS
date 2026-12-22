@@ -70,8 +70,8 @@ A version tag drives each release. The version lives in one place, `__version__`
 2. Commit, then tag and push:
 
    ```bash
-   git tag v0.14.0
-   git push origin v0.14.0
+   git tag vX.Y.Z
+   git push origin vX.Y.Z
    ```
 
 3. `.github/workflows/release.yml` then:

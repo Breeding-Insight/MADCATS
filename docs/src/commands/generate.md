@@ -150,7 +150,16 @@ Important considerations before enabling `--remove-primers on`:
 - **Right-primer cuts are estimates.** Evaluated against full-length reads on pecan and sweetpotato
   DArTag cohorts, 99.4% and 99.2% of reads belonged to rows cut at the exact primer boundary. Rare
   misplaced cuts are usually caused by an indel within ~5 bp of the right primer, which appears as
-  substitutions in a fixed-length tag.
+  substitutions in a fixed-length tag. An insertion read this way costs the row some of its own
+  bases, up to the number inserted, and a deletion leaves primer bases in the row. In simulated
+  rows, insertions up to about 12 bases before the right primer were sometimes read this way.
+- **Designed indel markers are tested on simulated rows only.** With
+  `RightPrimerStartInTagSequence`, the Alt row of a designed deletion longer than
+  `--max-indel-length` can keep its primer bases. Setting `--max-indel-length` to at least the
+  deletion's length trims more of these rows, but it also changes which reads the gapped alignment
+  assigns. None of the real panels we ran has a designed indel whose tags reach the right primer,
+  so check these rows against known sequences. The simulation figures are in the
+  [development record](https://github.com/Breeding-Insight/MADCATS/blob/main/docs/DEVELOPMENT.md).
 - **Protective retention rules.** A row keeps its right primer whenever trimming would remove the
   base used to classify its target allele (even if that base overlaps the primer) or leave fewer
   than 10 bp. Rows with an unread target have no target base to protect and are trimmed wherever

@@ -61,7 +61,7 @@ madcats generate \
 ## Check the Results
 
 The table has 19 rows. There is a Ref and an Alt row for each of the 8 markers, plus the 3
-microhaplotypes MADCATS discovered. With MADCATS 0.13.0 and 0.14.0 the discovered rows are:
+microhaplotypes MADCATS discovered. With MADCATS 0.13.0 through 0.15.0 the discovered rows are:
 
 | AlleleID | Variants | MarkerType | Reads (all samples) |
 |----------|----------|------------|--------------------:|

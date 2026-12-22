@@ -2293,6 +2293,68 @@ we have (blackberry, pecan, alfalfa, sweetpotato, two delta smelt panels,
 and two grapevine panels), `design` writes the same tags as 0.14.0. Only
 blackberry has indels.
 
+## Right-primer start and cuts near the row end (0.15.0)
+
+The changelog says what each change does. This section separates what was checked on real panels
+from what rests on simulated rows.
+
+**Real panels.** Every row of the pecan, sweetpotato and alfalfa DArTag cohorts was cut with
+`RightPrimerStartInTagSequence` filled in and without it. The column held the start MADCATS infers
+for each marker, so this shows that a supplied start is cut like an inferred one. It does not test
+starts from an independent source. Each row's cut was compared with where that row's
+full-length reads put the primer. The reads settle the position for 12,346 of pecan's 13,880 rows
+and 14,856 of sweetpotato's 18,865. Among those rows, 99.2% of pecan's reads and 99.6% of
+sweetpotato's are in rows cut at exactly that base. Rows cut too far hold 0.23% and 0.17% of the
+reads (73 and 58 rows), and three quarters of them lose 1 to 3 bases (8 at most). Rows with primer
+bases left hold 0.49% and 0.24%. On alfalfa's 54-base tags the reads settle only 549 of 8,302
+rows; none is cut too far and 18 keep primer bases. The change for chance primer matches leaves
+every pecan and sweetpotato cut as it was and changes 3 alfalfa rows (809 reads), all short
+products that were cut at the wrong place before and now keep their primer and are listed in the
+QC JSON.
+
+**Designed tags.** On pecan, sweetpotato, alfalfa and blackberry, every Ref and Alt tag of a SNP
+marker is cut at the supplied start (12,225 markers). Blackberry is the only one of these panels
+with designed indels. Its 10 indel markers have a right primer that starts 23 or more bases past
+the 109-base tag, so neither tag holds primer bases and both rows are left whole. No panel we ran
+has a designed indel whose Alt tag reaches the right primer. How those rows are trimmed is
+therefore known from simulated rows and unit tests only.
+
+**Simulated rows.** Two sets of random markers, each with one amplicon length and right primers of
+several lengths, so that some primers start inside the tag and some past it. Set A has 3,000
+markers with 81-base tags, a 20-base left primer, a 104-base amplicon and right primers of 18 to
+30 bases. Set B has 2,000 markers with 64-base tags, a 24-base left primer, an 86-base amplicon,
+right primers of 17 to 26 bases and 66% A+T. Each marker has one row with one event, placed at
+least 5 bases after the left primer and at least 6 before the right primer. Every row carries the
+event, so these counts are not rates for a real table.
+
+*Designed deletions of 11 to 20 bases, start column given.* At the default `--max-indel-length` of
+10, the Alt row is cut correctly in 336 of 3,000 markers in set A and 217 of 2,000 in set B, and
+keeps primer bases in the rest. At 20 it is cut correctly in 2,986 and 1,979. No row is cut too
+far at either limit. We tried a rule that looked for the primer's shifted position in the Alt tag
+and dropped it: it removed 8 of the row's own bases from an Alt tag that carries a second
+substitution near its end.
+
+*Insertions of 1 to 10 bases.* The cut removes some of the row's own bases in 93 of 3,000 rows in
+set A (1 to 9 bases) and 125 of 2,000 in set B, with the start column given (122 in set B when the
+insertion is the marker's designed Alt allele). MADCATS reads these insertions as substitutions
+and cuts at the designed position. It happens where the insertion is close to the primer:
+
+| Bases between the insertion and the primer | Set A | Set B |
+|--------------------------------------------|------:|------:|
+| 6 to 8 | 44 of 170 | 45 of 182 |
+| 9 to 12 | 35 of 263 | 48 of 302 |
+| 13 to 20 | 12 of 455 | 26 of 548 |
+| 21 or more | 2 of 2,112 | 6 of 968 |
+
+0.14.0 cuts 110 of set A's rows too far. Without the start column, set A gives the same 93, and
+set B's tags show at most 4 primer bases, so no start is inferred there and no row is trimmed.
+
+*A row end that matches the primer by chance.* A row is cut too far when its last 3 to 8 bases
+equal the primer's first bases and two or more of them differ from the Ref tag, because MADCATS
+reads that end as a deletion that moved the primer. An Alt tag designed with two such
+substitutions is cut the same way, as it is in 0.14.0. On the four panels above, no Alt tag
+differs from its Ref tag at more than the target position, apart from blackberry's indel markers.
+
 ## Downstream fixed allele IDs
 
 This pipeline's responsibility ends with generation of the raw MADC-like
@@ -2403,12 +2465,13 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 311 unit and end-to-end tests across eleven files:
+The suite contains 347 unit and end-to-end tests across twelve files:
 
-- `test_madcats.py` (109): core `generate` pipeline and intake subcommands
+- `test_madcats.py` (123): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (23), `test_read_continuation.py` (27), and `test_reading_ties.py` (15):
   row alignment, unresolved-end handling, read continuation, and Ref/Alt tie-breaking
-- `test_remove_primers.py` (31): `--remove-primers` trimming, merging, and collision guards
+- `test_remove_primers.py` (47): `--remove-primers` trimming, merging, and collision guards
+- `test_adapter_rows.py` (6): the rows `--adapter` lists, with primers kept and removed
 - `test_filter_paralogs.py` (49): genome-based paralog filtering (13 tests invoking the
   real `mappy` aligner are skipped when `mappy` is not installed)
 - `test_tiled_markers.py` (4): tiled markers across `generate` and `filter-paralogs` (1 `mappy`

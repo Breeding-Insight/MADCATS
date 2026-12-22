@@ -153,7 +153,7 @@ Important considerations before enabling `--remove-primers on`:
   substitutions in a fixed-length tag. An insertion read this way costs the row some of its own
   bases, up to the number inserted, and a deletion leaves primer bases in the row. In simulated
   rows, insertions up to about 12 bases before the right primer were sometimes read this way.
-- **Designed indel markers are tested on simulated rows only.** With
+- **Trimming of designed indel markers is tested on simulated rows only.** With
   `RightPrimerStartInTagSequence`, the Alt row of a designed deletion longer than
   `--max-indel-length` can keep its primer bases. Setting `--max-indel-length` to at least the
   deletion's length trims more of these rows, but it also changes which reads the gapped alignment

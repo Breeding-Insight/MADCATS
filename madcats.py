@@ -5108,16 +5108,22 @@ def right_primer_cut(
     differ), and the row reads exactly as primer from up to ``gap_band``
     bases later.
 
-    Last, the primer is looked for directly, in a row whose cut does not
-    read as primer and in every row of a marker without a site: whole, or
-    as an exact start of PRIMER_TAIL_MIN bases or more that ends the row
-    (PRIMER_TAIL_UNLOCATED without a site, where nothing says the primer is
-    near and either strand is tried).  That finds products shorter than
-    ``gap_band`` allows for.  When the reference tags give the start
+    Last, the primer is looked for directly: whole, or as an exact start of
+    PRIMER_TAIL_MIN bases or more that ends the row (PRIMER_TAIL_UNLOCATED
+    without a site, where nothing says the primer is near and either strand
+    is tried).  That finds products shorter than ``gap_band`` allows for.
+    Where the cut already reads as primer, a primer found earlier replaces
+    it only if the reading leaves two or more bases from there on
+    unexplained.  A few primer bases at the cut can match by chance, and a
+    row that reads as its Ref tag can end like the primer without being a
+    shorter product.  When the reference tags give the start
     (RightPrimerStartInTagSequence), a row's end does not count where the
     Ref or Alt tag ends the same way before that start: those bases are
-    the insert's.  The whole primer is not looked for on a
-    marker whose own Ref tag holds a copy of it before the site: there a
+    the insert's.  The Alt tag of a designed deletion longer than
+    ``gap_band`` ends in its primer there, so its row can keep the primer
+    unless ``gap_band`` covers the deletion.  The whole primer is not
+    looked for on a marker whose own Ref tag holds a copy of it before the
+    site: there a
     copy in a row is the insert's, not the end of a shorter product.
 
     No cut removes the base the row's category was read from
@@ -5150,7 +5156,12 @@ def right_primer_cut(
         tails = (tag[after_left + index :] for tag in (locus.ref_tag, locus.alt_tag))
         return any(tail and compatible_mismatches(tail, primer[: len(tail)], 0) == 0 for tail in tails)
 
+    def unexplained(index: int) -> int:
+        """The number of row bases from ``index`` on that the reading leaves unaligned or mismatched."""
+        return sum(1 for i in range(index, size) if i not in aligned or not _design_matches(body[i], template[aligned[i]]))
+
     primers: Tuple[str, ...] = ()
+    template, aligned = "", {}
     if site is not None:
         start, primer = site
         primers = (primer,)
@@ -5176,9 +5187,7 @@ def right_primer_cut(
             for shift in range(max(2, origin - size + PRIMER_SHIFT_MIN), min(gap_band, origin - TRIM_MIN_BASES) + 1)
         )
         for earlier in earlier_starts:
-            if primer_from(earlier, primer) and 2 <= sum(
-                1 for i in range(earlier, size) if i not in aligned or not _design_matches(body[i], template[aligned[i]])
-            ):
+            if primer_from(earlier, primer) and unexplained(earlier) >= 2:
                 if not removes_category_base(earlier):
                     cut, moved = earlier, True
                 break
@@ -5193,7 +5202,10 @@ def right_primer_cut(
                     break
     elif locus.right_primer:
         primers = (locus.right_primer, reverse_complement(locus.right_primer))
-    if not (site is not None and cut < size and primer_from(cut, primers[0])):
+    # A few primer bases at the cut can match by chance.  A primer found earlier then replaces the
+    # cut only where the reading leaves two or more bases from there on unexplained.
+    confirmed = site is not None and cut < size and primer_from(cut, primers[0])
+    if primers:
         repeated = site is not None and 0 <= _find_primer(locus.ref_tag, site[1], after_left) < site[0]
         for primer in primers:
             hit = -1 if repeated else _find_primer(body, primer, 1)
@@ -5201,7 +5213,7 @@ def right_primer_cut(
                 least = PRIMER_TAIL_MIN if site is not None else PRIMER_TAIL_UNLOCATED
                 tails = range(1, min(cut, size - least + 1))
                 hit = next((index for index in tails if primer_from(index, primer) and not in_insert(index, primer)), -1)
-            if 0 < hit < cut:
+            if 0 < hit < cut and (not confirmed or unexplained(hit) >= 2):
                 cut = hit
                 break
     if cut < size:
@@ -7180,6 +7192,9 @@ def run_generate(args: argparse.Namespace) -> int:
     _report_shared_read_pairs(pairs)
     if "primer_removal" in output_summary:
         print(primer_removal_notice(output_summary["primer_removal"], len(loci)), file=sys.stderr)
+        unchecked = unchecked_starts_notice(loci)
+        if unchecked:
+            print(unchecked, file=sys.stderr)
     if "adapter_rows" in output_summary:
         print(adapter_rows_notice(output_summary["adapter_rows"]), file=sys.stderr)
     print(f"Wrote {output_summary['rows']:,} allele rows to {output}", file=sys.stderr)
@@ -7217,6 +7232,23 @@ def primer_removal_notice(removal: Mapping[str, object], marker_count: int) -> s
     if removal["markers_right_primer_kept"]:
         notice += f"; markers that kept the right primer on every row: {removal['markers_right_primer_kept']:,}"
     return notice
+
+
+def unchecked_starts_notice(loci: Sequence[Locus]) -> str:
+    """The line ``generate`` prints when a RightPrimerStartInTagSequence lies past its tag, or "".
+
+    The tag then holds no primer base, so the loader cannot check that
+    RightPrimerSequence is in the tag's orientation.
+    """
+    past = sum(
+        1 for locus in loci if locus.right_primer_start is not None and locus.right_primer_start >= len(locus.ref_tag)
+    )
+    if not past:
+        return ""
+    return (
+        f"The right primer starts past the tag at {past:,} marker{'' if past == 1 else 's'}, so MADCATS could not "
+        "check its orientation there. RightPrimerSequence must be in the same orientation as the tag."
+    )
 
 
 def adapter_rows_notice(found: Mapping[str, object]) -> str:

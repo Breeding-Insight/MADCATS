@@ -3,7 +3,7 @@
 Notable changes by version. Measurements behind each change are in the
 [development record](https://github.com/Breeding-Insight/MADCATS/blob/main/docs/DEVELOPMENT.md) on GitHub.
 
-## Unreleased
+## 0.15.0
 
 - **Adapter rows.** `generate --adapter SEQUENCE` lists the rows that contain the sequence that
   follows the right primer in the reads, in the QC JSON under `adapter_rows`. These rows come from
@@ -25,13 +25,16 @@ Notable changes by version. Measurements behind each change are in the
   primer that begins more than 10 bases past the tag. It accepted a deletion at the end of a row
   from two matching primer bases, and now requires three. It also accepted a deletion that left the
   row's last base unread. These cases occur at markers whose right primer starts at or just past
-  the end of the tag.
+  the end of the tag. A row that ends in 8 or more primer bases is now cut there even when a few
+  bases at the expected position match the primer by chance. One case is cut less often than
+  before: a row with a deletion longer than `--max-indel-length` keeps its primer bases when it
+  holds fewer than 8 of them. With `RightPrimerStartInTagSequence`, the Alt row of a designed
+  deletion longer than `--max-indel-length` can keep its primer bases. Setting `--max-indel-length`
+  to at least the deletion's length trims more of these rows, but it also changes which reads the
+  gapped alignment assigns.
 - **`--leading-anchor` accepts only a sequence or `auto`.** `generate` and `infer-design` stop when
   the value is anything else. Before, a value such as `off` or `none` was used as the anchor, no
   read carried it, and the run assigned no reads.
-
-## 0.15.0
-
 - **Mixed-length panels.** `generate` now reads each marker's tag length from the reference-tag
   CSV, so a panel that mixes lengths (for example 71 bp and 109 bp) runs in one command. MADCATS
   assigns the reads of each tag length as in a single-length panel, so one run writes the same rows

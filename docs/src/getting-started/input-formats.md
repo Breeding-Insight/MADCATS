@@ -102,7 +102,9 @@ reference-tag CSV to give the position for each marker:
   left primer length plus the Ref insert length plus 1.
 - The position may lie past the end of the tag. The tag then holds no primer base, but a deletion
   can still bring the primer into a row, and MADCATS uses the position to find it.
-- Give `RightPrimerSequence` in the same orientation as the tag, not reverse-complemented.
+- Give `RightPrimerSequence` in the same orientation as the tag, not reverse-complemented. MADCATS
+  cannot check this when the position lies past the end of the tag, and `generate --remove-primers
+  on` prints how many markers that applies to.
 - Where the tag overlaps the primer, `RefSequence` must match `RightPrimerSequence` from that
   position. MADCATS treats IUPAC codes in either sequence as compatible base sets. `generate` stops
   with an error if the two disagree, or if the position is at or before the variant.

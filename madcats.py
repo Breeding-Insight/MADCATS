@@ -1736,7 +1736,10 @@ def load_reference_tags(path: Path, tag_length: Optional[int] = None) -> List[Lo
         ref_base = (row.get("VariantRef") or ref_tag[variant_pos]).upper()
         alt_base = (row.get("VariantAlt") or alt_tag[variant_pos]).upper()
         if len(ref_base) != 1 or len(alt_base) != 1:
-            raise MadcError(f"Only single-base variant alleles are supported ({marker}: {ref_base}/{alt_base})")
+            raise MadcError(
+                f"VariantRef and VariantAlt must be single bases ({marker}: {ref_base}/{alt_base}). "
+                "Leave them empty or give the bases at VariantPositionInTagSequence."
+            )
         if ref_base == alt_base:
             raise MadcError(f"VariantRef and VariantAlt are identical for {marker}")
         if not bases_compatible(ref_base, ref_tag[variant_pos]):

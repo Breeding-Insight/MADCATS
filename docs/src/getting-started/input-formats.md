@@ -78,7 +78,7 @@ This is the platform-neutral panel definition that `generate --reference-tags` c
 | `RefSequence` | yes | Full-length Ref tag |
 | `AltSequence` | yes | Full-length Alt tag |
 | `VariantPositionInTagSequence` | when Ref and Alt differ at more than one base | Validated to point at a real Ref/Alt difference |
-| `VariantRef`, `VariantAlt` | no | Validated for IUPAC compatibility with the tag bases |
+| `VariantRef`, `VariantAlt` | no | The single bases at `VariantPositionInTagSequence` in `RefSequence` and `AltSequence`. Leave them empty and MADCATS reads them from the tags. MADCATS checks them for IUPAC compatibility with the tag bases |
 | `RightPrimerSequence` | no | |
 | `LocusGroup` | no | Tile grouping, written only when some locus uses it. See [Tiled Markers](#tiled-markers) |
 | `RightPrimerStartInTagSequence` | no | 1-based position in `RefSequence` where the right primer begins, used by `generate --remove-primers on`. See [Right-Primer Start](#right-primer-start) |
@@ -86,6 +86,12 @@ This is the platform-neutral panel definition that `generate --reference-tags` c
 Markers may differ in tag length. `generate` reads each marker's length from its `RefSequence`, so
 the file needs no length column. The `RefSequence` and `AltSequence` of one marker must have the
 same length.
+
+The two tags hold a designed indel: they match up to the indel, and the Alt tag is shifted after it.
+For an indel marker, give the first position where the tags differ in `VariantPositionInTagSequence`
+and leave `VariantRef` and `VariantAlt` empty, or give the single bases at that position. Do not
+copy the primer CSV's indel notation (for example `AAGCCCTT`/`-`) into these columns. `design`
+converts that notation and its position when it writes this file.
 
 MADCATS rejects identical Ref/Alt sequences. Curated tags may contain IUPAC codes, and the
 [evidence model](../reference/evidence-model.md#iupac-codes-and-n-bases) explains what that means

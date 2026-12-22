@@ -529,6 +529,31 @@ class MadcPipelineTests(unittest.TestCase):
             with self.assertRaisesRegex(mp.MadcError, "probe-design bracket expansion"):
                 mp.build_panel(primers, designs, 20)
 
+    def test_reference_tags_take_single_base_alleles_or_none(self):
+        # An 8-base deletion: the tags differ from position 9 on.  The primer CSV's indel notation is refused,
+        # and empty allele columns are read from the tags.
+        ref, alt = "AAAACCGTAAGCCCTTGACT", "AAAACCGTGACTTTCAGGCA"
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "tags.csv"
+            for alleles in (("AAGCCCTT", "-"), ("", "")):
+                with path.open("w", newline="") as handle:
+                    writer = csv.writer(handle)
+                    writer.writerow([
+                        "MarkerName", "LeftPrimerSequence", "RefSequence", "AltSequence",
+                        "VariantRef", "VariantAlt", "VariantPositionInTagSequence",
+                    ])
+                    writer.writerow(["m1", "AAAA", ref, alt, *alleles, 9])
+                if alleles[0]:
+                    message = (
+                        r"VariantRef and VariantAlt must be single bases \(m1: AAGCCCTT/-\)\. "
+                        "Leave them empty or give the bases at VariantPositionInTagSequence"
+                    )
+                    with self.assertRaisesRegex(mp.MadcError, message):
+                        mp.load_reference_tags(path)
+                else:
+                    locus = mp.load_reference_tags(path)[0]
+                    self.assertEqual((locus.variant_pos, locus.ref_base, locus.alt_base), (8, "A", "G"))
+
     def test_reference_tags_validation_errors(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "tags.csv"

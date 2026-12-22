@@ -296,6 +296,45 @@ class SuppliedStartTests(unittest.TestCase):
         inferred = dataclasses.replace(locus, right_primer_start=None)
         self.assertEqual(mp.right_primer_cut(inferred, locus.ref_tag, site, GAP_BAND), (TAG - LEFT - 8, None))
 
+    def test_designed_deletion_longer_than_the_indel_limit_is_cut_when_the_limit_covers_it(self):
+        # The primer starts 2 bases past the tag.  The designed deletion of 12 bases brings its first
+        # 10 bases into the Alt tag.  With an indel limit of 10 the Alt row keeps them: the start is
+        # given on the Ref tag, and nothing tells MADCATS that the Alt tag's end is not insert.  A
+        # limit that covers the deletion reads it and cuts the row at its primer.
+        rng = random.Random(33)
+        left, insert, right = dna(rng, LEFT), dna(rng, TAG - LEFT + 2), dna(rng, RIGHT)
+        parts = (left, insert, right)
+        alt_insert = insert[:TARGET] + insert[TARGET + 12 :]
+        self.assertNotEqual(insert[TARGET], alt_insert[TARGET])
+        locus = mp.Locus(
+            0, "m", left, right, insert[TARGET], alt_insert[TARGET], LEFT + TARGET,
+            tag_of(parts, insert), tag_of(parts, alt_insert), right_primer_start=LEFT + len(insert),
+        )
+        site = mp.right_primer_site(locus, None)[0]
+        self.assertEqual(locus.alt_tag[-10:], right[:10])
+        self.assertEqual(mp.right_primer_cut(locus, locus.alt_tag, site, GAP_BAND), (TAG - LEFT, None))
+        self.assertEqual(mp.right_primer_cut(locus, locus.alt_tag, site, 12), (len(alt_insert), None))
+        for limit in (GAP_BAND, 12):
+            self.assertEqual(mp.right_primer_cut(locus, locus.ref_tag, site, limit), (TAG - LEFT, None))
+
+    def test_alt_tag_with_a_second_substitution_keeps_an_insert_that_ends_like_the_primer(self):
+        # The primer starts 2 bases past the tag.  The Alt tag differs from the Ref tag at the target
+        # and at one later base, and its last 8 insert bases in the tag match the primer's first 8.
+        # Substitutions do not move the primer, so those bases are insert in the Alt row.
+        rng = random.Random(4)
+        left, right = dna(rng, LEFT), "GATTACAGCTGGAACCTG"
+        insert = dna(rng, TAG - LEFT - 8) + other_base(right[0]) + right[1:8] + dna(rng, 2)
+        alt_insert = substituted(insert, TARGET)[: TAG - LEFT - 8] + right[:8] + insert[TAG - LEFT :]
+        parts = (left, insert, right)
+        locus = mp.Locus(
+            0, "m", left, right, insert[TARGET], alt_insert[TARGET], LEFT + TARGET,
+            tag_of(parts, insert), tag_of(parts, alt_insert), right_primer_start=LEFT + len(insert),
+        )
+        self.assertEqual(mp.tag_mismatches(locus.ref_tag, locus.alt_tag), 2)
+        site = mp.right_primer_site(locus, None)[0]
+        for row in (locus.alt_tag, locus.ref_tag):
+            self.assertEqual(mp.right_primer_cut(locus, row, site, GAP_BAND), (TAG - LEFT, None))
+
     def test_start_far_past_the_tag_needs_no_long_template(self):
         locus = dataclasses.replace(self.loci[2], right_primer_start=10**15)   # a tag that holds no primer base
         site = mp.right_primer_site(locus, None)[0]
@@ -353,6 +392,17 @@ class SuppliedStartTests(unittest.TestCase):
             "no single amplicon length)",
             mp.primer_removal_notice(mixed, 30),
         )
+
+    def test_starts_past_the_tag_are_reported_as_unchecked(self):
+        # A third of the panel's tags end 2 bases before the right primer, so no tag base shows its orientation.
+        past = sum(1 for locus in self.loci if locus.right_primer_start >= TAG)
+        self.assertEqual(past, len(self.loci) // 3)
+        self.assertIn(f"starts past the tag at {past} markers,", mp.unchecked_starts_notice(self.loci))
+        one = [locus for locus in self.loci if locus.right_primer_start >= TAG][:1]
+        self.assertIn("starts past the tag at 1 marker,", mp.unchecked_starts_notice(one))
+        inside = [locus for locus in self.loci if locus.right_primer_start < TAG]
+        self.assertEqual(mp.unchecked_starts_notice(inside), "")
+        self.assertEqual(mp.unchecked_starts_notice(make_panel()[0]), "")
 
 
 class CutTests(unittest.TestCase):
@@ -454,6 +504,26 @@ class CutTests(unittest.TestCase):
         # A row with a real deletion there ends in the primer's first base, and MADCATS cuts it.
         deleted = insert[:-3] + insert[-2:]
         self.assertEqual(self.trimmed(locus, tag_of(parts, deleted, LEFT + len(insert)), site), (deleted, None))
+
+    def test_primer_bases_at_the_cut_do_not_hide_a_primer_found_earlier(self):
+        # The tag holds 2 primer bases.  The row has 12 fewer bases before the primer, more than the
+        # indel limit, and ends in 14 primer bases.  Its last 2 bases match the primer's first 2 at
+        # the design's position by chance.  The row does not read as the Ref tag there, so MADCATS
+        # cuts it at the 14 bases.
+        insert = "GGATCACAGTCTACACTGCTCACTCCAACCCCGGCCCC"
+        right = "TGAGTCCGAGGATGGGGT"
+        locus, parts, site = self.end_locus(insert, right, LEFT + len(insert) + 2)
+        short = insert[:14] + insert[26:]
+        row = tag_of(parts, short, LEFT + len(insert) + 2)
+        self.assertEqual((row[-14:], row[-2:]), (right[:14], right[:2]))
+        self.assertEqual(self.trimmed(locus, row, site), (short, None))
+        # An insert that ends like the primer's start: the Ref tag reads as primer from 5 bases
+        # before the site too.  The row reads as the Ref tag, so the cut stays at the site.
+        insert, right = "GCTTAGGCTAACCGGTTACTTAGCAGTTCAGTCACGTT", "ACGTTACGGTCTGAACTG"
+        locus, parts, site = self.end_locus(insert, right, LEFT + len(insert) + 3)
+        self.assertEqual(locus.ref_tag[-8:], right[:8])
+        for row in (locus.ref_tag, locus.alt_tag, substituted(locus.ref_tag, LEFT + 20)):
+            self.assertEqual(self.trimmed(locus, row, site), (row[LEFT:-3], None))
 
     def test_short_product_is_found_without_a_site(self):
         locus = self.loci[0]

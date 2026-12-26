@@ -1,8 +1,8 @@
 # Quick Start
 
 This guide walks through a DArTag project from raw FASTQ files to a MADC table. Other platforms add
-one or two preprocessing steps before `generate` (see [Choosing a Workflow](workflows.md)), and
-every workflow finishes with `generate`.
+one or two preprocessing steps before `generate` (see [Choosing a Workflow](workflows.md)). All
+FASTQ-to-MADC workflows use `generate` to produce the final count table.
 
 ## What You Need
 

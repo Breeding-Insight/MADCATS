@@ -1,6 +1,7 @@
 # Command Overview
 
-MADCATS commands define the panel, adapt reads, count alleles, filter paralogs and check the result.
+MADCATS commands define the panel, adapt reads, count alleles, filter paralogs, check the result
+and call genotypes.
 
 ## Command Structure
 
@@ -43,7 +44,7 @@ Each produces the reference-tag CSV that `generate` consumes.
 
 | Command | Description | Primary Use |
 |---------|-------------|-------------|
-| [`generate`](generate.md) | Build the MADC count table | Every workflow ends here |
+| [`generate`](generate.md) | Generate the MADC read count table from FASTQ files | Every FASTQ-to-MADC workflow |
 | [`validate`](validate.md) | Compare a generated MADC with a reference MADC | Checking against a vendor delivery |
 
 ### Cleaning Command (Optional, Experimental)
@@ -51,6 +52,12 @@ Each produces the reference-tag CSV that `generate` consumes.
 | Command | Description | Primary Use |
 |---------|-------------|-------------|
 | [`filter-paralogs`](filter-paralogs.md) | Drop or flag haplotypes that a reference genome places at another locus (experimental, requires `pip install 'madcats[genome]'`) | Panels where co-amplified paralogs inflate heterozygosity, supporting MADCATS, vendor, and HapApp fixed-ID MADCs |
+
+### Genotyping Command (Optional, Experimental)
+
+| Command | Description | Primary Use |
+|---------|-------------|-------------|
+| [`call`](call.md) | Call genotypes from a MADC and write them as VCFs (experimental, requires `pip install 'madcats[call]'`) | Diploid and polyploid genotypes from MADCATS, vendor, and HapApp fixed-ID MADCs |
 
 ## Typical Workflows
 
@@ -67,6 +74,12 @@ madcats validate --generated MADC.csv --expected vendor_MADC.csv --report valida
 ```bash
 madcats generate --fastq-dir fastqs/ --reference-tags tags.csv --min-identity 0.95 --output MADC.csv
 madcats filter-paralogs --madc MADC.csv --genome genome.fa --genome-index genome.sr.mmi --output MADC_filtered.csv
+```
+
+### Genotypes from a MADC (optional)
+
+```bash
+madcats call --madc MADC.csv --output-prefix calls --ploidy 4
 ```
 
 ### AgriSeq

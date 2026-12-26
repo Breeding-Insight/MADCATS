@@ -3,6 +3,7 @@
 `madcats.py` holds the read-processing pipeline and uses only the Python standard library.
 `madcats_paralogs.py` holds `filter-paralogs`, which needs the optional `mappy` aligner.
 It imports that dependency when the command runs (`pip install 'madcats[genome]'`).
+`madcats_call.py` holds `call`, which needs NumPy (`pip install 'madcats[call]'`).
 There is nothing to compile, and the same files run as a script
 (`python3 madcats.py`), as the installed `madcats` command, or frozen into a standalone binary.
 
@@ -12,6 +13,7 @@ There is nothing to compile, and the same files run as a script
 |------|----------|
 | `madcats.py` | Read processing, count-table generation and the main command line |
 | `madcats_paralogs.py` | `filter-paralogs`, with genome alignment, marker placement, labels and the table filter |
+| `madcats_call.py` | `call`, with the genotype model, the values learned from the table and the VCF writer |
 | `tests/` | Unit and end-to-end tests (`unittest`) |
 | `scripts/` | Diagnostic and conversion scripts (e.g. `madc_to_reference_tags.py`, `validate_inferred_design.py`) |
 | `docs/` | This documentation (mdBook), plus `DEVELOPMENT.md`, the long-form development record |

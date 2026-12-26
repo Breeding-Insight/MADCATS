@@ -133,8 +133,8 @@ right primer.
   `generate` located their right primer (and if not, why), and the rows merged, cut at their right
   primer, or keeping it
 
-`normalize-reads`, `infer-design`, `window-scan` and `filter-paralogs` write their own QC JSONs. See
-each command's page.
+`normalize-reads`, `infer-design`, `window-scan`, `filter-paralogs` and `call` write their own QC
+JSONs. See each command's page.
 
 ## Genome Labels (filter-paralogs)
 
@@ -148,6 +148,16 @@ third statistics column, keeping the 16-column layout:
 
 It also writes `OUTPUT.genome_labels.csv`, with one line per input row (dropped rows included),
 and `OUTPUT.genome_markers.csv`, with where it placed each marker. The command page describes both.
+
+## Genotype VCFs (call)
+
+[`madcats call`](../commands/call.md) writes genotypes from any MADC as VCF 4.3 files: target
+variants (`PREFIX.targets.vcf`), target variants and additional SNPs within each tag
+(`PREFIX.all.vcf`), and microhaplotypes (`PREFIX.haplotypes.vcf`, with
+`PREFIX.haplotypes.alleles.csv`). By default,
+`CHROM` is the marker and `POS` is a position on its Ref tag. The command page describes the
+[header lines](../commands/call.md#vcf-header), the [INFO fields](../commands/call.md#info-fields)
+and the [FORMAT fields](../commands/call.md#format-fields).
 
 ## Vendor-Style Preamble (HapApp)
 

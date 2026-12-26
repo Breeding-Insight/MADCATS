@@ -28,6 +28,7 @@ The name also reflects the tool's origins as a FASTQ-to-MADC workflow, where MAD
 | [`madcats generate`](commands/generate.md) | Generate the MADC count table |
 | [`madcats validate`](commands/validate.md) | Compare a generated MADC against a reference MADC |
 | [`madcats filter-paralogs`](commands/filter-paralogs.md) | Drop or flag MADC rows that a reference genome places at another locus (experimental, requires `mappy`) |
+| [`madcats call`](commands/call.md) | Call genotypes from a MADC and write them as VCFs (experimental, requires NumPy) |
 
 ## Key Features
 

@@ -11,8 +11,8 @@ madcats generate --fastq-dir <DIR> --primers <FILE> --probe-design <FILE> --outp
 
 ## Description
 
-Every MADCATS workflow finishes with `generate`. It runs in seven sequential stages matching the
-option groups below:
+`generate` produces the MADC count table used by downstream filtering, validation, and genotype
+calling commands. It runs in seven sequential stages matching the option groups below:
 
 1. Load the panel definition from a reference-tag CSV (or construct it from DArT primer and
    probe-design files) and discover one FASTQ file per sample.

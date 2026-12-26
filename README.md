@@ -18,7 +18,8 @@ microhaplotypes directly from the reads.
 `madcats` produces a raw MADC table. Downstream workflows typically pass this table through HapApp,
 which assigns fixed allele IDs to support cross-project microhaplotype databases. For SNP-based
 genotyping pipelines, the HapApp output can then be converted to a VCF and genotyped with
-[BIGr and updog](https://softwarehub.breedinginsight.org/learn/madc-to-vcf.html).
+[BIGr and updog](https://softwarehub.breedinginsight.org/learn/madc-to-vcf.html). The experimental
+`madcats call` command can also call genotypes directly from a MADC and write VCFs.
 
 MADCATS works with targeted genotyping data from amplicon and capture panels. At minimum, it requires each marker's target variant and flanking
 sequence, or a pre-built reference-tag CSV. For primer-anchored assays, the panel design defines the fixed window that MADCATS counts. When reads do
@@ -48,6 +49,9 @@ option, and each run writes a QC JSON file recording its parameters and per-samp
 - Includes an optional genome-based paralog filter (`madcats filter-paralogs`, experimental, requires
   `pip install 'madcats[genome]'`) for panels where co-amplified paralogs inflate
   heterozygosity. It works on MADCATS, vendor, and HapApp fixed-allele-ID MADCs.
+- Includes an optional genotype caller (`madcats call`, experimental, requires
+  `pip install 'madcats[call]'`) that calls diploid and polyploid genotypes from a MADC and writes
+  target, all-site, and microhaplotype VCFs.
 - Processes samples in parallel and caches per-sample assignment results for fast reruns.
 
 ## Installation
@@ -62,8 +66,8 @@ madcats --help
 Each [release](https://github.com/Breeding-Insight/MADCATS/releases) also has standalone executables
 for Linux and macOS that need no Python. See
 [Installation](https://madcats.readthedocs.io/en/latest/getting-started/installation.html) for
-those, for `pipx`, for running from a clone, and for the optional aligner that `filter-paralogs`
-needs.
+those, for `pipx`, for running from a clone, and for the optional dependencies that
+`filter-paralogs` and `call` need.
 
 ## Quick Start
 
@@ -121,9 +125,11 @@ documents the design rationale and version-by-version benchmarks behind each def
 | `madcats generate` | Generate the MADC count table |
 | `madcats validate` | Compare a generated MADC against a reference MADC |
 | `madcats filter-paralogs` | Drop or flag MADC rows that a reference genome places at another locus (experimental, requires `mappy`) |
+| `madcats call` | Call genotypes from a MADC and write them as VCFs (experimental, requires NumPy) |
 
 Run `madcats <command> --help` for full options. `filter-paralogs` is new in 0.14.0 and is marked
-experimental, so its options, defaults, and outputs may change in future releases.
+experimental, so its options, defaults, and outputs may change in future releases. `call` is new in
+0.16.0 and is also marked experimental, so its options, defaults, and VCF field names may change.
 
 ## Input and Output
 
@@ -135,6 +141,10 @@ sidecar CSV listing each row's variants. See
 [Output Formats](https://madcats.readthedocs.io/en/latest/reference/output-formats.html). Breeding
 Insight's [MADC file format overview](https://softwarehub.breedinginsight.org/learn/what-is-a-madc-file.html)
 describes the table's columns.
+
+`call` takes a MADC and writes VCF 4.3 files and a QC JSON file. See
+[madcats call](https://madcats.readthedocs.io/en/latest/commands/call.html) for the record types
+and the INFO and FORMAT fields.
 
 ## Validation
 

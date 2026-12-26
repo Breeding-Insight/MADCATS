@@ -185,7 +185,7 @@ from typing import (
 # ============================================================================
 
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 
 # Increment only when the serialized per-sample cache or raw-read processing
 # changes. Output-row filtering does not invalidate reusable FASTQ counts.
@@ -8353,7 +8353,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  3. count                        generate\n"
             "  4. filter paralogs (optional)   filter-paralogs (experimental, requires mappy)\n"
             "  5. check (optional)             validate\n"
-            "  6. genotype (optional)          call, from the MADC to VCFs\n"
+            "  6. genotype (optional)          call, from the MADC to VCFs (experimental, requires NumPy)\n"
             "\n"
             "Run 'madcats <command> --help' for a command's options.\n"
             "Documentation: https://madcats.readthedocs.io"

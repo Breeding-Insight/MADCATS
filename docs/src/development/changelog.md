@@ -3,6 +3,29 @@
 Notable changes by version. Measurements behind each change are in the
 [development record](https://github.com/Breeding-Insight/MADCATS/blob/main/docs/DEVELOPMENT.md) on GitHub.
 
+## 0.16.0
+
+- **New optional, experimental command `call` (`madcats_call.py`).** Calls diploid and polyploid
+  genotypes from a MADC and writes VCF 4.3 files. It accepts MADCs from `generate` and
+  `filter-paralogs`, vendor DArT MADCs, and HapApp fixed-allele-ID MADCs. `--vcf` selects target
+  variants, target variants plus additional SNPs within each tag, or microhaplotypes. Requires
+  NumPy (`pip install 'madcats[call]'`), imported only when running this command so core MADCATS
+  remains dependency-free. Marked experimental in 0.16.0, so its options, defaults, and VCF field
+  names may change. See [madcats call](../commands/call.md).
+- **Genotype model.** Ploidy is the only value the user supplies (`--ploidy`, `--ploidy-file`), and
+  it can differ among samples. `call` estimates the overdispersion, background rate, allelic bias,
+  and inbreeding from the MADC, and it can estimate a sample's allele frequencies from its most
+  similar samples (`--no-neighbors` turns this off).
+- **VCF fields.** Each sample receives its most probable genotype (`GT`) with `GQ`, `MPP`, the
+  posterior mean dosage (`DS`), and an outlier probability (`OP`). INFO reports `AC`, `AN`, `AD`,
+  `DP`, a dosage-based `AF`, `PMC`, and `F`, plus `BIAS`, `EP`, and `EPQ` for biallelic target and
+  all-site records. By default, no sample with reads is filtered (`--min-dp 1`, `--min-gq 0`). See
+  [INFO Fields](../commands/call.md#info-fields) and
+  [FORMAT Fields](../commands/call.md#format-fields).
+- **Genome coordinates.** `call --genome-positions` writes records on the forward strand of the
+  genome from each marker's chromosome, target position, and strand. Without it, `CHROM` is the
+  marker and `POS` is a position in the Ref tag.
+
 ## 0.15.0
 
 - **Adapter rows.** `generate --adapter SEQUENCE` lists the rows that contain the sequence that

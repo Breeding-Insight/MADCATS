@@ -3437,14 +3437,18 @@ def run_call(args: argparse.Namespace) -> int:
 def add_call_command(subparsers) -> None:
     calling = subparsers.add_parser(
         "call",
-        help="call genotypes from a MADC and write target, all-variant or haplotype VCFs",
+        help=(
+            "call genotypes from a MADC and write target, all-variant or haplotype VCFs (experimental, "
+            "requires NumPy)"
+        ),
         description=(
             "Estimate each sample's genotype from the read counts in a MADC and write one VCF for each record "
             "type chosen with --vcf. Ploidy can differ between samples and is the only value the model needs "
             "from the user. The command learns the overdispersion, the background rate, the allelic bias, the "
             "inbreeding and each sample's most similar samples from the table. By default, coordinates are "
             "marker-local: CHROM is the marker and POS is a position on its Ref tag. With --genome-positions, "
-            "the command writes genome coordinates."
+            "the command writes genome coordinates. Experimental in 0.16.0. Requires NumPy: "
+            "pip install 'madcats[call]'."
         ),
     )
 

@@ -2288,17 +2288,15 @@ Design:
   sets each sample's frequencies from its neighbors, and fits F again.
   `--no-neighbors` turns this off. At ploidy 1 there is no F: a haploid's
   F is fixed at 0 and left out of the VCF.
-- **Flags.** Two-allele records carry the
-  effective ploidy (EP, with quality EPQ) and Hind/He (HH, Clark et al.
-  2022). EP is the ploidy, among those that divide the samples' ploidy,
-  under which the reads are most probable. The command reports these values
-  and does not filter on them.
+- **Effective ploidy.** Two-allele records carry the effective ploidy (EP,
+  with quality EPQ). EP is the ploidy, among those that divide the samples'
+  ploidy, under which the reads are most probable. The command reports it
+  and does not filter on it.
 - **VCF fields.** FORMAT has GT, AD, DP, XD, GQ, MPP, OP and DS, plus GP and
   PL for two-allele records. GQ, MPP, DS and GP assume the sample is not an
   outlier, the same convention as updog's `maxpostprob` and `prob_outlier`. INFO has
-  NS, NOUT (samples with OP above 0.5), AF, PMC and F, plus BIAS, EP, EPQ
-  and HH for two-allele records. The names OP, NOUT, F, EP, EPQ and HH may
-  change.
+  NS, NOUT (samples with OP above 0.5), AF, PMC and F, plus BIAS, EP and EPQ
+  for two-allele records. The names OP, NOUT, F, EP and EPQ may change.
 - **Filters.** A genotype is written as missing below `--min-dp` or
   `--min-gq`, or above `--max-other-fraction`. `--max-outlier-probability`
   is off by default. The other values of a filtered genotype are kept.
@@ -2359,7 +2357,6 @@ Methods:
   allele frequencies (Money et al. 2015), with the number of neighbors
   chosen by cross-validation. Indel left-alignment (Tan et al. 2015).
 - **From one paper.** The form of the allelic bias (Gerard et al. 2018).
-  Hind/He (Clark et al. 2022).
 - **New in MADCATS.** The sum over genotypes by convolution. The scale of
   negative F. A number of neighbors for each sample. Normal distributions
   for the log-bias and F across markers. Ploidies compared by the evidence
@@ -2376,7 +2373,7 @@ updog and polyRAD are named where they use the same method, so that a user
 of those tools can relate the two. The docstring of `madcats_call.py` gives
 the full references.
 
-Tests (`tests/test_call.py`, 106 tests):
+Tests (`tests/test_call.py`, 105 tests):
 
 - **Against updog 2.1.7.** updog has the same two-allele read model and two
   of the same priors, so its numbers are an independent check.
@@ -2577,7 +2574,7 @@ was built.
 |---|---|---|
 | Stray reads drawn from the other samples (cross-contamination, index hopping; Jun et al. 2012) | 3, 10 and 30 stray reads per 1,000 added to diploid and tetraploid tables at 12 and 60 reads | With 3 and with 10 per 1,000, three of four tables scored 0 to 0.35 points below the table without them and one scored 0.8 above, which is the difference between two simulated tables. 30 per 1,000 cost 0.1 to 2.2 points. The learned background rate rose to take them up (0.002 to 0.003, 0.005 and 0.01). Homozygotes in three real tables had 1.6 to 2.8 such reads per 1,000. |
 | An overdispersion for each sample (van de Geijn et al. 2015; Delomas et al. 2021) | Samples simulated with overdispersion from 18 to 262 (5th to 95th percentile, the spread seen in the diploid panel), called in four classes with the table's value and with each class's own | Own values gained 0 points in diploids, 0.1 in tetraploids at 12 reads and 0.3 at 60 reads |
-| A flag for an allele the assay does not capture (Cooke et al. 2016) | 50 of 200 tetraploid markers given a null allele at frequency 0.15 | Samples with every copy captured were called as well as at ordinary markers. No existing flag marks the null markers: effective ploidy differed at 2 of 50 at 15 reads and at none at 60, no sample was an outlier, and the median Hind/He fell from 0.74 to 0.68. |
+| A flag for an allele the assay does not capture (Cooke et al. 2016) | 50 of 200 tetraploid markers given a null allele at frequency 0.15 | Samples with every copy captured were called as well as at ordinary markers. No existing flag marks the null markers: effective ploidy differed at 2 of 50 at 15 reads and at none at 60, and no sample was an outlier. |
 | A check of each sample's stated ploidy (Delomas et al. 2021) | 20 of 180 samples given another ploidy than stated (3x and 4x among diploids, 2x and 6x among tetraploids); each sample's reads over 300 markers scored at each ploidy with the fitted frequencies and bias | Every sample was given its true ploidy at 15 and at 60 reads. The closest case was hexaploids among tetraploids at 15 reads. |
 | A separate prior for allopolyploid markers | The prior told each marker's true pattern, against the one prior with F | 1.1 points at 12 reads, 0.6 at 40 |
 
@@ -2873,10 +2870,6 @@ part each one is used for):
 - Balding DJ, Nichols RA (1995) A method for quantifying differentiation
   between populations at multi-allelic loci and its implications for
   investigating identity and paternity. Genetica 96:3-12.
-- Clark LV, Mays W, Lipka AE, Sacks EJ (2022) A population-level statistic
-  for assessing Mendelian behavior of genotyping-by-sequencing data from
-  highly duplicated genomes. BMC Bioinformatics 23:101.
-  <https://doi.org/10.1186/s12859-022-04635-9>
 - Dempster AP, Laird NM, Rubin DB (1977) Maximum likelihood from incomplete
   data via the EM algorithm. J R Stat Soc B 39:1-38.
 - Eggenberger F, Polya G (1923) Uber die Statistik verketteter Vorgange.

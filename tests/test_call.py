@@ -663,13 +663,6 @@ class FlagTests(unittest.TestCase):
         self.assertEqual(call.effective_ploidy(as_tetraploid, [4] * 60, table).ploidy, 4)
         self.assertIsNone(call.effective_ploidy(as_tetraploid[:5], [3] * 5, table))
 
-    def test_hind_he(self):
-        # Heterozygotes with the reads split evenly: two reads of one sample differ half the time.
-        self.assertAlmostEqual(call.hind_he([[50, 50]] * 10), (1 - 2 * 50 * 49 / (100 * 99)) / 0.5, places=9)
-        self.assertEqual(call.hind_he([[40, 0], [0, 40]] * 5), 0.0)
-        self.assertIsNone(call.hind_he([[0, 0], [0, 0]]))
-        self.assertIsNone(call.hind_he([[30, 0], [25, 0]]))   # one allele: nothing to compare
-
 
 # ---------------------------------------------------------------------------
 # The command
@@ -1340,7 +1333,7 @@ class HaplotypeVcfTests(CommandTestCase):
         self.assertTrue(all(any(f"ID={key}," in line for line in header) for key in ("GQ", "MPP", "OP", "PMC")))
         self.assertIn("PMC=", first["INFO"])
         # A list of every genotype (GP, PL) and the two-allele flags are not.
-        self.assertFalse(any(f"ID={key}," in line for line in header for key in ("GP", "PL", "BIAS", "EP", "HH")))
+        self.assertFalse(any(f"ID={key}," in line for line in header for key in ("GP", "PL", "BIAS", "EP")))
         # One allele leaves one genotype: nothing was estimated, so there is no PMC or OP.
         self.assertNotIn("PMC=", second["INFO"])
         self.assertEqual([(sample["MPP"], sample["OP"]) for sample in second["samples"]], [("1", ".")] * 3)
@@ -1765,7 +1758,6 @@ class LearnedTableTests(CommandTestCase):
             values = dict(item.split("=") for item in record["INFO"].split(";") if "=" in item)
             self.assertEqual(values["EP"], "4")      # simulated as tetraploids, so no marker behaves as a diploid
             self.assertGreater(int(values["EPQ"]), 0)
-            self.assertLess(abs(float(values["HH"]) - 0.75), 0.2)   # (ploidy - 1) / ploidy at random mating
             self.assertEqual(values["NOUT"], "0")
 
     def test_what_is_learned_does_not_depend_on_the_order_of_the_markers(self):

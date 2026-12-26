@@ -92,14 +92,12 @@ across markers.
     Counting it as 0, 1 or 2 neighbors changed accuracy by 0.2 points at
     most.  ``NEIGHBOR_COUNTS`` are the numbers a sample may choose from.
 
-Flags.  ``effective_ploidy`` calls a two-allele marker at each even ploidy
+Effective ploidy.  ``effective_ploidy`` calls a two-allele marker at each even ploidy
 that divides the samples' ploidy and reports the one under which its reads
 are most probable.  A tag that reads one subgenome of an allopolyploid
 behaves as a marker of lower ploidy.  polyRAD chooses among
 ``possiblePloidies`` per locus in the same spirit (Clark LV, Lipka AE, Sacks
-EJ (2019) G3 9(3):663-673, doi:10.1534/g3.118.200913).  ``hind_he`` is the
-statistic of Clark LV, Mays W, Lipka AE, Sacks EJ (2022) BMC Bioinformatics
-23:101, doi:10.1186/s12859-022-04635-9.
+EJ (2019) G3 9(3):663-673, doi:10.1534/g3.118.200913).
 
 Everything that is done once per sample is done on numpy arrays with one row
 per sample, a block of samples of one ploidy at a time.  The sums over
@@ -132,14 +130,15 @@ is the posterior mean number of copies of each alternate allele, and OP is
 the probability that the sample's reads at the record fit no genotype at all.
 Records with two alleles also carry GP and PL.  INFO carries the fitted
 allele frequencies (AF), the inbreeding F and the number of probable outliers
-(NOUT), and for target and other two-allele records the allelic bias (BIAS),
-the effective ploidy (EP, EPQ) and Hind/He (HH).
+(NOUT), and for target and other two-allele records the allelic bias (BIAS)
+and the effective ploidy (EP, EPQ).
 
 Reading map: input (``madc_layout``, ``markers_in_file_order``,
 ``read_ploidy_table``, ``read_genome_positions``); what each VCF type counts
 (``resolve_target``, ``RowReading``, ``genome_frame``); the model of one
 marker (``call_marker``); values learned from the table
-(``learn_table_model``); neighbors (``find_neighbors``); flags; pass 1
+(``learn_table_model``); neighbors (``find_neighbors``); the effective
+ploidy (``effective_ploidy``); pass 1
 (``scan_table``, ``learn_table``); VCF records (``process_marker``,
 ``format_record``, ``vcf_header``); the command line (``run_call``,
 ``add_call_command``).
@@ -2266,7 +2265,7 @@ def call_marker_with_neighbors(
 
 
 # ---------------------------------------------------------------------------
-# Flags for markers that do not behave as the samples' ploidy says
+# A flag for markers that do not behave as the samples' ploidy says
 # ---------------------------------------------------------------------------
 
 # EPQ is reported on the phred scale and capped here.
@@ -2345,37 +2344,6 @@ def effective_ploidy(
         return EffectivePloidy(ranked[0], 0, log_evidence)
     margin = log_evidence[ranked[0]] - log_evidence[ranked[1]]
     return EffectivePloidy(ranked[0], min(HIGHEST_QUALITY, int(round(10 * margin / math.log(10)))), log_evidence)
-
-
-def hind_he(depths: Depths) -> Optional[float]:
-    """Hind/He of one marker (Clark et al. 2022), averaged over the samples with at least two reads.
-
-    Hind is the probability that two reads drawn without replacement from one
-    sample are of different alleles.  He is the same probability for two
-    reads from different samples, from the mean read share of each allele.
-    For a marker that follows Mendel the expected ratio is
-    (ploidy - 1) / ploidy x (1 - F); two loci read as one push it higher,
-    and so does a tag that reads both subgenomes of an allopolyploid, which
-    this statistic cannot tell from paralogs.
-    """
-    allele_count = len(depths[0])
-    with_reads = [sample for sample in depths if sum(sample) > 0]
-    if not with_reads:
-        return None
-    mean_share = [
-        sum(sample[allele] / sum(sample) for sample in with_reads) / len(with_reads) for allele in range(allele_count)
-    ]
-    expected = 1.0 - sum(share**2 for share in mean_share)
-    if expected <= 0.0:
-        return None
-    ratios = []
-    for sample in depths:
-        total = sum(sample)
-        if total < 2:
-            continue
-        within = 1.0 - sum(depth * (depth - 1) for depth in sample) / (total * (total - 1))
-        ratios.append(within / expected)
-    return sum(ratios) / len(ratios) if ratios else None
 
 
 # ---------------------------------------------------------------------------
@@ -2648,7 +2616,7 @@ def format_record(
 
     INFO carries the number of probable outliers (NOUT), the fitted allele
     frequencies (AF), the inbreeding F and, with ``two_allele_model``, the
-    allelic bias (BIAS), the effective ploidy (EP, EPQ) and Hind/He (HH).
+    allelic bias (BIAS) and the effective ploidy (EP, EPQ).
     The effective ploidy is found without neighbors.
     """
     learned = _LEARNED
@@ -2745,9 +2713,6 @@ def format_record(
         effective = effective_ploidy(depths, ploidies, learned.model, call_at_own_ploidy=without_neighbors)
         if effective is not None and len(effective.log_evidence) > 1:  # a diploid has nothing to compare
             info += [f"EP={effective.ploidy}", f"EPQ={effective.quality}"]
-        ratio = hind_he(depths.tolist())
-        if ratio is not None:
-            info.append("HH=" + _decimal(ratio, 3))
     format_keys = ["GT", "AD", "DP"] + (["XD"] if excluded_depths is not None else []) + value_keys
     line = "\t".join(
         [chromosome, str(position), record_id, alleles[0], ",".join(alleles[1:]) or ".", ".", ".", ";".join(info),
@@ -3092,8 +3057,6 @@ def vcf_header(
             'sample\'s own ploidy (two-allele records)">',
             '##INFO=<ID=EPQ,Number=1,Type=Integer,Description="Phred-scaled support for EP over the next best '
             'ploidy">',
-            '##INFO=<ID=HH,Number=1,Type=Float,Description="Hind/He (Clark et al. 2022): expected near '
-            '(ploidy - 1) / ploidy x (1 - F); higher where two loci are read as one (two-allele records)">',
         ]
     lines += [
         '##FORMAT=<ID=GT,Number=1,Type=String,Description="Most probable genotype; allele copies are unphased">',

@@ -2327,17 +2327,36 @@ Design:
 - **VCF fields.** FORMAT has GT, AD, DP, GQ, MPP, OP and DS. Target and
   all-site records also have XD, and two-allele records have GP and PL. GQ,
   MPP, DS and GP assume that the sample is not an outlier, and OP reports
-  the outlier probability separately. INFO has NS, NOUT (samples with OP
-  above 0.5), AF, PMC and F, plus BIAS, EP and EPQ for two-allele records.
-  Many samples with OP above 0.5 at one record point to a problem with the
-  record, for example alleles that are not read equally or more alleles
-  than the ploidy allows. AF is the frequency fitted in the genotype prior.
-  Below F = 0 the mean share of copies can differ from it. When samples use
-  neighbors, each sample has its own prior frequencies, and AF is the mean
-  expected share of copies over the samples. In a table of mixed ploidy, EP
-  is stated for a sample of the highest ploidy. The header descriptions say
+  the outlier probability separately. INFO has NS, AC, AN, AD, DP, NOUT
+  (samples with OP above 0.5), AF, PMC and F, plus BIAS, EP and EPQ for
+  two-allele records. Many samples with OP above 0.5 at one record point to
+  a problem with the record, for example alleles that are not read equally
+  or more alleles than the ploidy allows. In a table of mixed ploidy, EP is
+  stated for a sample of the highest ploidy. The header descriptions say
   what each value is, and this record holds the advice on how to use them.
   The names OP, NOUT, F, EP and EPQ may change.
+- **Allele counts and frequencies.** INFO describes a record's alleles in
+  three ways. AD and DP are the reads of all samples. AC and AN are the
+  allele copies in the called genotypes, so they change with the filters. AF
+  is the sum of DS divided by the sum of ploidies, both taken over the
+  samples with reads. A user can compute AF from the sample columns, and
+  neither the filters nor the neighbors change how it is computed. A sample
+  whose genotype a filter withheld still counts in AF. So does a probable
+  outlier, because DS assumes that the sample is not an outlier, and NOUT
+  says how many such samples a record has. AF is not the frequency in the
+  genotype prior. The command fits that frequency together with F and BIAS,
+  keeps it at or above the frequency of half an allele copy, weights each
+  sample by 1 - OP, and does not write it. With neighbors, each sample has
+  its own prior frequency. At low depth, AF and AC / AN differ, because a
+  genotype with one or two reads is often the most probable one under the
+  prior (74 to 86% of them in the thinned pecan and alfalfa tables), and DS
+  keeps the other genotypes' probabilities (see "Allele frequencies in
+  INFO"). DS also keeps some of the prior. At F = 0, a sample of ploidy P
+  whose only read is of the reference allele has an expected alternate share
+  close to (P - 1) / P of its prior frequency. A record where only a few
+  samples have reads can therefore have an AF above 0.05 with no read of the
+  alternate allele. AC, AD and DP identify such a record, and the command
+  does not set its AF to 0.
 - **Filters.** By default the command filters no sample with reads.
   `--min-dp` is 1 and `--min-gq` is 0, so every sample with reads gets its
   most probable genotype, whatever its probability, and MPP and GQ give
@@ -2412,7 +2431,7 @@ Limits of `--genome-positions`:
 - Record IDs keep the tag position (`CloneID_20`), and the haplotype allele
   table keeps the MADC sequences.
 
-Tests (`tests/test_call.py`, 111 tests):
+Tests (`tests/test_call.py`, 113 tests):
 
 - **Against updog 2.1.7.** updog has the same two-allele read model and two
   of the same priors, so its numbers are an independent check.
@@ -2439,11 +2458,13 @@ Tests (`tests/test_call.py`, 111 tests):
   markers of the list, and their numbers are judged on its first and second
   half. A table of two samples gets the default model
   however many markers it has. With the default filters every sample with
-  reads gets a genotype. F keeps its default at markers where the
-  samples it is learned from show one allele. This holds when another
-  sample has a single read of the other allele or is a haploid that carries
-  it. One heterozygote, or one homozygote of the other allele, is enough to
-  learn F.
+  reads gets a genotype. AF equals the sum of DS divided by the sum of
+  ploidies at ploidies 2, 4 and 6 and in a table of mixed ploidy. AC and AN
+  follow the filters, and AF, AD and DP do not. F keeps its default at
+  markers where the samples it is learned from show one allele. This holds
+  when another sample has a single read of the other allele or is a haploid
+  that carries it. One heterozygote, or one homozygote of the other allele,
+  is enough to learn F.
 - **Genome coordinates.** The tests cut markers from a simulated genome.
   Each record's REF must equal the genome at POS, and applying ALT must
   give the Alt haplotype. The tests check this for SNPs and indels on both
@@ -2584,6 +2605,41 @@ without neighbors. With every other marker in each half of the neighbor
 search, one removed marker changed the number of neighbors of 126 to 192
 samples, and 0.03 to 0.04% of the pecan genotypes and 0.25 to 0.33% of the
 alfalfa genotypes with neighbors at full depth.
+
+*Allele frequencies in INFO.* We compared AF (the sum of DS divided by the
+sum of ploidies), the same sum with each sample weighted by 1 - OP, and AC /
+AN on the alfalfa and pecan MADCs, at full depth and thinned to 7.6 and 3.8
+reads. Markers at or above a minor allele frequency of 0.01, 0.05 and 0.10:
+
+| Table | AF | Weighted by 1 - OP | AC / AN |
+|---|---:|---:|---:|
+| Alfalfa, full depth | 2,670 / 2,376 / 2,228 | 2,668 / 2,373 / 2,226 | 2,666 / 2,372 / 2,218 |
+| Alfalfa, thinned | 2,641 / 2,322 / 2,155 | 2,638 / 2,322 / 2,153 | 2,585 / 2,216 / 1,982 |
+| Pecan, full depth | 2,921 / 2,090 / 1,731 | 2,913 / 2,088 / 1,727 | 2,918 / 2,086 / 1,729 |
+| Pecan, thinned | 2,840 / 1,971 / 1,654 | 2,834 / 1,969 / 1,654 | 2,784 / 1,868 / 1,578 |
+
+The weights changed a count by 8 markers at most, so AF is not weighted. At
+full depth, AF and AC / AN differ by a median of 0.0006 in alfalfa and
+0.0002 in pecan. In the thinned tables, AC / AN passes fewer markers. To see
+what each of them does at low depth, we compared the thinned values with the
+full-depth AF of the same marker, for the 2,711 alfalfa and 2,830 pecan
+markers with reads in half the samples or more at both depths:
+
+| | Alfalfa, AF | Alfalfa, AC / AN | Pecan, AF | Pecan, AC / AN |
+|---|---:|---:|---:|---:|
+| Mean thinned minor allele frequency minus full-depth | -0.005 | -0.025 | -0.003 | -0.019 |
+| Mean absolute difference from the full-depth AF | 0.041 | 0.047 | 0.020 | 0.028 |
+| Markers at or above 0.10 at full depth | 2,084 | 2,084 | 1,595 | 1,595 |
+| Of these, at or above 0.10 when thinned | 2,007 | 1,867 | 1,524 | 1,467 |
+| Below 0.10 at full depth, at or above it when thinned | 18 | 3 | 14 | 9 |
+
+In these two tables, AC / AN gives a lower minor allele frequency at low
+depth than AF does, and it is further from the full-depth value. AF keeps
+more of the markers that pass at full depth and also passes more of the
+markers that do not. The full-depth table is the reference here, and it is
+not a known truth. Markers without a read of the alternate allele in any
+sample had an AF above 0.05 at 0 to 2 markers per table, and each of these
+markers had 1 to 4 samples with reads.
 
 *Genome coordinates on a real MADC.* 564 samples by 380 markers, with
 positions taken from the CloneIDs and made-up strands. All 374 placed
@@ -2823,6 +2879,11 @@ Known limits:
   cells with neighbors and in 33 to 35% without. A check that needs
   independent calls, such as replicate concordance or parentage, can use a
   depth filter or `--no-neighbors`.
+- Some tools count two alleles for each genotype. For a polyploid record,
+  `vcf-validator` of VCFtools 0.1.17 and the `fill-tags` plugin of bcftools
+  1.22 report an AC and AN that differ from the values the command writes.
+  bcftools itself counts every allele copy when it subsets samples (`view
+  -s`), and its counts equal the command's.
 - Below F = 0 a fit can stop at a frequency that is not the best one, when
   the fit gets worse on the way to the better frequency. A constructed
   marker shows this (24 tetraploids at 100 REF reads and six at 50:50, F
@@ -2931,7 +2992,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 367 unit and end-to-end tests across ten files:
+The suite contains 369 unit and end-to-end tests across ten files:
 
 - `test_madcats.py` (93): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (28), `test_read_continuation.py` (27), and `test_reading_ties.py` (16):
@@ -2941,7 +3002,7 @@ The suite contains 367 unit and end-to-end tests across ten files:
   real `mappy` aligner are skipped when `mappy` is not installed)
 - `test_tiled_markers.py` (6): tiled markers across `generate`, `filter-paralogs`, and `call`
   (1 `mappy` test is skipped when `mappy` is not installed)
-- `test_call.py` (111): the genotype caller `call`: its model against updog's numbers, against
+- `test_call.py` (113): the genotype caller `call`: its model against updog's numbers, against
   listings of every genotype and against stored calls, then the command. The file is skipped
   when numpy is not installed, and so are the eight tests in other files that run `call`
 - `test_example.py` (5): bundled `examples/madcats-demo` project against simulated truth

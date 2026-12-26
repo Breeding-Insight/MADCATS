@@ -131,10 +131,11 @@ Every sample with reads gets its most probable genotype at its own ploidy
 (GT).  GQ and MPP say how probable it is that the whole genotype is right, DS
 is the posterior mean number of copies of each alternate allele, and OP is
 the probability that the sample's reads at the record fit no genotype at all.
-Records with two alleles also carry GP and PL.  INFO carries the fitted
-allele frequencies (AF), the inbreeding F and the number of probable outliers
-(NOUT), and for target and other two-allele records the allelic bias (BIAS)
-and the effective ploidy (EP, EPQ).
+Records with two alleles also carry GP and PL.  INFO carries the allele
+counts of the called genotypes (AC, AN), the reads of each allele (AD, DP),
+the allele frequencies from the samples' dosages (AF), the inbreeding F and
+the number of probable outliers (NOUT), and for target and other two-allele
+records the allelic bias (BIAS) and the effective ploidy (EP, EPQ).
 
 Reading map
 -----------
@@ -2251,7 +2252,8 @@ def call_marker_with_neighbors(
     measures what the neighbors leave unexplained, so the table's prior on F is
     not used.  This is an EM for F alone.  Every pass makes the reads more
     probable, so the passes cannot cycle.  They stop when F moves by less than
-    the tolerance it is fitted to.
+    the tolerance it is fitted to.  The result keeps the allele frequencies
+    of the first call, which are the table's.
     """
     if first is None:
         first = call_marker(depths, ploidies, model)
@@ -2272,13 +2274,12 @@ def call_marker_with_neighbors(
     change = math.inf
     for pass_number in range(max_passes + 1):
         final = pass_number == max_passes or (pass_number > 0 and change < INBREEDING_TOLERANCE)
-        posteriors, table_sums, sample_sums = [], [], []
+        posteriors, sample_sums = [], []
         for block in blocks:
             log_priors = log_sample_prior_factors(frequencies[block.samples], inbreeding, block.ploidy)
             log_totals = log_sample_prior_totals(log_priors, inbreeding)
             posterior = posterior_pass(block, log_priors, log_totals, want_genotype=final)
             posteriors.append(posterior)
-            table_sums.append(prior_sums(block.ploidy, posterior))
             sample_sums.append(
                 BlockPriorSums(
                     block.ploidy,
@@ -2297,11 +2298,7 @@ def call_marker_with_neighbors(
             found = inbreeding  # the search stopped at a lower peak
         change = abs(found - inbreeding)
         inbreeding = found
-    copies = allele_copies(table_sums)
-    table_frequencies = first.allele_frequencies
-    if copies > 0.0:
-        table_frequencies = expected_allele_shares(table_sums, lowest_frequency=0.5 / copies)
-    return marker_call(len(depths), blocks, posteriors, table_frequencies, inbreeding, first.log_bias)
+    return marker_call(len(depths), blocks, posteriors, first.allele_frequencies, inbreeding, first.log_bias)
 
 
 # ---------------------------------------------------------------------------
@@ -2652,10 +2649,14 @@ def format_record(
     or, only if the user set ``--max-outlier-probability``, has an OP above
     it.
 
-    INFO carries the number of probable outliers (NOUT), the fitted allele
-    frequencies (AF), the inbreeding F and, with ``two_allele_model``, the
-    allelic bias (BIAS) and the effective ploidy (EP, EPQ).
-    The effective ploidy is found without neighbors.
+    INFO carries the number of called samples (NS), the allele copies in
+    their genotypes (AC, AN) and the reads of all samples (AD, DP).  It also
+    carries the number of probable outliers (NOUT), the allele frequencies
+    (AF), the inbreeding F and, with ``two_allele_model``, the allelic bias
+    (BIAS) and the effective ploidy (EP, EPQ).  AF is the sum of DS divided
+    by the sum of ploidies, both taken over the samples with reads.  The
+    filters do not change it, and it is not the frequency fitted in the
+    genotype prior.  The effective ploidy is found without neighbors.
     """
     learned = _LEARNED
     ploidy_of = np.asarray(ploidies)
@@ -2684,6 +2685,7 @@ def format_record(
             phred_likelihoods = phred_scaled_likelihoods(depths, ploidy_of, learned.model, fit.log_bias)
     sample_columns = []
     samples_called = probable_outliers = 0
+    called_copies = np.zeros(len(alleles), dtype=np.int64)
     for sample, ploidy in enumerate(ploidies):
         depth = int(depth_of[sample])
         excluded = excluded_depths[sample] if excluded_depths is not None else 0
@@ -2726,6 +2728,7 @@ def format_record(
         probable_outliers += outlier_probability > 0.5
         if missing_reason is None:
             samples_called += 1
+            called_copies += dosages
             tallies["genotypes_called"] += 1
         else:
             dosages = None
@@ -2737,10 +2740,16 @@ def format_record(
 
     info = ["TARGET"] if is_target else []
     info.append(f"NS={samples_called}")
+    if len(alleles) > 1:
+        info.append("AC=" + ",".join(map(str, called_copies[1:].tolist())))
+    info.append(f"AN={int(called_copies.sum())}")
+    info.append("AD=" + ",".join(map(str, depths.sum(axis=0).tolist())))
+    info.append(f"DP={int(depth_of.sum())}")
     tallies["genotypes_more_probably_outliers"] += probable_outliers
     if fit is not None:
         info.append(f"NOUT={probable_outliers}")
-        info.append("AF=" + ",".join(_decimal(frequency) for frequency in fit.allele_frequencies[1:]))
+        frequencies = mean_dosage[has_reads].sum(axis=0) / ploidy_of[has_reads].sum()
+        info.append("AF=" + ",".join(_decimal(frequency) for frequency in frequencies.tolist()))
         info.append("PMC=" + _decimal(float(1.0 - fit.genotype_posteriors[has_reads].mean())))
         if (ploidy_of[has_reads] > 1).any():  # F means nothing when every sample with reads is haploid
             info.append("F=" + _decimal(fit.inbreeding, 3))
@@ -3083,12 +3092,18 @@ def vcf_header(
         lines.append('##INFO=<ID=TARGET,Number=0,Type=Flag,Description="The variant the marker was designed for">')
     lines += [
         '##INFO=<ID=NS,Number=1,Type=Integer,Description="Number of samples with a called genotype">',
+        '##INFO=<ID=AC,Number=A,Type=Integer,Description="Allele count in called genotypes, for each alternate '
+        'allele">',
+        '##INFO=<ID=AN,Number=1,Type=Integer,Description="Total number of alleles in called genotypes">',
+        '##INFO=<ID=AD,Number=R,Type=Integer,Description="Total reads of each allele across samples, REF first">',
+        '##INFO=<ID=DP,Number=1,Type=Integer,Description="Total reads used across samples (the sum of AD)">',
         '##INFO=<ID=NOUT,Number=1,Type=Integer,Description="Number of samples with OP above 0.5, whether or not '
         'their GT is written">',
-        '##INFO=<ID=AF,Number=A,Type=Float,Description="Estimated frequency of each alternate allele, from the '
-        'fitted model and not from the genotypes in GT">',
-        '##INFO=<ID=PMC,Number=1,Type=Float,Description="Estimated proportion of samples with a wrong genotype: '
-        'one minus the mean of MPP over the samples with reads, whether or not the genotype passed the filters">',
+        '##INFO=<ID=AF,Number=A,Type=Float,Description="Estimated frequency of each alternate allele: the sum of DS '
+        'divided by the sum of ploidies, both taken over the samples with reads, whether or not their GT is '
+        'written">',
+        '##INFO=<ID=PMC,Number=1,Type=Float,Description="Mean probability that a genotype is wrong: one minus the '
+        'mean of MPP over the samples with reads, whether or not their GT is written">',
         '##INFO=<ID=F,Number=1,Type=Float,Description="Fitted inbreeding of the record in the genotype prior: '
         'above 0 an excess of homozygotes, below 0 an excess of heterozygotes">',
     ]
@@ -3119,8 +3134,7 @@ def vcf_header(
         '##FORMAT=<ID=MPP,Number=1,Type=Float,Description="Posterior probability that the whole genotype is right, '
         'given that the sample is not an outlier (see OP)">',
         '##FORMAT=<ID=OP,Number=1,Type=Float,Description="Posterior probability that the sample is an outlier at '
-        'this record: its reads fit none of the genotypes. GT is still written unless '
-        '--max-outlier-probability is set">',
+        'this record: its reads fit none of the genotypes">',
         '##FORMAT=<ID=DS,Number=A,Type=Float,Description="Posterior mean number of copies of each alternate allele, '
         'given that the sample is not an outlier">',
     ]

@@ -855,6 +855,14 @@ class TargetVcfTests(CommandTestCase):
         (record,) = self.vcf(prefix, "target")[2]
         self.assertEqual([sample["GT"] for sample in record["samples"]], ["./.", "0/1"])
         self.assertEqual(self.qc["vcfs"]["target"]["genotypes_missing_excluded_read_share"], 1)
+        # The withheld sample keeps its dosage and its reads, so AF, AD and DP are as without the filter.
+        self.assertNotEqual(record["samples"][0]["DS"], ".")
+        filtered = self.info_values(record)
+        unfiltered = self.info_values(self.vcf(self.call_madc(madc), "target")[2][0])
+        self.assertEqual([filtered[key] for key in ("NS", "AC", "AN")], ["1", "1", "2"])
+        self.assertEqual([unfiltered[key] for key in ("NS", "AC", "AN")], ["2", "1", "4"])
+        self.assertEqual((filtered["AD"], filtered["DP"]), ("40,20", "60"))
+        self.assertEqual([filtered[key] for key in ("AF", "AD", "DP")], [unfiltered[key] for key in ("AF", "AD", "DP")])
 
     def test_filtered_low_depth_and_no_reads_are_missing_but_keep_their_counts(self):
         madc = self.write_madc(
@@ -920,6 +928,48 @@ class TargetVcfTests(CommandTestCase):
         self.assertAlmostEqual(float(pmc), sum(shortfalls) / len(shortfalls), delta=1e-4)
         # Plain decimals: BIGr's filterVCF reads the number with the pattern [0-9.]+.
         self.assertRegex(pmc, r"^[0-9]+(\.[0-9]+)?$")
+
+    def test_af_is_the_sum_of_ds_divided_by_the_sum_of_ploidies_of_the_samples_with_reads(self):
+        madc = self.write_madc(
+            [("M1", "Ref", REF_TAG, [30, 17, 4, 0, 10, 0]), ("M1", "Alt", ALT_TAG, [0, 3, 3, 0, 2, 26])],
+            ["s1", "s2", "s3", "s4", "s5", "s6"],
+        )
+        ploidy_file = self.dir / "ploidy.tsv"
+        ploidy_file.write_text("s1\t2\ns2\t4\ns3\t6\ns4\t6\ns5\t4\ns6\t2\n")
+        runs = [(("--ploidy", str(ploidy)), [ploidy] * 6) for ploidy in (2, 4, 6)]
+        runs.append((("--ploidy-file", ploidy_file), [2, 4, 6, 6, 4, 2]))
+        for options, ploidies in runs:
+            with self.subTest(ploidies=ploidies):
+                (record,) = self.vcf(self.call_madc(madc, *options), "target")[2]
+                with_reads = [
+                    (float(sample["DS"]), ploidy)
+                    for sample, ploidy in zip(record["samples"], ploidies) if sample["DP"] != "0"
+                ]
+                self.assertEqual(len(with_reads), 5)   # s4 has no reads, so it counts in neither sum
+                expected = sum(dosage for dosage, _ in with_reads) / sum(ploidy for _, ploidy in with_reads)
+                self.assertAlmostEqual(float(self.info_values(record)["AF"]), expected, delta=0.001)
+
+    def test_ac_and_an_count_the_called_genotypes_and_af_ad_and_dp_do_not_depend_on_the_filters(self):
+        madc = self.write_madc(
+            [("M1", "Ref", REF_TAG, [30, 17, 4, 0, 10, 0]), ("M1", "Alt", ALT_TAG, [0, 3, 3, 0, 2, 26])],
+            ["s1", "s2", "s3", "s4", "s5", "s6"],
+        )
+        by_filter = {}
+        for min_depth in ("1", "10", "100"):
+            (record,) = self.vcf(self.call_madc(madc, "--min-dp", min_depth), "target")[2]
+            info = by_filter[min_depth] = self.info_values(record)
+            called = [sample["GT"].split("/") for sample in record["samples"] if "." not in sample["GT"]]
+            self.assertEqual(int(info["NS"]), len(called))
+            self.assertEqual(int(info["AC"]), sum(genotype.count("1") for genotype in called))
+            self.assertEqual(int(info["AN"]), sum(map(len, called)))
+            # The reads of every sample are counted, also of a sample whose genotype is withheld.
+            self.assertEqual((info["AD"], info["DP"]), ("61,34", "95"))
+        # s3 has 7 reads and s4 has none.  No sample has 100.
+        self.assertEqual([by_filter[min_depth]["AN"] for min_depth in ("1", "10", "100")], ["10", "8", "0"])
+        self.assertGreater(int(by_filter["1"]["AC"]), 0)
+        self.assertEqual(by_filter["100"]["AC"], "0")
+        self.assertGreater(float(by_filter["100"]["AF"]), 0.0)
+        self.assertEqual(len({info["AF"] for info in by_filter.values()}), 1)
 
     def test_pmc_does_not_depend_on_the_genotype_filters(self):
         madc = self.write_madc(
@@ -988,6 +1038,10 @@ class TargetVcfTests(CommandTestCase):
         self.assertEqual(genotypes["tet"]["GT"], "0/0/0/1")
         self.assertEqual(genotypes["hex"]["GT"], "0/0/1/1/1/1")
         self.assertEqual(len(genotypes["tri"]["GT"].split("/")), 3)
+        # AC and AN count every allele copy of a called genotype, whatever its ploidy.
+        info = self.info_values(record)
+        self.assertEqual(info["AN"], "15")
+        self.assertEqual(int(info["AC"]), 1 + 4 + genotypes["tri"]["GT"].split("/").count("1"))
         for name, ploidy in (("dip", 2), ("tet", 4), ("hex", 6), ("tri", 3)):
             self.assertEqual(len(genotypes[name]["GP"].split(",")), ploidy + 1)
             self.assertEqual(len(genotypes[name]["PL"].split(",")), ploidy + 1)
@@ -1394,8 +1448,15 @@ class HaplotypeVcfTests(CommandTestCase):
         self.assertIn("PMC=", first["INFO"])
         # A list of every genotype (GP, PL) and the two-allele flags are not.
         self.assertFalse(any(f"ID={key}," in line for line in header for key in ("GP", "PL", "BIAS", "EP")))
+        # AC and AF have a value for each alternate allele, and AD one for each allele.
+        info = dict(item.split("=") for item in first["INFO"].split(";"))
+        self.assertEqual((info["AC"], info["AN"], info["AD"], info["DP"]), ("2,1", "6", "42,14,13", "69"))
+        expected = [sum(float(sample["DS"].split(",")[allele]) for sample in first["samples"]) / 6 for allele in (0, 1)]
+        np.testing.assert_allclose([float(value) for value in info["AF"].split(",")], expected, atol=0.001)
         # One allele leaves one genotype: nothing was estimated, so there is no PMC or OP.
         self.assertNotIn("PMC=", second["INFO"])
+        # Without an alternate allele there is no AC or AF.
+        self.assertEqual(second["INFO"], "NS=3;AN=6;AD=75;DP=75")
         self.assertEqual([(sample["MPP"], sample["OP"]) for sample in second["samples"]], [("1", ".")] * 3)
 
         with open(str(prefix) + ".haplotypes.alleles.csv", newline="") as handle:

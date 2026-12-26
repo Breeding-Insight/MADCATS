@@ -7361,7 +7361,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _add_call_command_without_numpy(subparsers) -> None:
-    """A ``call`` command that says what it needs.
+    """Register a ``call`` command that reports that numpy is missing.
 
     call is the one command that needs numpy (the ``call`` extra).  Without
     numpy the other commands still run.

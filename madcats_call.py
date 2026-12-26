@@ -6,111 +6,113 @@ requested type:
 
 ``target``     one record per marker for the variant the panel was designed
                for.  Reads of the Ref and RefMatch rows count for the
-               reference allele, reads of the Alt and AltMatch rows for the
-               alternate allele, and reads of Other rows are left out.
+               reference allele, and reads of the Alt and AltMatch rows
+               count for the alternate allele.  Reads of Other rows are
+               left out.
 ``all``        the target records plus one record for every other position
                of the tag where a row shows a base substitution.
 ``haplotype``  one record per marker whose alleles are the complete tag
                sequences (microhaplotypes).
 
-Coordinates are marker-local: CHROM is the marker (CloneID) and POS is a
-1-based position on its Ref tag.  With ``--genome-positions``, a table of
-each marker's chromosome, target position and strand, the records are
-written on the forward strand of the genome instead (``genome_frame``).
+By default, coordinates are marker-local: CHROM is the marker (CloneID) and
+POS is a 1-based position on its Ref tag.  ``--genome-positions`` takes a
+table of each marker's chromosome, target position and strand, and the
+command then writes the records on the forward strand of the genome
+(``genome_frame``).
 
 The model
 ---------
 One model calls every record, whatever its number of alleles and whatever
 the ploidies of the samples.  The user gives the ploidy, and the command
-learns the rest from the table.  The model has four parts, each a section of
-this file.
+learns the rest from the table.  The model has four parts, and each part is
+a section of this file.  The references are at the end of this docstring.
 
 One marker.  A marker has two or more alleles, and a genotype is one dosage
 per allele.
 
-    Reads follow a Dirichlet-multinomial distribution, which at two alleles
-    is the beta-binomial read model of updog.  polyRAD also uses a
-    beta-binomial, without an allelic bias and with a contamination rate in
-    place of the error rate.
-    A background rate lets a read show an allele that the sample does not
-    carry, as the sequencing-error rate of other genotype callers does.
-    A two-allele marker has an allelic bias in the form of Gerard D, Ferrao
-    LFV, Garcia AAF, Stephens M (2018) Genetics 210(3):789-807,
-    doi:10.1534/genetics.118.301468: a bias h changes an expected read share
-    s into s / (h (1 - s) + s), after the misreads.
-    A sample whose reads fit no genotype is an outlier: a second mixture
-    component under which every split of the reads is equally likely.
+    Reads follow a Dirichlet-multinomial distribution.  At two alleles this
+    is the beta-binomial read model of updog (Gerard et al. 2018).  polyRAD
+    (Clark et al. 2019) also uses a beta-binomial, without an allelic bias
+    and with a contamination rate in place of the background rate.
+    The background rate is the chance that a read shows an allele that the
+    sample does not carry.  It does what the sequencing-error rate does in
+    other genotype callers.
+    A two-allele marker has an allelic bias in the form of Gerard et al.
+    (2018).  A bias h changes an expected read share s into
+    s / (h (1 - s) + s), and it is applied after the background rate.
+    A sample whose reads fit no genotype is an outlier.  The outlier class
+    is a second mixture component under which every split of the reads is
+    equally likely.
     The genotype prior is the Dirichlet-multinomial with an inbreeding
-    coefficient F (Balding DJ, Nichols RA (1995) Genetica 96:3-12).  It is
-    written as a Polya urn (Eggenberger F, Polya G (1923) Z Angew Math Mech
-    3:279-289) so that negative F can be sampling without replacement.  At
-    F = 0 it is Hardy-Weinberg.
-    Values are fitted by expectation-maximization (Dempster AP, Laird NM,
-    Rubin DB (1977) J R Stat Soc B 39:1-38).
-    New here: ``sum_over_genotypes``, an exact sum over all genotypes by
-    convolution over the alleles, which works because reads and prior are
-    both products of one factor per allele; and the scale of negative F
-    (``urn_step``), chosen so that one value means the same at every ploidy.
-    Set by hand, each varied in tests with little effect: ``PRIOR_FLOOR``,
-    ``OUTLIER_SHARE`` and ``LOG_BIAS_LIMIT``.
+    coefficient F (Balding and Nichols 1995).  It is written as a Polya urn
+    (Eggenberger and Polya 1923) so that negative F can be sampling without
+    replacement.  At F = 0 it is Hardy-Weinberg.
+    Values are fitted by expectation-maximization (Dempster et al. 1977).
+    Two parts are new here.  ``sum_over_genotypes`` is an exact sum over
+    all genotypes by convolution over the alleles.  It works because the
+    read model and the prior are both products of one factor per allele.
+    The scale of negative F (``urn_step``) is chosen so that one value
+    means the same at every ploidy.
+    ``PRIOR_FLOOR``, ``OUTLIER_SHARE`` and ``LOG_BIAS_LIMIT`` are set by
+    hand.  Varying each of them in tests had little effect.
 
-Values learned from the table (``learn_table_model``).  The overdispersion,
-the background rate, the spread of the allelic bias over markers (0: the
-table shows no bias) and the typical F with its width.  Each is the value
-under which the reads of a sample of two-allele markers are most probable,
-with every marker's genotypes, frequencies, F and bias summed or fitted out.
-This is empirical Bayes.  F is learned only from markers where both alleles
-are among the most probable genotypes of samples of ploidy 2 and more with
-two reads or more.
+Values learned from the table (``learn_table_model``).  The command learns
+the overdispersion, the background rate, the spread of the allelic bias
+over markers and the typical F with its width.  A spread of 0 means the
+table shows no bias.  Each value is the one under which the reads of a
+sample of two-allele markers are most probable, with every marker's
+genotypes, frequencies, F and bias summed or fitted out.  This is empirical
+Bayes.  F is learned only from markers where both alleles are among the
+most probable genotypes of samples of ploidy 2 and more with two reads or
+more.
 
-    New here: the log-bias and the F of a marker are taken to be normally
-    distributed over the markers of a table.
-    Numerical choices, not part of the model: the lists of values searched,
-    the numbers of markers and samples used, and the tolerance to which a
-    marker's evidence is integrated over its bias (``bias_profile``).
+    The log-bias and the F of a marker are taken to be normally distributed
+    over the markers of a table, which is new here.
+    The lists of values searched, the numbers of markers and samples used,
+    and the tolerance to which a marker's evidence is integrated over its
+    bias (``bias_profile``) are numerical choices and not part of the
+    model.
 
 Neighbors (``find_neighbors``, ``call_marker_with_neighbors``).  In a
 table that mixes families, groups or a cline, one allele frequency per
 marker fits no sample well.  A sample's frequency at a marker is the mean
-expected share of the allele among its neighbors, the samples most like it
-across markers.
+expected share of the allele among its neighbors, which are the samples
+most similar to it across markers.
 
     Borrowing from the most similar samples is k-nearest-neighbor
-    imputation (for genotypes: Money D, Gardner K, Migicovsky Z, Schwaninger
-    H, Zhong G-Y, Myles S (2015) G3 5(11):2383-2390,
-    doi:10.1534/g3.115.021667).  Giving each sample its own allele
-    frequencies is the usual way to allow for population structure; polyRAD
-    and PCAngsd get them from principal components.
+    imputation (Money et al. 2015, for genotypes).  Giving each sample its
+    own allele frequencies is the usual way to allow for population
+    structure.  polyRAD and PCAngsd get them from principal components.
     The number of neighbors is chosen by likelihood on markers that played
-    no part in ranking the neighbors, which is cross-validation.  New here:
-    it is chosen for each sample, not once for the table.
+    no part in ranking the neighbors, which is cross-validation.  Choosing
+    it for each sample, and not once for the table, is new here.
     Each sample's frequencies are set once, from the first call of the
-    marker, and only F is fitted again.  Recomputing them on every pass was
-    tried and removed, because the passes could cycle without settling.
-    Set by hand: the table's frequency counts as one more neighbor, which
-    keeps a frequency away from 0 when no neighbor carries an allele.
-    Counting it as 0, 1 or 2 neighbors changed accuracy by 0.2 points at
-    most.  ``NEIGHBOR_COUNTS`` are the numbers a sample may choose from.
+    marker, and only F is fitted again.  Recomputing the frequencies on
+    every pass could cycle without settling.
+    The table's frequency counts as one more neighbor, which keeps a
+    frequency away from 0 when no neighbor carries an allele.  This weight
+    is set by hand.  Counting it as 0, 1 or 2 neighbors changed accuracy by
+    0.2 points at most.  ``NEIGHBOR_COUNTS`` are the numbers a sample may
+    choose from.
 
-Effective ploidy.  ``effective_ploidy`` calls a two-allele marker at each even ploidy
-that divides the samples' ploidy and reports the one under which its reads
-are most probable.  A tag that reads one subgenome of an allopolyploid
-behaves as a marker of lower ploidy.  polyRAD chooses among
-``possiblePloidies`` per locus in the same spirit (Clark LV, Lipka AE, Sacks
-EJ (2019) G3 9(3):663-673, doi:10.1534/g3.118.200913).
+Effective ploidy.  ``effective_ploidy`` calls a two-allele marker at each
+even ploidy that divides the samples' ploidy and reports the one under
+which its reads are most probable.  A tag that reads one subgenome of an
+allopolyploid behaves as a marker of lower ploidy.  polyRAD chooses among
+``possiblePloidies`` per locus in a similar way (Clark et al. 2019).
 
-Everything that is done once per sample is done on numpy arrays with one row
-per sample, a block of samples of one ploidy at a time.  The sums over
-genotypes are done on the log scale, because on the plain scale a sample
-with a few thousand reads over three or more alleles can underflow to zero.
+The per-sample work is done on numpy arrays with one row per sample, one
+block of samples of the same ploidy at a time.  The sums over genotypes
+are done on the log scale, because on the plain scale a sample with a few
+thousand reads over three or more alleles can underflow to zero.
 
 The model was compared with updog 2.1.7 and polyRAD 2.0.1 on simulated and
-real tables; docs/DEVELOPMENT.md has the results.
+real tables.  docs/DEVELOPMENT.md has the results.
 
 Two passes over the MADC
 ------------------------
-The table is read twice and never held whole, so memory depends on the number
-of samples and not on the number of markers.
+The command reads the table twice and never holds all of it, so memory
+depends on the number of samples and not on the number of markers.
 
 Pass 1  reads every marker once and keeps the target read counts of a fixed
         number of them (``LEARNING_MARKERS``), chosen by a hash of the marker
@@ -119,8 +121,9 @@ Pass 1  reads every marker once and keeps the target read counts of a fixed
 Pass 2  reads the table again, calls a batch of markers at a time in worker
         processes and writes the batch before reading the next.
 
-A MADC whose markers' rows are not together cannot be read a marker at a
-time; it is held in memory instead, and the user is told.
+When a marker's rows are not together in the MADC, the command cannot read
+one marker at a time.  It holds the table in memory instead and prints a
+note.
 
 What a record carries
 ---------------------
@@ -133,18 +136,38 @@ allele frequencies (AF), the inbreeding F and the number of probable outliers
 (NOUT), and for target and other two-allele records the allelic bias (BIAS)
 and the effective ploidy (EP, EPQ).
 
-Reading map: input (``madc_layout``, ``markers_in_file_order``,
-``read_ploidy_table``, ``read_genome_positions``); what each VCF type counts
-(``resolve_target``, ``RowReading``, ``genome_frame``); the model of one
-marker (``call_marker``); values learned from the table
-(``learn_table_model``); neighbors (``find_neighbors``); the effective
-ploidy (``effective_ploidy``); pass 1
-(``scan_table``, ``learn_table``); VCF records (``process_marker``,
-``format_record``, ``vcf_header``); the command line (``run_call``,
-``add_call_command``).
+Reading map
+-----------
+Input                       ``madc_layout``, ``markers_in_file_order``,
+                            ``read_ploidy_table``, ``read_genome_positions``
+What each VCF type counts   ``resolve_target``, ``RowReading``,
+                            ``genome_frame``
+The model of one marker     ``call_marker``
+Values learned              ``learn_table_model``
+Neighbors                   ``find_neighbors``
+Effective ploidy            ``effective_ploidy``
+Pass 1                      ``scan_table``, ``learn_table``
+VCF records                 ``process_marker``, ``format_record``,
+                            ``vcf_header``
+Command line                ``run_call``, ``add_call_command``
 
 This module needs numpy.  The MADC readers and the tag alignment shared with
 ``generate`` stay in ``madcats``.
+
+References
+----------
+Balding DJ, Nichols RA (1995) Genetica 96:3-12.
+Clark LV, Lipka AE, Sacks EJ (2019) G3 9(3):663-673.
+    doi:10.1534/g3.118.200913
+Dempster AP, Laird NM, Rubin DB (1977) J R Stat Soc B 39:1-38.
+Eggenberger F, Polya G (1923) Z Angew Math Mech 3:279-289.
+Gerard D, Ferrao LFV, Garcia AAF, Stephens M (2018) Genetics
+    210(3):789-807.  doi:10.1534/genetics.118.301468
+Money D, Gardner K, Migicovsky Z, Schwaninger H, Zhong G-Y, Myles S (2015)
+    G3 5(11):2383-2390.  doi:10.1534/g3.115.021667
+Schwarz G (1978) Ann Stat 6(2):461-464.
+Tan A, Abecasis GR, Kang HM (2015) Bioinformatics 31(13):2202-2204.
+    doi:10.1093/bioinformatics/btv112
 """
 
 from __future__ import annotations
@@ -257,7 +280,7 @@ class MarkerTask:
 
     ``design_ref_tag``, ``design_alt_tag`` and ``declared_target_position``
     (1-based) come from ``--reference-tags`` and are empty or None when the
-    marker has no entry there; the Ref and Alt rows are used instead.
+    marker has no entry there.  The Ref and Alt rows are then used instead.
     ``genome_position`` is the marker's line of ``--genome-positions``, or
     None.
     """
@@ -311,8 +334,8 @@ def allele_rows(path: Path, layout: MadcLayout) -> Iterator[Tuple[str, MadcRow]]
     """Every allele row of a MADC with its marker's ID, in the order of the file.
 
     A row's category comes from its AlleleID as ``madcats.allele_type`` reads
-    it.  Rows with an empty sequence are kept, so that a marker whose only
-    rows are such is still seen.
+    it.  Rows with an empty sequence are kept, so that a marker with only empty
+    rows is still seen.
     """
     column_count = layout.sample_start + len(layout.sample_names)
     with open_text(path, "rt") as handle:
@@ -386,14 +409,14 @@ def read_ploidy_table(path: Path) -> Dict[str, int]:
 
 
 GENOME_POSITION_COLUMNS = ("CloneID", "Chrom", "Pos", "Strand")
-# A name VCF 4.3 allows as CHROM (section 1.4.7); an ID may hold anything but whitespace and semicolons.
+# A name VCF 4.3 allows as CHROM (section 1.4.7).  An ID may hold anything but whitespace and semicolons.
 VCF_CHROMOSOME_NAME = re.compile(r"[0-9A-Za-z!#$%&+./:;?@^_|~-][0-9A-Za-z!#$%&*+./:;=?@^_|~-]*")
 
 
 def vcf_name_problem(name: str, as_chromosome: bool) -> Optional[str]:
     """Why a marker or chromosome name cannot be written in a VCF, or None when it can."""
     if as_chromosome and not VCF_CHROMOSOME_NAME.fullmatch(name):
-        return "VCF does not allow it as CHROM (no commas, brackets, quotes or whitespace; not starting with * or =)"
+        return "VCF does not allow it as CHROM (no commas, brackets, quotes or whitespace, and no * or = at the start)"
     if not name or ";" in name or any(character.isspace() for character in name):
         return "VCF does not allow it as ID (no whitespace or semicolons)"
     return None
@@ -424,7 +447,7 @@ def read_genome_positions(path: Path) -> Dict[str, GenomePosition]:
         if not row["Pos"].isdigit() or int(row["Pos"]) < 1:
             raise MadcError(f"{path}: Pos of marker {clone_id!r} must be a whole number of 1 or more")
         if row["Strand"] not in ("+", "-"):
-            raise MadcError(f"{path}: Strand of marker {clone_id!r} is {row['Strand']!r}; it must be + or -")
+            raise MadcError(f"{path}: Strand of marker {clone_id!r} is {row['Strand']!r}, but it must be + or -")
         positions[clone_id] = GenomePosition(chromosome, int(row["Pos"]), row["Strand"] == "-")
     return positions
 
@@ -457,18 +480,18 @@ def resolve_target(
 ) -> Tuple[Optional[TargetVariant], Optional[str]]:
     """Find the designed variant from the marker's Ref and Alt tags.
 
-    Returns ``(target, None)``, or ``(None, reason)`` when the target cannot
-    be identified with certainty.  It is certain when the two tags differ by
+    Returns ``(target, None)``, or ``(None, reason)`` when the target cannot be
+    identified with certainty.  It is certain when the two tags differ by
     exactly one substitution, insertion or deletion, or when they differ by
     more but ``declared_position`` (``VariantPositionInTagSequence`` of the
     reference tags) names one of the substitutions.  The target is never
     guessed among several differences.  ``designed`` is the Alt row's events
-    when the table states them (``table_events``); otherwise they are derived
-    from the two tags.  Two tags of different lengths come from a MADC
-    written without primers, and their sequences alone do not show whether
-    both end at the right primer.  Without stated events the design is read
-    only if it is the same either way (``events_either_way``); otherwise the
-    marker gets no target record.
+    when the table states them (``table_events``).  Otherwise they are derived
+    from the two tags.  Two tags of different lengths come from a MADC written
+    without primers, and their sequences alone do not show whether both end at
+    the right primer.  Without stated events the design is read only if it is
+    the same either way (``events_either_way``).  Otherwise the marker gets no
+    target record.
     """
     if not alt_tag:
         return None, "no_alt_row"
@@ -500,13 +523,13 @@ class RowReading:
 
     Built from the row's events against the Ref tag (``read_row``): those of
     the MADC's Variants column when the table has one, otherwise
-    ``madcats.variant_events``, the reading that fills that column.  A
-    position is not shown when the row deleted it or when an insertion pushed
-    it out of the fixed-length window, or when ``generate`` left the row's
-    end unresolved.  A row that is not ``comparable`` shows no position at
-    all: one of another length than the Ref tag whose events the table does
-    not state, or whose length differs by more than the gap limit, or one
-    whose Variants cell this version cannot read (not ``understood``).
+    ``madcats.variant_events``, the reading that fills that column.  A position
+    is not shown when the row deleted it or when an insertion pushed it out of
+    the fixed-length window, or when ``generate`` left the row's end
+    unresolved.  A row that is not ``comparable`` shows no position at all.
+    This is a row whose length differs from the Ref tag's when the table does
+    not state its events or when the difference is more than the gap limit, or
+    a row whose Variants cell this version cannot read (not ``understood``).
     """
 
     def __init__(self, ref_tag: str, events, comparable: bool = True, understood: bool = True) -> None:
@@ -523,8 +546,8 @@ class RowReading:
                 # A deletion without that base (alt ".") starts on its own first base: one at
                 # the very start of the tag, or one right after a substituted base, which a
                 # substitution already uses.  Older tables wrote a deletion at the start of the
-                # tag from the base after it; the forms cannot always be told apart there, so
-                # the whole span is treated as not shown.
+                # tag from the base after it.  The two forms cannot always be told apart there,
+                # so the whole span is treated as not shown.
                 anchored = position != 1 and alt_allele.strip(".") != ""
                 first_missing = position + 1 if anchored else position
                 self.positions_not_shown.update(range(first_missing, position + len(ref_allele)))
@@ -546,7 +569,7 @@ NOT_UNDERSTOOD = "variants cell not understood"   # table_events' answer for a c
 
 
 def table_events(row: MadcRow, ref_tag: str):
-    """The events of a row's Variants cell; None when the row has no cell.
+    """The events of a row's Variants cell, or None when the row has no cell.
 
     A cell that cannot be read gives NOT_UNDERSTOOD.  It may hold a token a
     later version of ``generate`` writes, which says something about the row
@@ -582,7 +605,7 @@ def events_fit(events, ref_tag: str, sequence: str) -> bool:
                 return False
             continue
         if kind in ("overhang", "unresolved"):
-            continue  # parse_variants checks an unresolved end against the row; an overhang is not read
+            continue  # parse_variants checks an unresolved end against the row.  An overhang is not read.
         removed, added = ref_allele.strip("."), alt_allele.strip(".")
         last_place = len(ref_tag) + (1 if not removed else 0)
         if not 1 <= position <= last_place or ref_allele == alt_allele:
@@ -642,10 +665,9 @@ def left_aligned(sequence: str, index: int, alleles: Sequence[str]) -> Optional[
     """An insertion or deletion in its leftmost place on ``sequence``, written from the base before it.
 
     ``index`` is the 0-based place of the alleles' first base.  This is the
-    normalization of Tan A, Abecasis GR, Kang HM (2015) Bioinformatics
-    31(13):2202-2204, doi:10.1093/bioinformatics/btv112: while all alleles
-    end in the same base it is dropped, and when that would empty an allele
-    they are all extended by the base before; then shared first bases are
+    normalization of Tan et al. (2015).  While all alleles end in the same
+    base, that base is dropped, and when dropping it would empty an allele, all
+    alleles are extended by the base before.  Shared first bases are then
     dropped down to one.  Returns None when the event reaches the start of
     ``sequence`` and would need the base before it: whether it moves further
     left depends on bases that are not there.
@@ -702,13 +724,13 @@ def genome_frame(place: GenomePosition, ref_tag: str, target: TargetVariant) -> 
     """Lay a marker's Ref tag on the genome so that its target falls on the position given for it.
 
     A target that is an insertion or deletion is first put in its leftmost
-    place, where a VCF of the design has it (``left_aligned``); on the
-    reverse strand it would otherwise sit at the other end of a repeat and
-    carry the base after it.  Returns ``(frame, "")``, or ``(None, reason)``
-    when the tag cannot be placed: the target's leftmost place depends on
-    bases before the tag (``target_needs_bases_before_the_tag``), or the
-    tag would start before the chromosome (``tag_before_chromosome_start``),
-    which means the position or strand given does not fit the marker.
+    place, where a VCF of the design has it (``left_aligned``).  On the reverse
+    strand it would otherwise sit at the other end of a repeat and carry the
+    base after it.  Returns ``(frame, "")``, or ``(None, reason)`` when the tag
+    cannot be placed: the target's leftmost place depends on bases before the
+    tag (``target_needs_bases_before_the_tag``), or the tag would start before
+    the chromosome (``tag_before_chromosome_start``), which means the position
+    or strand given does not fit the marker.
     """
     forward_tag = vcf_sequence(ref_tag, place.reverse)
     index, alleles = forward_record(forward_tag, place.reverse, target.position, [target.ref_allele, target.alt_allele])
@@ -791,7 +813,7 @@ INBREEDING_TOLERANCE = 0.005  # how closely F is fitted
 # more copy of an allele never falls below this share of the allele's frequency.
 PRIOR_FLOOR = 1e-3
 # Prior probability that a sample's reads follow no genotype.  It is not
-# fitted: a fitted share grew to 3-13% on clean simulated tables.
+# fitted, because a fitted share grew to 3-13% on clean simulated tables.
 OUTLIER_SHARE = 1e-3
 # The log-bias is searched between -LOG_BIAS_LIMIT and LOG_BIAS_LIMIT (a
 # 7.4-fold bias either way), first on a grid with this step.
@@ -802,7 +824,7 @@ LOG_BIAS_GRID_STEP = 0.5
 # between two grid points, can score below a wrong assignment of genotypes
 # that happens to sit on a grid point.  On the simulation of Gerard et al.
 # (2018) without overdispersion, refining around one point left a fifth of
-# the markers at a wrong bias; refining around two found the right one.
+# the markers at a wrong bias.  Refining around two found the right one.
 GRID_POINTS_REFINED = 2
 # A table whose bias spread is below this is called without a bias.
 SMALLEST_BIAS_SD = 0.025
@@ -873,12 +895,13 @@ class BlockReads:
 class Block:
     """The samples of one ploidy that have reads at a marker, and their reads as the model sees them at one bias.
 
-    ``samples`` holds the samples' positions in the table; the other arrays
-    have one row for each of them.  ``log_read_factors[sample, allele, dosage]``
-    is the logarithm of the allele's part of the Dirichlet-multinomial
-    probability of the sample's reads when it carries ``dosage`` copies of
-    the allele, and ``log_constants`` the logarithm of the part that does
-    not depend on the genotype.
+    ``samples`` holds the samples' positions in the table.  The other arrays
+    have one row for each of them.
+    ``log_read_factors[sample, allele, dosage]`` is the logarithm of the
+    allele's part of the Dirichlet-multinomial probability of the sample's
+    reads when it carries ``dosage`` copies of the allele, and
+    ``log_constants`` the logarithm of the part that does not depend on the
+    genotype.
     """
 
     ploidy: int
@@ -893,10 +916,10 @@ class GenotypeSum:
     """Result of ``sum_over_genotypes`` for a block of samples.
 
     ``log_totals[sample]`` is the logarithm of the sample's sum.
-    ``dosage_posteriors[sample, allele, dosage]`` is each allele's share of
-    the sum by dosage.  ``genotypes[sample, allele]`` is the genotype with
-    the largest product and ``genotype_shares[sample]`` its share of the
-    sum; both are None unless asked for.
+    ``dosage_posteriors[sample, allele, dosage]`` is each allele's share of the
+    sum by dosage.  ``genotypes[sample, allele]`` is the genotype with the
+    largest product and ``genotype_shares[sample]`` its share of the sum.  Both
+    are None unless asked for.
     """
 
     dosage_posteriors: np.ndarray
@@ -937,21 +960,19 @@ class PriorSums:
 
 @dataclasses.dataclass
 class MarkerCall:
-    """The model's result for one marker; arrays hold one row per sample.
+    """The model's result for one marker.  Arrays hold one row per sample.
 
-    Every sample with reads gets a genotype.  ``genotypes[sample, allele]``
-    is the most probable one (a dosage per allele; -1 without reads) and
-    ``genotype_posteriors[sample]`` the probability that the whole genotype
-    is right (NaN without reads).
-    ``dosage_posteriors[sample, allele, dosage]`` has a column for every
-    dosage up to the highest ploidy and is zero without reads; each allele's
-    row adds up to 1.
-    Both posteriors are given that the sample is not an outlier.  How
-    probable it is that the sample's reads fit no genotype is reported apart,
-    in ``outlier_probabilities[sample]`` (NaN without reads), and it is for
-    the user of the call to decide what to do with a probable outlier.
-    ``log_evidence`` is the log-probability of the marker's reads with the
-    genotypes summed out.
+    Every sample with reads gets a genotype.  ``genotypes[sample, allele]`` is
+    the most probable one (a dosage per allele; -1 without reads) and
+    ``genotype_posteriors[sample]`` the probability that the whole genotype is
+    right (NaN without reads).  ``dosage_posteriors[sample, allele, dosage]``
+    has a column for every dosage up to the highest ploidy and is zero without
+    reads.  Each allele's row adds up to 1.  Both posteriors assume that the
+    sample is not an outlier.  ``outlier_probabilities[sample]`` (NaN without
+    reads) reports separately how probable it is that the sample's reads fit no
+    genotype, and the user of the call decides what to do with a probable
+    outlier.  ``log_evidence`` is the log-probability of the marker's reads
+    with the genotypes summed out.
     """
 
     genotypes: np.ndarray
@@ -967,8 +988,8 @@ class MarkerCall:
 def log_gamma(values: np.ndarray) -> np.ndarray:
     """The log-gamma function of every entry.
 
-    numpy has none, so ``math.lgamma`` is called once per distinct value;
-    read depths repeat a great deal between samples.
+    numpy has none, so ``math.lgamma`` is called once per distinct value.  Read
+    depths repeat a great deal between samples.
     """
     distinct, position = np.unique(values, return_inverse=True)
     return np.array([math.lgamma(value) for value in distinct.tolist()])[position].reshape(np.shape(values))
@@ -979,9 +1000,9 @@ def log_read_terms(
 ) -> List[float]:
     """One allele's part of the Dirichlet-multinomial log-probability, for each depth of the allele.
 
-    ``fraction`` is the allele's share of the sample's copies.  Misreads
-    move the expected share of the reads toward an equal share for every
-    allele, and the allelic bias then changes it as in updog: a share s
+    ``fraction`` is the allele's share of the sample's copies.  The background
+    rate moves the expected share of the reads toward an equal share for every
+    allele.  The allelic bias then changes it as in updog, where a share s
     becomes s / (bias (1 - s) + s).
     """
     misread_share = model.background_rate * allele_count / (allele_count - 1)
@@ -1038,9 +1059,9 @@ def marker_reads(depths: Depths, ploidies: Sequence[int], model: TableModel) -> 
 def block_at_bias(reads: BlockReads, model: TableModel, log_bias: float) -> Block:
     """A block's read factors at one allelic bias.
 
-    A positive ``log_bias`` raises the expected read share of the first
-    allele and lowers that of the last; it is meant for two-allele markers,
-    where the two shares still add up to 1.
+    A positive ``log_bias`` raises the expected read share of the first allele
+    and lowers that of the last.  It is meant for two-allele markers, where the
+    two shares still add up to 1.
     """
     ploidy = reads.ploidy
     allele_count = len(reads.distinct_depths)
@@ -1062,9 +1083,9 @@ def read_blocks(depths: Depths, ploidies: Sequence[int], model: TableModel, log_
 def urn_step(inbreeding: float, ploidy: int) -> float:
     """How much one drawn copy of an allele changes the chance of drawing it again.
 
-    The copies of a genotype are drawn one at a time; a copy is allele k with
-    probability proportional to (frequency of k) + step x (copies of k
-    already drawn).  A step of 0 is Hardy-Weinberg.
+    The copies of a genotype are drawn one at a time.  A copy is allele k with
+    probability proportional to (frequency of k) + step x (copies of k already
+    drawn).  A step of 0 is Hardy-Weinberg.
 
     Positive inbreeding F gives step F / (1 - F) at every ploidy: a repeat of
     the same allele is more likely, as under inbreeding, selfing or a mix of
@@ -1077,10 +1098,10 @@ def urn_step(inbreeding: float, ploidy: int) -> float:
     F = -1 (n = 1) the smallest pool, one genotype's worth of copies.
 
     On the negative side F is therefore a measure of how evenly a sample's
-    copies are spread over the alleles, the same at every ploidy; how even
-    the spread can be depends on the allele frequencies and on the floor.  It is
-    not a model of a family: drawing two copies from the pool of an AA x BB
-    cross gives AB two times in three, while Mendel gives AB every time.
+    copies are spread over the alleles, the same at every ploidy.  How even the
+    spread can be depends on the allele frequencies and on the floor.  It is
+    not a model of a family.  Drawing two copies from the pool of an AA x BB
+    cross gives AB two times in three, while every child of that cross is AB.
     The coefficient defined through the variance of the dosage at ploidy P
     would be -1 / (n x P - 1), which differs between ploidies.
     """
@@ -1103,8 +1124,8 @@ def log_prior_factors(allele_frequencies: Sequence[float], inbreeding: float, pl
     below 0 the frequency is the urn's own and F a measure of how evenly the
     copies are spread, not a model of any one kind of family.
 
-    Kept as logarithms, so that a high ploidy's small weights do not round
-    to zero.
+    The factors are kept as logarithms, so that the small weights of a high
+    ploidy do not round to zero.
     """
     step = urn_step(inbreeding, ploidy)
     factors: Factors = []
@@ -1281,7 +1302,7 @@ def posterior_pass(
 
     ``log_prior`` holds the logarithms of prior factors as ``[allele, dosage]``
     when the block's samples share one prior, or as
-    ``[sample, allele, dosage]`` when each has its own; ``log_prior_totals``
+    ``[sample, allele, dosage]`` when each has its own.  ``log_prior_totals``
     holds the logarithm of the matching total or totals.
     """
     genotype_sum = sum_over_genotypes(block.log_read_factors + log_prior, want_genotype)
@@ -1327,8 +1348,8 @@ def expected_log_prior(
 ) -> float:
     """What one pass of the fit maximizes: the expected log-prior of the posterior genotypes, plus that of F.
 
-    This is the part of EM's Q function (Dempster et al. 1977) that the
-    allele frequencies and F change; the read model is fixed.
+    This is the part of EM's Q function (Dempster et al. 1977) that the allele
+    frequencies and F change.  The read model is fixed.
     ``frequencies_of_sums`` gives the allele frequencies of each entry of
     ``sums``.
     """
@@ -1356,11 +1377,11 @@ def most_probable_inbreeding(
 
     With ``inbreeding_prior``, F is also pulled toward the table's typical F.
 
-    The search assumes one peak.  Below 0 the quantity has a corner at
-    every F where the urn runs out of an allele, and in polyploids about a
-    quarter of searches have more than one peak; the search then stops at a
-    lower one in about 1 in 200.  The caller keeps its current F when the F
-    found is worse.
+    The search assumes one peak.  Below 0 the quantity has a corner at every F
+    where the urn runs out of an allele, and in polyploids about a quarter of
+    searches have more than one peak.  The search then stops at a lower peak
+    about 1 time in 200.  The caller keeps its current F when the F found is
+    worse.
     """
     return golden_section_maximum(
         lambda inbreeding: expected_log_prior(sums, frequencies_of_sums, inbreeding, inbreeding_prior),
@@ -1376,9 +1397,9 @@ def step_that_does_not_lower(
     """The proposed values, or the nearest point toward them from ``current`` that does not lower ``objective``.
 
     A generalized EM step (Dempster et al. 1977): when every step keeps or
-    raises the expected log-prior, every pass keeps or raises the
-    probability of the reads times the prior on F.  The way to the proposal is halved up to
-    ``STEP_HALVINGS`` times before the current values are kept.
+    raises the expected log-prior, every pass keeps or raises the probability
+    of the reads times the prior on F.  The step toward the proposal is halved
+    up to ``STEP_HALVINGS`` times before the current values are kept.
     """
     lowest = objective(list(current))
     share = 1.0
@@ -1435,12 +1456,12 @@ def call_marker_at_bias(
 
     Each pass computes every sample's posterior under the current allele
     frequencies and inbreeding F, then re-estimates both: the frequencies
-    toward the alleles' expected share of copies, and F as the value at
-    which the prior makes the posterior genotypes most probable (with the
-    table's typical F as a prior, if the model has one).  A new value is
-    taken only where it does not lower ``expected_log_prior``, so no pass
-    lowers the probability of the reads times the prior on F.  Samples of one ploidy share a prior.
-    Outliers carry no weight in either estimate.
+    toward the alleles' expected share of copies, and F as the value at which
+    the prior makes the posterior genotypes most probable (with the table's
+    typical F as a prior, if the model has one).  A new value is taken only
+    where it does not lower ``expected_log_prior``, so no pass lowers the
+    probability of the reads times the prior on F.  Samples of one ploidy share
+    a prior.  Outliers carry no weight in either estimate.
 
     ``fixed_inbreeding`` holds F at a value instead of fitting it.  ``start``
     gives starting allele frequencies and F.  ``reads`` is what
@@ -1486,7 +1507,7 @@ def call_marker_at_bias(
             frequencies_of_sums = [candidate_frequencies] * len(sums)
             return expected_log_prior(sums, frequencies_of_sums, candidate_inbreeding, model.inbreeding_prior)
 
-        # The expected share of copies is the best frequency when F is 0; at other F it is only a proposal.
+        # The expected share of copies is the best frequency when F is 0.  At other F it is only a proposal.
         proposed = expected_allele_shares(sums, lowest_frequency)
         new_frequencies = step_that_does_not_lower(
             lambda candidate: objective(candidate, inbreeding), frequencies, proposed
@@ -1507,8 +1528,8 @@ def call_marker_at_bias(
 def penalized_log_evidence(fit: MarkerCall, model: TableModel) -> float:
     """What two fits of one marker are compared by: the log-evidence plus the log-priors of its F and bias.
 
-    The same quantity the fit at one bias maximizes, so fits at different
-    biases or ploidies are judged as each was fitted.
+    This is the same quantity that the fit at one bias maximizes, so fits at
+    different biases or ploidies are judged as each was fitted.
     """
     score = fit.log_evidence + inbreeding_log_prior(fit.inbreeding, model.inbreeding_prior)
     if model.log_bias_sd >= SMALLEST_BIAS_SD:
@@ -1519,12 +1540,12 @@ def penalized_log_evidence(fit: MarkerCall, model: TableModel) -> float:
 def call_marker(depths: Depths, ploidies: Sequence[int], model: TableModel) -> Optional[MarkerCall]:
     """Call one marker, fitting its allelic bias where the table shows bias.
 
-    A marker with more than two alleles, or any marker of a table without
-    bias, is called at no bias.  Otherwise the log-bias is scored on a coarse
-    grid, each point fitted from scratch; the search is then refined around
-    the best grid points (``GRID_POINTS_REFINED``), each new value fitted
-    from the nearest fit so far; and the marker is called at the value with
-    the highest ``penalized_log_evidence``.
+    A marker with more than two alleles, or any marker of a table without bias,
+    is called at no bias.  Otherwise the log-bias is scored on a coarse grid,
+    with each point fitted from scratch.  The search is then refined around the
+    best grid points (``GRID_POINTS_REFINED``), with each new value fitted from
+    the nearest fit so far.  The marker is called at the value with the highest
+    ``penalized_log_evidence``.
     """
     depths = np.asarray(depths)
     if depths.shape[1] != 2 or model.log_bias_sd < SMALLEST_BIAS_SD:
@@ -1568,7 +1589,7 @@ SAMPLES_SAMPLED = 150
 # A table whose sample holds fewer genotypes (samples with two reads or more at
 # a marker) than this is too small to learn from, and gets the default model.
 # Simulated tables of 300 genotypes and more gave back an overdispersion of 61
-# to 156 for a true 100; tables of 32 and 96 gave 10 to 165.
+# to 156 for a true 100.  Tables of 32 and 96 gave 10 to 165.
 MIN_GENOTYPES_TO_LEARN = 300
 # The default: an overdispersion and a background rate in the middle of what
 # DArTag tables have shown (39 to 101, and 0.0005 to 0.004), no allelic bias,
@@ -1653,12 +1674,11 @@ def most_probable_normal(
 def bias_spread(grid: Sequence[float], log_evidences: Sequence[Sequence[float]]) -> NormalFit:
     """The spread of the log-bias over markers, or 0 where the table cannot tell.
 
-    A spread above 0 is one more fitted value than no bias at all.  It is
-    kept only if it makes the reads more probable by more than half the
-    logarithm of the number of markers, the usual penalty for one extra
-    value (Schwarz G (1978) Ann Stat 6(2):461-464).  In inbred lines nearly
-    every sample is homozygous, the reads say next to nothing about bias,
-    and the unpenalized spread is noise.
+    A spread above 0 is one more fitted value than no bias at all.  It is kept
+    only if it makes the reads more probable by more than half the logarithm of
+    the number of markers, the usual penalty for one extra value (Schwarz
+    1978).  In inbred lines nearly every sample is homozygous, the reads say
+    next to nothing about bias, and the unpenalized spread is noise.
     """
     with_bias = most_probable_normal(grid, log_evidences, centers=[0.0], widths=LOG_BIAS_SDS)
     without_bias = most_probable_normal(grid, log_evidences, centers=[0.0], widths=[0.0])
@@ -1677,12 +1697,12 @@ def log_mean(log_values: Sequence[float]) -> float:
 def bias_profile(depths: Depths, ploidies: Sequence[int], model: TableModel) -> Optional[Profile]:
     """One marker's log-evidence over the log allelic bias.
 
-    The marker is fitted at each bias outward from 0, each fit started from
-    its inner neighbor's.  Points are then added halfway between the best
-    point and each of its neighbors until the evidence averaged over the
-    bias changes by less than ``BIAS_PROFILE_TOLERANCE`` on the log scale:
-    numerical integration on a grid that is refined where the evidence
-    peaks.  Returns None for a marker without reads.
+    The marker is fitted at each bias outward from 0, each fit started from its
+    inner neighbor's.  Points are then added halfway between the best point and
+    each of its neighbors until the evidence averaged over the bias changes by
+    less than ``BIAS_PROFILE_TOLERANCE`` on the log scale.  This is numerical
+    integration on a grid that is refined where the evidence peaks.  Returns
+    None for a marker without reads.
     """
     reads = marker_reads(depths, ploidies, model)  # the same at every bias
     center = call_marker_at_bias(depths, ploidies, model, reads=reads)
@@ -1798,11 +1818,10 @@ def order_of_names(names: Sequence[str]) -> List[int]:
 def informative_samples(depths: Depths, ploidies: Sequence[int], lowest_ploidy: int = 1) -> np.ndarray:
     """Which samples of a marker are of ``lowest_ploidy`` or more and have at least two reads.
 
-    One read says next to nothing about the overdispersion or F: its chance
-    of showing an allele depends on neither, except through the allelic
-    bias, and below F = 0 through ``PRIOR_FLOOR``.  F has nothing to act on
-    at ploidy 1, so what F is learned from counts samples of ploidy 2 and
-    more.
+    One read says next to nothing about the overdispersion or F.  Its chance of
+    showing an allele depends on neither, except through the allelic bias and,
+    below F = 0, through ``PRIOR_FLOOR``.  F has nothing to act on at ploidy 1,
+    so what F is learned from counts samples of ploidy 2 and more.
     """
     return (np.asarray(ploidies) >= lowest_ploidy) & (np.asarray(depths).sum(axis=1) >= 2)
 
@@ -1821,9 +1840,9 @@ def learning_sample(
 ) -> Tuple[List[np.ndarray], List[int]]:
     """The table the read model is learned from, and its samples' ploidies.
 
-    ``markers`` two-allele markers evenly spaced in the list, and the
-    ``samples`` samples first in ``order_of_names`` (of their positions when
-    no names are given), in that order, so that what is learned does not
+    The sample holds ``markers`` two-allele markers evenly spaced in the list,
+    and the first ``samples`` samples in ``order_of_names`` (of their positions
+    when no names are given), in that order.  What is learned then does not
     depend on the order of the table's columns or on the layout of a plate.
     """
     two_allele = [depths for depths in depths_by_marker if len(depths[0]) == 2]
@@ -1844,14 +1863,15 @@ def learn_table_model(
 ) -> TableModel:
     """Learn the read model, the bias spread and the typical inbreeding from a sample of the table.
 
-    The sample is ``learning_sample``.  A table whose sample holds fewer
-    than ``MIN_GENOTYPES_TO_LEARN`` samples with two reads or more
-    (``informative_genotypes``) gets ``DEFAULT_MODEL`` instead.  The typical
-    F is learned from the markers where both alleles are among the most
-    probable genotypes of samples of ploidy 2 and more with two reads or
-    more (``inbreeding_profile``), and needs as many such samples at those
-    markers.  With fewer, the model keeps the default F prior, the very
-    object ``DEFAULT_MODEL`` holds, which is how ``learn_table`` tells.
+    The sample is ``learning_sample``.  A table whose sample holds fewer than
+    ``MIN_GENOTYPES_TO_LEARN`` samples with two reads or more
+    (``informative_genotypes``) gets ``DEFAULT_MODEL`` instead.  The typical F
+    is learned from the markers where both alleles are among the most probable
+    genotypes of samples of ploidy 2 and more with two reads or more
+    (``inbreeding_profile``), and needs as many such samples at those markers.
+    With fewer, the model keeps the default F prior.  It is the same object
+    that ``DEFAULT_MODEL`` holds, and ``learn_table`` checks for that object to
+    tell whether F was learned.
 
     The overdispersion is found by a one-dimensional search at a starting
     background rate.  The background rate then steps along
@@ -1907,7 +1927,7 @@ def learn_table_model(
                 min(overdispersion * 3, OVERDISPERSION_RANGE[1]),
             )
             # Keep the overdispersion it came with unless the search found a better one.  Every step then makes
-            # the reads more probable, so the steps cannot go round in a circle.
+            # the reads more probable, so the steps cannot cycle.
             overdispersion = max(
                 (overdispersion, searched), key=lambda value: log_likelihood(value, BACKGROUND_RATES[rate_index])
             )
@@ -1996,8 +2016,9 @@ def expected_shares(depths: Depths, ploidies: Sequence[int], model: TableModel) 
 def rank_neighbors(shares_by_sample: np.ndarray, most: int) -> np.ndarray:
     """For every sample, the ``most`` other samples whose shares differ least from its own, nearest first.
 
-    ``shares_by_sample`` is ``[sample, marker]``; the result is ``[sample, neighbor]``.
-    Samples at the same distance are taken in the order of the rows.
+    ``shares_by_sample`` is ``[sample, marker]`` and the result is
+    ``[sample, neighbor]``.  Samples at the same distance are taken in the
+    order of the rows.
     """
     ranked = []
     for sample, own in enumerate(shares_by_sample):
@@ -2096,21 +2117,21 @@ def find_neighbors(
     """Find each sample's neighbors, and how many of them it should use.
 
     A sample of two-allele markers is called without neighbors.  The markers
-    are split in two halves; neighbors ranked on one half give a sample's
-    frequencies at the other, and for each sample the count under which its
-    reads there are most probable wins.  Judging on the markers the neighbors
+    are split in two halves.  Neighbors ranked on one half give a sample's
+    frequencies at the other half, and each sample gets the count under which
+    its reads there are most probable.  Judging on the markers the neighbors
     were ranked on would make them look better than they are.  A sample for
-    which no count beats the table's own frequencies gets no neighbors, and
-    so does every sample of a table with fewer than two usable markers.
+    which no count beats the table's own frequencies gets no neighbors, and so
+    does every sample of a table with fewer than two usable markers.
 
-    The result holds each sample's chosen number of neighbors, ranked on
-    all the sampled markers.  ``sample_names`` (positions when not given)
-    set the order the samples are worked on in, which breaks ties between
-    samples at the same distance.
+    The result holds each sample's chosen number of neighbors, ranked on all
+    the sampled markers.  ``sample_names`` (positions when not given) set the
+    order in which the samples are worked on, which breaks ties between samples
+    at the same distance.
     """
     sample_count = len(ploidies)
     # The work is done with the samples in the order of their names, so that its result does not depend on
-    # the order of the table's columns; the pairs found are then put back in that order.
+    # the order of the table's columns.  The pairs found are then put back in the order of the columns.
     names = sample_names if sample_names is not None else [str(index) for index in range(sample_count)]
     order = np.array(order_of_names(names), dtype=int)
     ploidies = [ploidies[index] for index in order]
@@ -2208,10 +2229,10 @@ def call_marker_with_neighbors(
     rule under which each sample's number of neighbors was chosen.
 
     With the frequencies held, only the inbreeding F is refitted.  It now
-    measures what the neighbors leave unexplained, so the table's prior on
-    F is not used.  This is an EM for F alone: every pass makes the reads
-    more probable, so the passes cannot go round in a circle.  They stop
-    when F moves by less than the tolerance it is fitted to.
+    measures what the neighbors leave unexplained, so the table's prior on F is
+    not used.  This is an EM for F alone.  Every pass makes the reads more
+    probable, so the passes cannot cycle.  They stop when F moves by less than
+    the tolerance it is fitted to.
     """
     if first is None:
         first = call_marker(depths, ploidies, model)
@@ -2294,12 +2315,12 @@ def candidate_ploidies(ploidies: Sequence[int]) -> List[int]:
     Every even ploidy that divides the highest ploidy: 2 and 4 for a
     tetraploid, 2 and 6 for a hexaploid, 2, 4 and 8 for an octoploid.  A
     candidate is kept only if it gives every sample a whole, even number of
-    copies of at least two, so a table that contains diploids has no
-    candidate below its own ploidies.  The genotypes of such a candidate are
-    a subset of the full ploidy's, and no allelic bias makes an ordinary
-    marker look like them.  Twice the ploidy, and four copies in a
-    hexaploid, were tried as candidates and dropped: ordinary simulated
-    markers were given them 6% to 22% of the time.
+    copies of at least two, so a table that contains diploids has no candidate
+    below its own ploidies.  The genotypes of such a candidate are a subset of
+    the full ploidy's, and no allelic bias makes an ordinary marker look like
+    them.  Twice the ploidy, and four copies in a hexaploid, are not
+    candidates, because ordinary simulated markers were given them 6% to 22% of
+    the time.
     """
     highest = max(ploidies)
     candidates = []
@@ -2358,13 +2379,13 @@ MARKERS_PER_WORKER_IN_A_BATCH = 16
 class TableScan:
     """What pass 1 keeps.
 
-    ``contigs`` lists every marker that will get records with the length of
-    its Ref tag, for the VCF headers.  ``learning_depths`` holds the target
-    read counts, ``[sample, allele]``, of the markers the table is learned
-    from, in the order of their ``name_priority``, so that what is learned
-    does not depend on the order of the table.  ``markers_with_reference_tags`` counts
-    the markers found in ``--reference-tags`` and ``has_variants`` says
-    whether any row has a Variants cell.
+    ``contigs`` lists every marker that will get records with the length of its
+    Ref tag, for the VCF headers.  ``learning_depths`` holds the target read
+    counts, ``[sample, allele]``, of the markers the table is learned from, in
+    the order of their ``name_priority``, so that what is learned does not
+    depend on the order of the table.  ``markers_with_reference_tags`` counts
+    the markers found in ``--reference-tags`` and ``has_variants`` says whether
+    any row has a Variants cell.
     """
 
     marker_count: int
@@ -2438,8 +2459,9 @@ def scan_madc(
 ) -> Tuple[TableScan, Callable[[], Iterable[MarkerRows]]]:
     """Pass 1 over a MADC.  Also returns the way to read its markers again for pass 2.
 
-    A MADC whose markers' rows are not together cannot be read a marker at a
-    time; it is then held in memory, and the user is told.
+    When a marker's rows are not together in the MADC, the table cannot be read
+    a marker at a time.  It is then held in memory, and the command prints a
+    note.
     """
     sample_count = len(layout.sample_names)
     read_again = functools.partial(markers_in_file_order, path, layout)
@@ -2461,8 +2483,8 @@ class LearnedTable:
 
     ``markers_for_model`` counts the markers with reads, among the samples
     learned from, that the read model was learned from (0 for the default
-    model); ``inbreeding_learned`` says whether the typical F was learned
-    from the table or is the default model's.
+    model).  ``inbreeding_learned`` says whether the typical F was learned from
+    the table or is the default model's.
     """
 
     model: TableModel
@@ -2480,10 +2502,10 @@ def learn_table(
 ) -> LearnedTable:
     """Learn the read model and, unless switched off, each sample's neighbors from the markers pass 1 kept.
 
-    A table too small to learn the read model from gets the default model
-    and no neighbors: what is too little to learn the one from is too
-    little to choose the other by.  Samples are chosen and ties between
-    them broken by their names, so the order of the columns does not matter.
+    A table too small to learn the read model from gets the default model and
+    no neighbors, because a table too small for the read model is also too
+    small to choose neighbors by.  Samples are chosen and ties between them
+    broken by their names, so the order of the columns does not matter.
     """
     if not scan.learning_depths:
         return LearnedTable(DEFAULT_MODEL, None)
@@ -2586,27 +2608,26 @@ def format_record(
 ) -> Tuple[str, Counter]:
     """Call every sample at one record and format its VCF line.
 
-    ``chromosome`` and ``position`` are the record's CHROM and POS: the
-    marker and a position on its Ref tag, or those of the genome.
-    ``depths`` is ``[sample][allele]`` in the order of ``alleles``, whose
-    first entry is the reference allele.  ``excluded_depths`` holds, per
-    sample, the reads left out of the record (written as XD); None for a
-    haplotype record, which leaves none out.  Returns the line and its QC
-    tallies.
+    ``chromosome`` and ``position`` are the record's CHROM and POS: the marker
+    and a position on its Ref tag, or those of the genome.  ``depths`` is
+    ``[sample][allele]`` in the order of ``alleles``, whose first entry is the
+    reference allele.  ``excluded_depths`` holds, per sample, the reads left
+    out of the record (written as XD).  It is None for a haplotype record,
+    which leaves none out.  Returns the line and its QC tallies.
 
-    The genotype is the most probable one at the sample's ploidy, whatever
-    the number of alleles, and MPP is the probability that it is right; GQ is
-    the same on the Phred scale.
+    The genotype is the most probable one at the sample's ploidy, whatever the
+    number of alleles, and MPP is the probability that it is right.  GQ is the
+    same probability on the Phred scale.
 
-    ``two_allele_model`` is True for the target and for another position
-    with two alleles.  Such a record has its allelic bias fitted, GP and PL
-    written and the two-allele flags added to INFO.  It is False for a
-    haplotype record, also for one that happens to have two alleles, so that
-    every record of that file is called the same way.
+    ``two_allele_model`` is True for the target and for another position with
+    two alleles.  Such a record has its allelic bias fitted, GP and PL written
+    and the two-allele flags added to INFO.  It is False for a haplotype
+    record, including one that happens to have two alleles, so that every
+    record of that file is called the same way.
 
-    Every sample with reads gets a genotype.  How probable it is that its
-    reads fit no genotype is written beside it as OP, and GQ, MPP, DS and GP
-    are given that it is not such an outlier.
+    Every sample with reads gets a genotype.  OP, written beside the genotype,
+    is the probability that the sample's reads fit no genotype.  GQ, MPP, DS
+    and GP assume that the sample is not such an outlier.
 
     A genotype is written as missing, with its other values kept, when the
     sample has fewer than ``min_depth`` reads, has a GQ below
@@ -2745,11 +2766,11 @@ def _first_sequence(rows: Sequence[MadcRow], category: str) -> str:
 def design_as_written(design: Locus, rows: Sequence[MadcRow]) -> Tuple[str, str, int]:
     """A marker's Ref tag, Alt tag and 1-based target position, in the frame of its MADC rows.
 
-    ``generate --remove-primers on`` writes every row without its primers.
-    The Ref row is then the design's Ref tag from the end of the left primer,
-    possibly ending early.  When the table shows that, its Ref and Alt rows
-    are the tags and the target is counted from the first base after the
-    left primer; otherwise the design is used as it is.
+    ``generate --remove-primers on`` writes every row without its primers.  The
+    Ref row is then the design's Ref tag from the end of the left primer,
+    possibly ending early.  When the table shows that, its Ref and Alt rows are
+    the tags and the target is counted from the first base after the left
+    primer.  Otherwise the design is used as it is.
     """
     after_left = len(design.left_primer)
     ref_row, alt_row = _first_sequence(rows, "Ref"), _first_sequence(rows, "Alt")
@@ -2822,7 +2843,7 @@ def process_marker(task: MarkerTask, ploidies: Sequence[int], options: CallOptio
             task.clone_id, rows, counts_by_row, ref_tag, alt_tag, target, ploidies, options, output.tallies, frame
         ):
             add(VCF_ALL, line, tallies)
-        # The target was added first; put the marker's records in position order.
+        # The target was added first, so put the marker's records in position order.
         output.lines[VCF_ALL].sort(key=lambda record: int(record.split("\t", 2)[1]))
 
     if VCF_HAPLOTYPE in options.vcf_types:
@@ -2849,7 +2870,7 @@ def _off_target_records(
 
     A site is a Ref-tag position where at least one row with reads shows a
     base other than the Ref tag's.  Reads are grouped by the base their row
-    shows there; reads of rows that do not show the position are excluded.
+    shows there.  Reads of rows that do not show the position are excluded.
     Insertions and deletions are not written as records.  ``tallies`` gets
     the number of rows with reads that could not be read at all (read_row).
     """
@@ -2922,11 +2943,11 @@ def _haplotype_record(
 ) -> Tuple[Optional[str], Counter, List[Tuple[int, str, str, int]]]:
     """The marker's haplotype record: the Ref tag, then every other tag sequence with reads.
 
-    Rows with the same sequence are added together.  Alternate alleles keep
-    the order of their first row in the MADC.  With a ``frame`` the record
-    is written on the genome; the allele table keeps the sequences of the
-    MADC, which for a marker on the reverse strand are the reverse
-    complements of the record's alleles.
+    Rows with the same sequence are added together.  Alternate alleles keep the
+    order of their first row in the MADC.  With a ``frame`` the record is
+    written on the genome.  The allele table keeps the sequences of the MADC,
+    which for a marker on the reverse strand are the reverse complements of the
+    record's alleles.
 
     A record with an ambiguity code other than N in an allele is not
     written (``None``, counted as ``skipped_ambiguity_code``).  VCF has no
@@ -2988,8 +3009,8 @@ def model_description(learned: LearnedTable, sample_count: int) -> str:
         learned_from = "default values, because the table is too small to learn them from"
     elif not learned.inbreeding_learned:
         learned_from = (
-            "learned from this table except the typical F, the default for lack of samples above ploidy 1 "
-            "with two reads at markers with both alleles called"
+            "learned from this table except the typical F, which is the default because too few samples above "
+            "ploidy 1 have two reads at markers with both alleles called"
         )
     else:
         learned_from = "all learned from this table"
@@ -3025,8 +3046,8 @@ def vcf_header(
         GENOME_COORDINATES_LINE if options.genome_coordinates else MARKER_COORDINATES_LINE,
         "##madcatsModel=" + model_description(learned, len(sample_names)),
         f"##madcatsFilters=min_dp={options.min_depth}, min_gq={options.min_genotype_quality}, "
-        f"max_other_fraction={other_fraction}, max_outlier_probability={outlier_filter}; "
-        "a genotype that fails is written as missing with its other values kept",
+        f"max_other_fraction={other_fraction}, max_outlier_probability={outlier_filter}. "
+        "A genotype that fails a filter is written as missing, and its other values are kept",
     ]
     lines += [
         f"##contig=<ID={name}>" if length is None else f"##contig=<ID={name},length={length}>"
@@ -3037,10 +3058,11 @@ def vcf_header(
     lines += [
         '##INFO=<ID=NS,Number=1,Type=Integer,Description="Samples with a called genotype">',
         '##INFO=<ID=NOUT,Number=1,Type=Integer,Description="Samples that are more probably outliers than any '
-        'genotype (OP above 0.5), whether or not their GT is written. Many at one record point at the record, for '
-        'example alleles that are not read equally or more alleles than the ploidy allows">',
+        'genotype (OP above 0.5), whether or not their GT is written. Many such samples at one record point to a '
+        'problem with the record, for example alleles that are not read equally or more alleles than the ploidy '
+        'allows">',
         '##INFO=<ID=AF,Number=A,Type=Float,Description="Fitted frequency of each alternate allele in the genotype '
-        'prior of the table (samples that use neighbors have their own); below F of 0 the mean share of copies can '
+        'prior of the table (samples that use neighbors have their own). Below F of 0 the mean share of copies can '
         'differ from it">',
         '##INFO=<ID=PMC,Number=1,Type=Float,Description="Estimated proportion of samples with a wrong genotype: '
         'one minus the mean of MPP over the samples with reads, whether or not the genotype passed the filters">',
@@ -3053,20 +3075,20 @@ def vcf_header(
             '##INFO=<ID=BIAS,Number=1,Type=Float,Description="Fitted allelic bias of the reference allele, as updog '
             'reports it: below 1 the reference allele is over-represented among the reads (two-allele records)">',
             '##INFO=<ID=EP,Number=1,Type=Integer,Description="Effective ploidy: the ploidy, among those that divide '
-            "the samples' own, under which the record's reads are most probable. A flag only; GT is at the "
+            "the samples' own, under which the record's reads are most probable. EP is a flag only, and GT is at the "
             'sample\'s own ploidy (two-allele records)">',
             '##INFO=<ID=EPQ,Number=1,Type=Integer,Description="Phred-scaled support for EP over the next best '
             'ploidy">',
         ]
     lines += [
-        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Most probable genotype; allele copies are unphased">',
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Most probable genotype. Allele copies are unphased">',
         '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Reads of each allele">',
         '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Reads used for the call (the sum of AD)">',
     ]
     if two_allele_records:
         lines.append(
-            '##FORMAT=<ID=XD,Number=1,Type=Integer,Description="Reads left out of AD and DP: Other rows at a target, '
-            'rows that do not show the position elsewhere">'
+            '##FORMAT=<ID=XD,Number=1,Type=Integer,Description="Reads left out of AD and DP: reads of Other rows at a '
+            'target, and reads of rows that do not show the position at other records">'
         )
     lines += [
         '##FORMAT=<ID=GQ,Number=1,Type=Integer,Description="Phred-scaled posterior probability that GT is wrong, '
@@ -3074,7 +3096,7 @@ def vcf_header(
         '##FORMAT=<ID=MPP,Number=1,Type=Float,Description="Posterior probability that the whole genotype is right, '
         'given that the sample is not an outlier (see OP)">',
         '##FORMAT=<ID=OP,Number=1,Type=Float,Description="Posterior probability that the sample is an outlier at '
-        'this record: its reads fit none of the genotypes. GT is written all the same unless '
+        'this record: its reads fit none of the genotypes. GT is still written unless '
         '--max-outlier-probability is set">',
         '##FORMAT=<ID=DS,Number=A,Type=Float,Description="Posterior mean number of copies of each alternate allele">',
     ]
@@ -3098,9 +3120,9 @@ def vcf_header(
 def sort_vcf_by_position(path: Path, chromosomes: Sequence[str]) -> None:
     """Put the records of a finished VCF in the order of the genome: ``chromosomes`` as listed, then position.
 
-    The file is not read into memory.  One pass notes where each record
-    starts and how long it is (about 40 bytes a record with the sort), and the records are then
-    copied in order to a new file that takes the place of the old one.
+    The file is not read into memory.  One pass notes where each record starts
+    and how long it is (about 40 bytes a record with the sort), and the records
+    are then copied in order to a new file that takes the place of the old one.
     Records at the same position keep the order they were written in.
     """
     rank_of = {name.encode(): rank for rank, name in enumerate(chromosomes)}
@@ -3111,7 +3133,8 @@ def sort_vcf_by_position(path: Path, chromosomes: Sequence[str]) -> None:
         in_header = True
         for line in handle:
             if in_header:
-                # The header ends with the #CHROM line; a record's CHROM may itself begin with #.
+                # The header ends with the #CHROM line.  A record's CHROM may itself begin with
+                # #.
                 in_header = not line.startswith(b"#CHROM\t")
                 header_end = start + len(line)
             else:
@@ -3139,7 +3162,7 @@ def _fraction(value: str) -> float:
 
 
 def batches(items: Iterable, size: int) -> Iterator[List]:
-    """The items in lists of ``size``; the last may be shorter."""
+    """The items in lists of ``size``.  The last list may be shorter."""
     items = iter(items)
     while True:
         batch = list(itertools.islice(items, size))
@@ -3174,7 +3197,8 @@ def run_call(args: argparse.Namespace) -> int:
     scan, markers = scan_madc(madc, layout, designs)
     if not scan.marker_count:
         raise MadcError(f"MADC has no allele rows: {madc}")
-    # Without genome positions a marker's CloneID is the CHROM of its records; it is always their ID.
+    # Without genome positions a marker's CloneID is the CHROM of its records.  It is always their
+    # ID.
     for clone_id, _ in scan.contigs:
         problem = vcf_name_problem(clone_id, as_chromosome=genome_positions is None)
         if problem:
@@ -3318,18 +3342,18 @@ def run_call(args: argparse.Namespace) -> int:
         if skipped:
             print(
                 f"  {skipped:,} markers have no target record because the designed variant could not be "
-                "identified; see the QC JSON, and give --reference-tags if you have them",
+                "identified. See the QC JSON, and give --reference-tags if you have them",
                 file=sys.stderr,
             )
         unread = tallies.get(("markers", "rows_with_reads_not_read_for_their_length"), 0)
         if unread and vcf_type == VCF_ALL:
             print(
-                f"  {unread:,} rows with reads differ in length from their marker's Ref row and were not read; "
-                "their reads are in XD"
+                f"  {unread:,} rows with reads differ in length from their marker's Ref row and were not read. "
+                "Their reads are in XD"
                 + (
                     ""
                     if scan.has_variants
-                    else ". The MADC has no Variants column, which call needs to read such rows: call a table "
+                    else ". The MADC has no Variants column, which call needs to read these rows. Call a table "
                     "written with generate --remove-primers on with its Variants column"
                 ),
                 file=sys.stderr,
@@ -3338,7 +3362,7 @@ def run_call(args: argparse.Namespace) -> int:
         if not_understood and vcf_type == VCF_ALL:
             print(
                 f"  {not_understood:,} rows with reads have a Variants cell this version of call cannot read and "
-                "were not read; their reads are in XD. Call the table with the madcats version that wrote it",
+                "were not read. Their reads are in XD. Call the table with the madcats version that wrote it",
                 file=sys.stderr,
             )
     without_position = tallies.get(("markers", "skipped_no_genome_position"), 0)
@@ -3351,7 +3375,7 @@ def run_call(args: argparse.Namespace) -> int:
     if not_placed:
         print(
             f"{not_placed:,} markers have no records because their target could not be identified, and the "
-            "position given is that of the target; give --reference-tags if you have them",
+            "position given is that of the target. Give --reference-tags if you have them",
             file=sys.stderr,
         )
     needs_bases = tallies.get(("markers", "skipped_not_placed_target_needs_bases_before_the_tag"), 0)
@@ -3365,7 +3389,7 @@ def run_call(args: argparse.Namespace) -> int:
     if before_start:
         print(
             f"{before_start:,} markers have no records because, at the position and strand given, their tag "
-            "would start before the chromosome; check those lines of the genome positions",
+            "would start before the chromosome. Check those lines of the genome positions",
             file=sys.stderr,
         )
     print(f"Wrote QC to {qc_path}", file=sys.stderr)
@@ -3378,11 +3402,11 @@ def add_call_command(subparsers) -> None:
         help="call genotypes from a MADC and write target, all-variant or haplotype VCFs",
         description=(
             "Estimate each sample's genotype from the read counts in a MADC and write one VCF for each record "
-            "type chosen with --vcf. Ploidy can differ between samples and is the only thing to tell the "
-            "model: the overdispersion, the background-read rate, the allelic bias, the inbreeding and each "
-            "sample's most similar samples are learned from the table. Coordinates are marker-local (CHROM is "
-            "the marker and POS a position on its Ref tag) unless --genome-positions gives each marker's place "
-            "on a genome."
+            "type chosen with --vcf. Ploidy can differ between samples and is the only value the model needs "
+            "from the user. The command learns the overdispersion, the background rate, the allelic bias, the "
+            "inbreeding and each sample's most similar samples from the table. By default, coordinates are "
+            "marker-local: CHROM is the marker and POS is a position on its Ref tag. With --genome-positions, "
+            "the command writes genome coordinates."
         ),
     )
 
@@ -3391,8 +3415,8 @@ def add_call_command(subparsers) -> None:
         "--madc",
         required=True,
         help=(
-            "MADC to call from, plain or gzipped: one written by generate or filter-paralogs, a vendor DArT "
-            "MADC (with or without its starred preamble) or a HapApp fixed-allele-ID MADC"
+            "MADC to call from, plain or gzipped. It can be a MADC written by generate or filter-paralogs, a "
+            "vendor DArT MADC (with or without its starred preamble) or a HapApp fixed-allele-ID MADC"
         ),
     )
     files.add_argument(
@@ -3411,9 +3435,9 @@ def add_call_command(subparsers) -> None:
         default=[VCF_TARGET],
         metavar="TYPE",
         help=(
-            "record types to write, one VCF each; one or more of target (the variant each marker was designed "
-            "for), all (the targets plus every other base substitution in the tags) and haplotype (whole tag "
-            f"sequences as alleles) (default: {VCF_TARGET})"
+            "record types to write, one VCF each. Choose one or more of target (the variant each marker was "
+            "designed for), all (the targets plus every other base substitution in the tags) and haplotype "
+            f"(whole tag sequences as alleles) (default: {VCF_TARGET})"
         ),
     )
     files.add_argument("--qc-output", help="QC JSON (default: PREFIX.qc.json)")
@@ -3430,37 +3454,36 @@ def add_call_command(subparsers) -> None:
     panel.add_argument(
         "--reference-tags",
         help=(
-            "reference-tag CSV of the panel (from design or infer-design); its tags and "
-            "VariantPositionInTagSequence column identify each marker's target. Without it the MADC's Ref and "
-            "Alt rows are used, and a marker whose two tags differ in more than one place gets no target record"
+            "reference-tag CSV of the panel (from design or infer-design). Its tags and "
+            "VariantPositionInTagSequence column identify each marker's target. Without it, call uses the MADC's "
+            "Ref and Alt rows, and a marker whose two tags differ in more than one place gets no target record"
         ),
     )
     panel.add_argument(
         "--genome-positions",
         help=(
-            "table with the columns CloneID, Chrom, Pos and Strand, tab- or comma-separated: for each marker the "
-            "chromosome and 1-based position of its target (the base of a substitution; the base before an "
-            "insertion or deletion, in its leftmost place) and + or - for the strand its tags are on. The VCFs "
-            "are then written in "
-            "genome coordinates, with the alleles of a marker on the - strand reverse-complemented, and a marker "
-            "that is not in the table gets no record. Records are sorted by chromosome, in the order the table "
-            "first names them, and position. Without the table CHROM is the marker and POS a position on its "
-            "Ref tag"
+            "table with the columns CloneID, Chrom, Pos and Strand, tab- or comma-separated. Pos is the 1-based "
+            "position of the marker's target on Chrom: the base of a substitution, or the base before an "
+            "insertion or deletion in its leftmost place. Strand is + or - for the strand the marker's tags are "
+            "on. With this table, call writes the VCFs in genome coordinates and reverse-complements the alleles "
+            "of a marker on the - strand. A marker that is not in the table gets no record. Records are sorted "
+            "by chromosome, in the order the table first names them, and then by position. Without the table, "
+            "CHROM is the marker and POS is a position on its Ref tag"
         ),
     )
     panel.add_argument(
         "--max-indel-length", type=nonnegative_int, default=GAP_BAND_DEFAULT,
         help=(
-            "widest insertion or deletion considered when a row is compared with the Ref tag; use the value "
+            "widest insertion or deletion considered when a row is compared with the Ref tag. Use the value "
             f"given to generate (default: {GAP_BAND_DEFAULT})"
         ),
     )
     panel.add_argument(
         "--no-neighbors", action="store_true",
         help=(
-            "give every sample the table's allele frequencies. By default a sample in a table that mixes "
-            "families, groups or a cline takes its frequencies from the samples most like it, when its own "
-            "reads are more probable that way"
+            "use the table's allele frequencies for every sample. By default, in a table that mixes families, "
+            "groups or a cline, call estimates a sample's allele frequencies from its most similar samples when "
+            "that makes the sample's own reads more probable"
         ),
     )
 
@@ -3476,21 +3499,21 @@ def add_call_command(subparsers) -> None:
     filters.add_argument(
         "--max-other-fraction", type=_fraction, default=None,
         help=(
-            "target and all records: largest share of the sample's reads that may be left out of the call, "
-            "XD (default: no limit)"
+            "largest share of a sample's reads that may be left out of the call (XD), for target and all "
+            "records (default: no limit)"
         ),
     )
     filters.add_argument(
         "--max-outlier-probability", type=_fraction, default=None, metavar="P",
         help=(
-            "largest outlier probability, OP: the probability that the sample's reads at the record fit no "
-            "genotype (default: no limit; every sample with reads gets its most probable genotype)"
+            "largest outlier probability (OP), which is the probability that the sample's reads at the record "
+            "fit no genotype (default: no limit, so every sample with reads gets its most probable genotype)"
         ),
     )
 
     performance = calling.add_argument_group("performance")
     performance.add_argument(
         "--jobs", type=positive_int, default=_default_jobs(),
-        help="worker processes; markers are called independently (default: up to 4)",
+        help="number of worker processes that call markers (default: up to 4)",
     )
     calling.set_defaults(func=run_call)

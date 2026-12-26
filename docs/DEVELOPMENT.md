@@ -1585,10 +1585,9 @@ tile change alone, before the other 0.14.0 changes to how `generate` reads
 rows. On 12 of those samples it wrote, with `--tile-groups off`, the MADC
 and the variants table of 0.13.0, byte for byte. With the default only the
 13 tiled markers differed, and the 8,898 rows of the other 2,987 markers
-were the same. `call --ploidy
-2` then called both tables, and the calls at the tiled markers were set
-beside the genotypes of the published realignment (96 sample-by-marker
-cells have one):
+were the same. `call --ploidy 2` then called both tables, and the calls at
+the tiled markers were set beside the genotypes of the published
+realignment (96 sample-by-marker cells have one):
 
 | Table | Right | Wrong | Not called |
 |---|---|---|---|
@@ -2210,96 +2209,117 @@ shared window is chromosome 12 sequence.
 ## Genotype calling (`call`)
 
 `madcats call` calls genotypes from a MADC and writes VCFs. The user gives
-the ploidy of each sample (`--ploidy`, `--ploidy-file`). The command learns
-the rest of the model from the table. The command and its model are in
-`madcats_call.py`. `call` is the only command that
-needs numpy (`pip install 'madcats[call]'`). Without numpy the other commands
-still run, and `call` stops with a message that names the extra.
+the ploidy of each sample (`--ploidy`, `--ploidy-file`), and the command
+learns the rest of the model from the table. The command and its model are
+in `madcats_call.py`. `call` is the only command that needs numpy
+(`pip install 'madcats[call]'`). Without numpy the other commands still
+run, and `call` stops with a message that names the extra.
 
 Design:
 
-- **Read model.** Read counts follow a Dirichlet-multinomial distribution,
-  which at two alleles is the beta-binomial read model of updog. polyRAD
-  also uses a beta-binomial, without an allelic bias and with a
-  contamination rate in place of the error rate. A background rate allows a
-  read to show an allele the sample does not carry.
+- **Read model.** Read counts follow a Dirichlet-multinomial distribution.
+  At two alleles this is the beta-binomial read model of updog (Gerard et
+  al. 2018). polyRAD (Clark et al. 2019) also uses a beta-binomial, without
+  an allelic bias and with a contamination rate in place of the background
+  rate. The background rate is the chance that a read shows an allele the
+  sample does not carry.
 - **Allelic bias.** A two-allele marker has an allelic bias in the form of
   Gerard et al. (2018). A bias h changes an expected read share s to
-  s / (h (1 - s) + s), after the background rate. The command tries nine
-  values of the log-bias and then refines around the two best.
+  s / (h (1 - s) + s). The command applies the bias after the background
+  rate, as updog does (see "Order of the bias and the background rate").
+  It tries nine values of the log-bias and then refines around the two
+  best.
 - **Genotype prior.** The prior uses the marker's allele frequencies and one
   inbreeding coefficient F. At F = 0 it is Hardy-Weinberg. Above 0 it is the
   Dirichlet-multinomial (Balding and Nichols 1995), which for two alleles is
-  the beta-binomial that updog calls `bb`. Below 0 the allele
-  copies are drawn without replacement from a small pool; F = -1 is the
-  smallest pool, one genotype's worth of copies. Below 0, F measures how
-  evenly a sample's copies are spread, as far as the allele frequencies
-  allow. It is not a model of a
-  family: Mendel gives every child of AA x BB the genotype AB, a draw of two
-  from the pool AABB only two times in three. Where the pool runs out of a
-  rare allele, a floor of 0.001 keeps those genotypes possible, and the
-  expected share of the allele is then above its frequency (0.18 for a
-  frequency of 0.1 at ploidy 4 and F = -1). The user does not choose a
-  population type.
-- **Outliers.** A sample whose reads fit no genotype is an outlier, with a
-  prior probability of 0.001. The command still writes its most probable
+  the beta-binomial that updog calls `bb` (Gerard and Ferrão 2020). The
+  prior is written as a Polya urn (Eggenberger and Polya 1923), so that F
+  can also be below 0. Below 0, the allele copies are drawn without
+  replacement from a small pool. At F = -1 the pool is the smallest possible
+  and holds one genotype's worth of copies. A negative F measures how evenly a sample's copies are spread, as
+  far as the allele frequencies allow. It is not a model of a family. Every
+  child of an AA x BB cross is AB, but two copies drawn from the pool AABB
+  give AB only two times in three. Where the pool runs out of a rare allele,
+  a floor of 0.001 keeps those genotypes possible, and the expected share of
+  the allele is then above its frequency (0.18 for a frequency of 0.1 at
+  ploidy 4 and F = -1). At ploidy 1 there is no F. The command fixes it at
+  0 and leaves F out of a record whose samples with reads are all haploid.
+  The user does not choose a population type. The scale of negative F is
+  new in MADCATS.
+- **Outliers.** A sample whose reads fit no genotype is an outlier. The
+  outlier class is a second component of the mixture, with a prior
+  probability of 0.001. The command still writes the sample's most probable
   genotype and reports the outlier probability (OP) next to it.
 - **Sum over genotypes.** The command sums over all genotypes exactly, for
   any number of alleles, with one convolution per allele on the log scale.
-- **Fitting.** Allele frequencies and F are fitted by
-  expectation-maximization. A new value is kept only where it does not
-  lower the expected log-prior, so no pass lowers the probability of the
-  reads times the prior on F (generalized EM, Dempster et al. 1977). Below F = 0 the expected share of
-  copies is not the best frequency, and taking it as it is could lower the
-  fit. Fits at different biases or ploidies are compared by the
-  log-evidence plus the log-priors of F and the bias, the same quantity
-  each fit maximizes.
-- **Values learned from the table.** Pass 1
-  keeps the target counts of up to 1,000 markers. It picks them by a hash of
-  the CloneID. From 100 of them and up to 150 samples, picked and worked on
-  in the order of a hash of their names, the command learns the
+  This sum is new in MADCATS.
+- **Fitting.** The command fits the allele frequencies and F by
+  expectation-maximization (Dempster et al. 1977). It keeps a new value
+  only where the value does not lower the expected log-prior, so no pass
+  lowers the probability of the reads times the prior on F (generalized
+  EM). The check matters below F = 0, where the expected share of copies is
+  not the best frequency and taking it unchanged could lower the fit. The
+  command compares fits at different biases or ploidies by the log-evidence
+  plus the log-priors of F and the bias, which is the same quantity each
+  fit maximizes.
+- **Values learned from the table.** Pass 1 keeps the target counts of up
+  to 1,000 markers, which it picks by a hash of the CloneID. From 100 of
+  these markers and up to 150 samples, the command learns the
   overdispersion, the background rate, the standard deviation of the
-  log-bias across markers, and the typical F with its width. Neither the
-  order of the markers nor that of the columns changes what is learned. A
-  standard deviation of 0 means no bias is fitted. A table with fewer than
-  300 sample-marker observations of two reads or more gets default values
-  (overdispersion 50, background rate 0.002, no bias, F near 0) and no
-  neighbors. One read says next to nothing about the overdispersion or F.
-  Its chance of showing an allele depends on neither, apart from the
-  allelic bias and, below F = 0, the prior's floor. The typical F is
-  learned from markers where both alleles are among the most probable
-  genotypes of samples of ploidy 2 and more (F does nothing at ploidy 1)
-  with two reads or more. At other markers the fit still gives the
-  missing allele a frequency above 0: from the half copy it keeps for each
-  allele, from a sample with one read of it, or from a haploid that
-  carries it. The homozygotes then favor the highest F, since a diploid is
-  homozygous with probability (1 - p)² at F = 0 and 1 - p at F = 1.
-  Judging by the most probable genotypes is a rule of thumb: a marker can
-  hold some evidence of a rare allele that no single genotype shows. The
-  markers left out still count for the read model. The typical F needs 300
-  of these samples at the markers it is learned from; with fewer it keeps
-  the default (0, width 0.2). The VCF header and the QC JSON say when
-  defaults were used.
-- **Neighbors.** In a table with several
-  groups or families, one allele frequency per marker fits no sample well.
-  The command ranks each sample's nearest neighbors. Each sample uses 0, 5,
-  10, 20, 40 or 80 of them, whichever makes its reads at held-out markers
-  most probable. The command calls a marker with the table's frequencies,
-  sets each sample's frequencies from its neighbors, and fits F again.
-  `--no-neighbors` turns this off. At ploidy 1 there is no F: a haploid's
-  F is fixed at 0 and left out of the VCF.
+  log-bias across markers, and the typical F with its width. This is
+  empirical Bayes. The command takes the log-bias and F to be normally
+  distributed across markers, which is new in MADCATS. It picks the samples
+  by a hash of their names and works on them in that order, so neither the
+  order of the markers nor the order of the columns changes what it learns.
+  A standard deviation of 0 means that no bias is fitted. A table with
+  fewer than 300 sample-marker observations of two reads or more gets
+  default values (overdispersion 50, background rate 0.002, no bias, F near
+  0) and no neighbors. Observations of one read do not count, because one
+  read says next to nothing about the overdispersion or F. Its chance of
+  showing an allele depends on neither, apart from the allelic bias and,
+  below F = 0, the prior's floor.
+
+  The command learns the typical F only from markers where both alleles are
+  among the most probable genotypes of samples of ploidy 2 and more with
+  two reads or more. At the other markers the fit still gives the missing
+  allele a frequency above 0. That frequency comes from the half copy the
+  fit keeps for each allele, from a sample with one read of the allele, or
+  from a haploid that carries it. The homozygotes then favor the highest F,
+  because a diploid is homozygous with probability (1 - p)² at F = 0 and
+  1 - p at F = 1. Judging by the most probable genotypes is a rule of
+  thumb, because a marker can hold some evidence of a rare allele that no
+  single genotype shows. The markers left out still count for the read
+  model. Of the 100 learning markers, this rule leaves out 16 in the DHE
+  MADC, 14 in alfalfa and 22 in sweetpotato. The typical F needs 300 of
+  these samples at the markers it is learned from. With fewer, it keeps the
+  default (0, width 0.2). The VCF header and the QC JSON say when defaults
+  were used.
+- **Neighbors.** In a table with several groups or families, one allele
+  frequency per marker fits no sample well. The command ranks each sample's
+  nearest neighbors, which are the samples most similar to it across
+  markers. Each sample uses 0, 5, 10, 20, 40 or 80 of them, whichever
+  number makes its reads at held-out markers most probable. Borrowing from
+  similar samples is k-nearest-neighbor imputation (Money et al. 2015), and
+  choosing the number on held-out markers is cross-validation. Choosing a
+  number for each sample is new in MADCATS. To call a marker, the command
+  first calls it with the table's frequencies, then sets each sample's
+  frequencies from its neighbors, and fits F again. `--no-neighbors` turns
+  this off.
 - **Effective ploidy.** Two-allele records carry the effective ploidy (EP,
   with quality EPQ). EP is the ploidy, among those that divide the samples'
-  ploidy, under which the reads are most probable. The command reports it
-  and does not filter on it.
-- **VCF fields.** FORMAT has GT, AD, DP, XD, GQ, MPP, OP and DS, plus GP and
-  PL for two-allele records. GQ, MPP, DS and GP assume the sample is not an
-  outlier, the same convention as updog's `maxpostprob` and `prob_outlier`. INFO has
-  NS, NOUT (samples with OP above 0.5), AF, PMC and F, plus BIAS, EP and EPQ
-  for two-allele records. The names OP, NOUT, F, EP and EPQ may change.
-- **Filters.** A genotype is written as missing below `--min-dp` or
-  `--min-gq`, or above `--max-other-fraction`. `--max-outlier-probability`
-  is off by default. The other values of a filtered genotype are kept.
+  ploidy, under which the reads are most probable. The command reports EP
+  and does not filter on it. Comparing ploidies by the evidence of the
+  whole marker is new in MADCATS.
+- **VCF fields.** FORMAT has GT, AD, DP, GQ, MPP, OP and DS. Target and
+  all-site records also have XD, and two-allele records have GP and PL. GQ,
+  MPP, DS and GP assume that the sample is not an outlier, and OP reports
+  the outlier probability separately. INFO has NS, NOUT (samples with OP
+  above 0.5), AF, PMC and F, plus BIAS, EP and EPQ for two-allele records.
+  The names OP, NOUT, F, EP and EPQ may change.
+- **Filters.** The command writes a genotype as missing when it is below
+  `--min-dp` or `--min-gq`, or above `--max-other-fraction`.
+  `--max-outlier-probability` is off by default. The command keeps the
+  other values of a filtered genotype.
 - **Two passes.** Pass 1 reads the MADC one marker at a time and keeps the
   learning markers. Pass 2 calls batches of markers in worker processes and
   writes each batch before reading the next. Memory does not grow with the
@@ -2318,60 +2338,49 @@ Design:
   Chromosomes are in the order the table first names them. The sort keeps
   only the location of each record in memory (about 40 bytes per record
   with the sort itself). Pass 1 also keeps the CloneIDs it has seen.
-- **Input checks.** A CloneID must be a name VCF allows as CHROM (without
-  `--genome-positions`) and as ID, and a `Chrom` must be one it allows as
-  CHROM. A sample name may not hold a tab or a line break. A first line of
-  the ploidy file is a header only if its second column is `ploidy` or
-  `ploidy level`, in any case, so a typo such as `6x`, `NA`, `ploidy=4` or
-  an empty cell is an error and not a skipped header. A Variants cell whose events do not
-  fit is treated like one this version cannot read: the row is left out and
-  counted. An event must sit on the Ref tag with the tag's bases, must
-  change something, and a substitution's new base must be the row's.
-- **Ambiguity codes.** VCF allows only A, C, G, T and N in an allele. A
-  haplotype record with any other ambiguity code in an allele is not
-  written, and is counted in the QC JSON. VCF has no base for "A or G" in
-  an alternate allele, and writing one base for it in REF could make REF
-  the same as an allele that was read. Target and all-site records are
-  written as usual. In the full DHE table 11 of 3,040 markers have such a
-  code.
+- **Input checks.** A CloneID must be a name that VCF allows as CHROM
+  (without `--genome-positions`) and as ID, and a `Chrom` must be a name
+  that VCF allows as CHROM. A sample name may not hold a tab or a line
+  break. The first line of the ploidy file is a header only if its second
+  column is `ploidy` or `ploidy level`, in any case. A typo such as `6x`,
+  `NA`, `ploidy=4` or an empty cell is therefore an error and not a skipped
+  header. The command checks each event of a Variants cell against the Ref
+  tag and the row. An event must sit on the Ref tag with the tag's bases
+  and must change something, and the new base of a substitution must be the
+  row's base. When the events do not fit, the command treats the cell like
+  one that this version cannot read. It leaves the row out and counts it.
+- **Ambiguity codes.** VCF allows only A, C, G, T and N in an allele. The
+  command does not write a haplotype record that has any other ambiguity
+  code in an allele, and it counts the record in the QC JSON. VCF has no
+  base for "A or G" in an alternate allele, and writing one base for it in
+  REF could make REF the same as an allele that was read. Target and
+  all-site records are written as usual. In the full DHE table, 11 of 3,040
+  markers have such a code.
+- **Values set by hand.** We set six values by hand: the prior floor (0.001
+  of the allele frequency), the outlier probability (0.001), the limit of
+  the bias search (7.4-fold), the highest F (0.98), the size of the
+  learning sample and the list of neighbor counts. Moving each one changed
+  accuracy by 0.2 points at most (see "Values set by hand, varied"). The
+  searches also have their own limits, such as the 10 halvings of a
+  frequency step that would make the fit worse. These limits set how long a
+  search tries, not what the model is.
+
+The list names updog and polyRAD where they use the same method, so that a
+user of those tools can relate the two. The references are under
+"Interpretation and references".
 
 Limits of `--genome-positions`:
 
 - The command does not read a genome. REF is the allele of the Ref tag,
   whether or not the genome agrees.
-- A marker missing from the table, or with no identifiable target, gets no
-  record. So does a marker whose target is an insertion or deletion at the
-  start of the tag whose leftmost place depends on bases before the tag, and
-  one whose tag would start before position 1 at the position and strand
-  given. All are counted in the QC JSON.
+- A marker that is missing from the table, or that has no identifiable
+  target, gets no record. The same holds for a marker whose target is an
+  insertion or deletion at the start of the tag, when its leftmost place
+  depends on bases before the tag, and for a marker whose tag would start
+  before position 1 at the position and strand given. The QC JSON counts
+  each of these.
 - Record IDs keep the tag position (`CloneID_20`), and the haplotype allele
   table keeps the MADC sequences.
-
-Methods:
-
-- **Standard methods.** Dirichlet-multinomial read counts with an error
-  rate. An outlier component in the mixture. The Dirichlet-multinomial
-  genotype prior with F (Balding and Nichols 1995), written as a Polya urn
-  (Eggenberger and Polya 1923). Expectation-maximization (Dempster et al.
-  1977). Empirical Bayes for the table-wide values. k-nearest-neighbor
-  allele frequencies (Money et al. 2015), with the number of neighbors
-  chosen by cross-validation. Indel left-alignment (Tan et al. 2015).
-- **From one paper.** The form of the allelic bias (Gerard et al. 2018).
-- **New in MADCATS.** The sum over genotypes by convolution. The scale of
-  negative F. A number of neighbors for each sample. Normal distributions
-  for the log-bias and F across markers. Ploidies compared by the evidence
-  of the whole marker.
-- **Set by hand.** The prior floor (0.001 of the allele frequency), the
-  outlier probability (0.001), the limit of the bias search (7.4-fold), the
-  highest F (0.98), the size of the learning sample and the list of
-  neighbor counts. Moving each changed accuracy by 0.2 points at most (see
-  "Values set by hand, varied"). The searches have their own limits, such
-  as the 10 halvings of a frequency step that would make the fit worse;
-  these set how long a search tries, not what the model is.
-
-updog and polyRAD are named where they use the same method, so that a user
-of those tools can relate the two. The docstring of `madcats_call.py` gives
-the full references.
 
 Tests (`tests/test_call.py`, 105 tests):
 
@@ -2382,30 +2391,34 @@ Tests (`tests/test_call.py`, 105 tests):
   read model matches updog's with and without a bias (largest difference
   6e-12). The prior above F = 0 matches updog's `bb`. Eight complete fits at
   ploidies 2 to 8 give the same genotypes, with posteriors within 0.001.
-- **Against a list of every genotype.** The convolution sum is compared
-  with a direct sum for 2 to 5 alleles and ploidies 2 to 8.
+- **Against a list of every genotype.** The tests compare the convolution
+  sum with a direct sum for 2 to 5 alleles and ploidies 2 to 8.
 - **Stored calls.** `scripts/make_call_golden_fixture.py` writes
-  `tests/fixtures/call_golden.json`: five simulated markers with known
-  genotypes and the calls made of them. The markers are six alleles at 800
-  to 4,000 reads, diploids and tetraploids at one marker, octoploids with
-  two and with four alleles, and samples with random read counts. The tests
-  fit the markers afresh and compare those fits with the stored calls and
-  with the simulated genotypes.
-- **Properties.** No pass of a fit lowers what it maximizes, on markers of
-  a family and with three alleles. What is learned, and each sample's
-  neighbors, do not depend on the order of the columns. F keeps its
-  default at markers where the samples it is learned from show one
-  allele, also when another sample has a single read of the other allele
-  or is a haploid carrying it. One heterozygote, or one homozygote of the
-  other allele, is enough to learn it.
-- **Genome coordinates.** Markers are cut from a simulated genome. Each
-  record's REF must equal the genome at POS, and applying ALT must give the
-  Alt haplotype. This is checked for SNPs and indels on both strands.
+  `tests/fixtures/call_golden.json`, which holds five simulated markers
+  with known genotypes and the calls made from them. The five markers are
+  a marker with six alleles at 800 to 4,000 reads, a marker with diploids
+  and tetraploids together, octoploid markers with two alleles and with
+  four alleles, and a marker where four samples have reads split at random
+  over the alleles. The tests fit the markers again and compare the fits
+  with the stored calls and with the simulated genotypes.
+- **Properties.** No pass of a fit lowers the quantity it maximizes. The
+  tests check this on markers of a family and on markers with three
+  alleles. The learned values and each sample's neighbors do not depend on
+  the order of the columns. F keeps its default at markers where the
+  samples it is learned from show one allele. This holds when another
+  sample has a single read of the other allele or is a haploid that carries
+  it. One heterozygote, or one homozygote of the other allele, is enough to
+  learn F.
+- **Genome coordinates.** The tests cut markers from a simulated genome.
+  Each record's REF must equal the genome at POS, and applying ALT must
+  give the Alt haplotype. The tests check this for SNPs and indels on both
+  strands.
 
-Results. Unless stated, the figures were measured before the bias was
-applied after the background rate. That change moved the mean over the
-benchmark tables by 0.01 points. Timings are from a machine with 2
-processors and vary by up to 30% between runs.
+Results. Unless stated, we measured the figures below with the bias applied
+before the background rate. Calling the benchmark tables with the current
+order moved their mean by 0.01 points (see "Order of the bias and the
+background rate"). Timings are from a machine with 2 processors and vary by
+up to 30% between runs.
 
 *updog's simulator* (R 4.3.3, updog 2.1.7, polyRAD 2.0.1). Nine tables of
 100 samples by 150 two-allele markers. Mean % of genotypes correct:
@@ -2429,11 +2442,11 @@ genotypes correct:
 
 *Potato DArTag against SNP-array genotypes* (current model). 96.6% of
 genotypes match at full depth and 86.6% with reads thinned to a tenth.
-Genotypes with OP of 0.1 or less
-match the array 96.8% of the time (130,754 genotypes). Genotypes with OP
-above 0.5 match 62.4% of the time (194 genotypes). GQ does not pick these
-out: among genotypes with at least 10 reads and GQ of 10 or more, those with
-OP above 0.5 match 63.6% and the rest 97.6%.
+Genotypes with OP of 0.1 or less match the array 96.8% of the time (130,754
+genotypes). Genotypes with OP above 0.5 match 62.4% of the time (194
+genotypes). GQ does not separate these genotypes. Among genotypes with at
+least 10 reads and GQ of 10 or more, those with OP above 0.5 match 63.6% of
+the time and the rest match 97.6%.
 
 *Neighbors.* % of genotypes correct:
 
@@ -2458,20 +2471,19 @@ gain.
 | Alfalfa five times over, 15,000 markers | | 79 MB |
 | Blackberry, 376 samples by 3,015 markers, called as hexaploids | 345 s | 66 MB |
 
-*Genome coordinates on a real MADC.* 564 samples by 380 markers, positions
-from the CloneIDs and made-up strands. All 374 placed markers kept the same
-genotypes as the marker-local run in all three VCFs. bcftools compressed
-and indexed the files without a separate sort. Sorting the 77 MB `all` file
-took 0.2 s.
+*Genome coordinates on a real MADC.* 564 samples by 380 markers, with
+positions taken from the CloneIDs and made-up strands. All 374 placed
+markers kept the same genotypes as in the marker-local run in all three
+VCFs. bcftools compressed and indexed the files without a separate sort.
+Sorting the 77 MB `all` file took 0.2 s.
 
-**Bias applied after the background rate.** The bias was first applied to
-an allele's share of the copies, before the background rate. updog applies
-the bias after its sequencing error, and the test against updog's numbers
-found the difference. With the bias first, a homozygote's reads do
-not depend on the bias. In a table of inbred samples the model then
-explained the few off-allele reads in homozygotes as heterozygotes with a
-strong bias. Simulated tables with no bias (40 markers by 80 samples) show
-this:
+**Order of the bias and the background rate.** `call` applies the bias
+after the background rate, as updog applies it after its sequencing error.
+The other order applies the bias to an allele's share of the copies, before
+the background rate. A homozygote's reads then do not depend on the bias.
+In a table of inbred samples, the model with the bias first explained the
+few off-allele reads in homozygotes as heterozygotes with a strong bias.
+Simulated tables with no bias (40 markers by 80 samples) show this:
 
 | Table | Bias first: learned sd of log-bias, % correct | Bias after (updog) | True read model |
 |---|---|---|---|
@@ -2480,12 +2492,13 @@ this:
 | Tetraploid, 2% of samples not inbred | 1.5, 98.31 | 0, 99.44 | 99.56 |
 | Tetraploid, 10% of samples not inbred | 0.5, 96.84 | 0, 97.78 | 97.88 |
 
-A value of 1.5 is the largest the first pass tries. With updog's order the
-bias also changes the off-allele reads of homozygotes, so a wrong bias no
-longer fits them.
+A value of 1.5 is the largest that pass 1 tries. With the bias after the
+background rate, the bias also changes the off-allele reads of homozygotes,
+so a wrong bias does not fit them.
 
-The 29 benchmark tables were called both ways, each with the model learned
-under that order. Change in % correct with updog's order:
+We called the 29 benchmark tables both ways, each with the model learned
+under that order. Change in % correct with the bias after the background
+rate:
 
 | Group | Tables | Change |
 |---|---:|---|
@@ -2497,15 +2510,17 @@ under that order. Change in % correct with updog's order:
 | All | 29 | +0.01 mean, 3,439 of 552,374 genotypes changed |
 
 The two largest losses are F1 tables. On updog's F1 table the loss is one
-marker of 150 whose bias fits a second mode. At the same overdispersion
-updog's order is ahead (13,257 against 13,226 genotypes correct). On the
-simulated F1 panel the learned width of F explains all but 13 of 71
-genotypes. Calling took 3% more processor time over the 29 tables and
-learning took 9% more. One marker of 564 diploids takes 17 ms instead of 15.
+marker of 150 whose bias fits a second mode. At the same overdispersion,
+the bias after the background rate is ahead (13,257 against 13,226
+genotypes correct). On the simulated F1 panel, the learned width of F
+explains all but 13 of 71 genotypes. With the bias after the background
+rate, calling took 3% more processor time over the 29 tables and learning
+took 9% more. One marker of 564 diploids takes 17 ms instead of 15.
 
 **Low depth.** Simulated Hardy-Weinberg tables of 200 samples by 150
-markers (overdispersion 30, misread rate 0.003; polyRAD 2.0.1 with its own
-overdispersion test). % of genotypes correct at 4 / 8 / 16 reads:
+markers (overdispersion 30 and background rate 0.003, with polyRAD 2.0.1
+using its own overdispersion test). % of genotypes correct at 4 / 8 / 16
+reads:
 
 | Table | `call` | `call`, no bias allowed | polyRAD |
 |---|---|---|---|
@@ -2514,24 +2529,25 @@ overdispersion test). % of genotypes correct at 4 / 8 / 16 reads:
 | Tetraploid, no bias | 63.3 / 71.5 / 80.0 | same | 63.7 / 71.4 / 78.4 |
 | Tetraploid, sd of log-bias 0.5 | 61.7 / 70.4 / 78.9 | 59.6 / 66.4 / 73.0 | 59.4 / 66.4 / 72.7 |
 
-Where the reads have no bias the first pass learns an sd of 0, and the
-calls are those of the model without a bias. Where they have one, `call`
-without a bias is within 0.3 points of polyRAD.
+Where the reads have no bias, pass 1 learns an sd of 0, and the calls are
+those of the model without a bias. Where they have one, `call` without a
+bias is within 0.3 points of polyRAD.
 
 The learned table values cost little at low depth. On six more tables
-(overdispersion 70, sd of log-bias 0.4; diploid and tetraploid at 4, 12 and
-40 reads), calls with the learned values were within 0.04 points of calls
-with the true values, except tetraploids at 4 reads (63.32 against 63.65).
-Learning from every marker and sample of the table did not change that.
-The largest miss seen was an overdispersion of 38 for a true 70
-(tetraploids, 12 reads). It cost 0.12 points.
+(overdispersion 70 and sd of log-bias 0.4, diploid and tetraploid at 4, 12
+and 40 reads), calls with the learned values were within 0.04 points of
+calls with the true values, except for tetraploids at 4 reads (63.32
+against 63.65). Learning from every marker and sample of the table did not
+change that. The largest miss was a learned overdispersion of 38 for a true
+value of 70 (tetraploids, 12 reads), which cost 0.12 points.
 
-**Relatedness from the calls.** Does a prior from similar samples make
-them look more related than they are? Simulated tetraploids, 200 samples by
-400 markers. The genomic relationship matrix (VanRaden 2008) of the most
-probable genotypes was regressed on that of the true genotypes, over all
-pairs of samples. A slope of 1 is unbiased, and below 1 means relatives
-look less related than they are. Slope at 12 / 60 reads:
+**Relatedness from the calls.** A prior from similar samples could make
+samples look more related than they are. We checked this on simulated
+tetraploids, 200 samples by 400 markers. The genomic relationship matrix
+(VanRaden 2008) of the most probable genotypes was regressed on that of the
+true genotypes, over all pairs of samples. A slope of 1 is unbiased, and a
+slope below 1 means that relatives look less related than they are. Slope
+at 12 / 60 reads:
 
 | Population | Table frequencies only | Neighbors | polyRAD, Hardy-Weinberg | polyRAD, population structure |
 |---|---|---|---|---|
@@ -2542,18 +2558,18 @@ look less related than they are. Slope at 12 / 60 reads:
 
 One prior for the whole table pulls every sample toward the table's mean,
 so relatedness is underestimated. Neighbors remove most of that and
-overshoot by 1% at most. In the one population, where there is no
-structure to find, 30 of 200 samples chose any neighbors, the pairs that
-did were 0.004 more related than without neighbors (on a scale where a
-sample with itself is 1), and accuracy was unchanged (76.6%). polyRAD's
-structure prior overshot by 2 to 17% at 12 reads, and in the one population
-its accuracy fell from 76.1% to 74.4%. One simulated table per cell.
+overshoot by 1% at most. The one population has no structure to find, and
+30 of its 200 samples chose any neighbors. The pairs that did were 0.004
+more related than without neighbors (on a scale where a sample with itself
+is 1), and accuracy was unchanged (76.6%). polyRAD's structure prior
+overshot by 2 to 17% at 12 reads, and in the one population its accuracy
+fell from 76.1% to 74.4%. Each cell is one simulated table.
 
-**Values set by hand, varied.** Each value was moved down and up, the
-table's model learned again and every marker called again. Tables: potato
-against the array (full and thinned), two tables from updog's simulator,
-and simulated Hardy-Weinberg, allotetraploid and mixed-population tables.
-Change in % correct:
+**Values set by hand, varied.** We moved each value down and up, learned
+the table's model again and called every marker again. The tables were
+potato against the array (full and thinned), two tables from updog's
+simulator, and simulated Hardy-Weinberg, allotetraploid and
+mixed-population tables. Change in % correct:
 
 | Value | Moved to | Tables | Change |
 |---|---|---:|---|
@@ -2566,83 +2582,17 @@ Change in % correct:
 The other fixed values are grids and tolerances of the searches, not parts
 of the model.
 
-**Additions tested on simulated tables.** Each was suggested by a platform
-paper or by another field (see the references), and tested before any of it
-was built.
+**Additions tested on simulated tables.** Each addition was suggested by a
+platform paper or by another field (see the references). We tested each one
+on simulated tables before writing any code for it.
 
 | Addition | Test | Result |
 |---|---|---|
-| Stray reads drawn from the other samples (cross-contamination, index hopping; Jun et al. 2012) | 3, 10 and 30 stray reads per 1,000 added to diploid and tetraploid tables at 12 and 60 reads | With 3 and with 10 per 1,000, three of four tables scored 0 to 0.35 points below the table without them and one scored 0.8 above, which is the difference between two simulated tables. 30 per 1,000 cost 0.1 to 2.2 points. The learned background rate rose to take them up (0.002 to 0.003, 0.005 and 0.01). Homozygotes in three real tables had 1.6 to 2.8 such reads per 1,000. |
-| An overdispersion for each sample (van de Geijn et al. 2015; Delomas et al. 2021) | Samples simulated with overdispersion from 18 to 262 (5th to 95th percentile, the spread seen in the diploid panel), called in four classes with the table's value and with each class's own | Own values gained 0 points in diploids, 0.1 in tetraploids at 12 reads and 0.3 at 60 reads |
-| A flag for an allele the assay does not capture (Cooke et al. 2016) | 50 of 200 tetraploid markers given a null allele at frequency 0.15 | Samples with every copy captured were called as well as at ordinary markers. No existing flag marks the null markers: effective ploidy differed at 2 of 50 at 15 reads and at none at 60, and no sample was an outlier. |
-| A check of each sample's stated ploidy (Delomas et al. 2021) | 20 of 180 samples given another ploidy than stated (3x and 4x among diploids, 2x and 6x among tetraploids); each sample's reads over 300 markers scored at each ploidy with the fitted frequencies and bias | Every sample was given its true ploidy at 15 and at 60 reads. The closest case was hexaploids among tetraploids at 15 reads. |
-| A separate prior for allopolyploid markers | The prior told each marker's true pattern, against the one prior with F | 1.1 points at 12 reads, 0.6 at 40 |
-
-**Code review fixes (December 2026).** A review of the code found these
-faults. Each is fixed and has a test. A second review of the fixes found
-that three of them broke something or were incomplete (the prior's total,
-ambiguity codes and learning F in mixed-ploidy tables), and two more
-found gaps in learning F at markers with one allele called and in the
-ploidy-file header; the table gives the fixes as they now stand.
-
-| Fault | Fix |
-|---|---|
-| Below F = 0 the step to the expected share of copies could lower the fit: one marker went from -226.3 to -234.7 in log-likelihood | A step is kept only where it does not lower the expected log-prior (generalized EM); the same check on each new F |
-| Fits at different biases were compared without the prior on F that each fit used, which could pick a worse fit | Fits are compared by the log-evidence plus the log-priors of F and the bias (`penalized_log_evidence`), also for EP |
-| An indel at the start of a tag could shift every record of the marker by a base when the repeat it sits in goes on before the tag; a tag could be placed before position 1 | Such markers are not placed and are counted in the QC JSON |
-| Sorting by genome position copied records twice when a chromosome name began with # | The header ends at the #CHROM line |
-| The order of the columns changed which samples were learned from, and broke ties between neighbors | Samples are chosen and worked on in the order of a hash of their names |
-| A ploidy-file typo on the first line (`6x`, `-4`, `NA`, `ploidy=4`, empty) was skipped as a header, and the sample took the default ploidy | Only a first line whose second column is `ploidy` or `ploidy level` is a header |
-| A Variants cell written against other sequences was read as if it fitted, and could write a SNP the row does not carry or REF = ALT | Its events are checked against the tag and the row |
-| 300 samples with one read each passed the threshold for learning; F was fitted for haploids; a table of haploids, or one diploid sample, set the typical F for diploids | Only samples with two reads or more count; F is 0 at ploidy 1 and left out of the VCF; the typical F needs 300 observations above ploidy 1 |
-| Markers where every sample F is learned from is called the same homozygote pulled the typical F toward its highest value, also when one other sample had a single read of the other allele or was a haploid carrying it: such tables learned F = 0.96 with width 0.02 | F is learned from markers where both alleles are among the most probable genotypes of samples of ploidy 2 and more with two reads or more, and the same samples make up its 300 observations. The markers left out still count for the read model |
-| Allele frequencies could add up to more than 1 when every sample was an outlier | They are normalized, and the chance of not being an outlier is worked out directly |
-| CloneIDs or chromosome names that VCF does not allow (a comma, a space) gave files bcftools rejects; ambiguity codes reached ALT | Such names are errors; a haplotype record with an ambiguity code other than N is not written |
-| The prior underflowed at ploidy 48, and (after the first fix) with many alleles at a high F | Kept as logarithms; at F of 0 and above its total has a closed form, below 0 it is a plain sum that cannot underflow |
-| The QC JSON counted markers the model was not learned from | It counts the markers with reads among the samples learned from |
-
-The fit change alone, on the 16 benchmark tables with every table's values
-learned again:
-
-| Tables | Old fit | New fit |
-|---|---:|---:|
-| updog's F1 tetraploid table | 87.78 | 88.42 |
-| Simulated Hardy-Weinberg tetraploids | 78.47 | 78.67 |
-| Ten other tables of 100 samples or more | -0.07 to +0.04 points | |
-| Four tables of 30 hexaploids (Gerard and Ferrao 2020) | -2.29 to +4.40 points | |
-| All 16 tables, 251,032 genotypes | 85.17 | 85.27 |
-
-The swings on 30 hexaploids come from what the first pass learned, which
-the fit also feeds. Called with the same table values, the old and new fits
-differ by -0.20 to +1.20 points on those tables. With all the fixes the 16
-tables give 85.28%. Only the table that uses neighbors moved beyond the
-fit change (78.81 to 78.90), from the samples now being worked on in the
-order of their names.
-
-The checks on each step cost time, and the closed form of the prior's
-total won it back for learning. On three tables, run back to back twice
-with 2 processes and nothing else running, learning took 86.5 s before the
-fixes and 86.0 s after; calling took 7.4 s before and 8.2 s after. Keeping
-one set of worker processes for the model search saved about 1 s per
-table. The second round of fixes changed no genotype on the 16 tables. On
-the small DHE MADC (564 diploids, 380 markers) it left out 2 haplotype
-records with ambiguity codes and changed nothing else. Learning F only
-at markers where both alleles are called changed no learned value and no
-genotype on the 16 tables or on the small DHE MADC. Of the 100 markers F
-is learned from, it leaves out 16 in the DHE MADC, 14 in alfalfa and 22
-in sweetpotato. In alfalfa the typical F stayed at -0.04. In sweetpotato
-it moved from -0.12 to -0.16 (width 0.4), which changed 35 of 67,888
-genotypes at 1,000 markers, none with a posterior above 0.9.
-
-Below F = 0 a fit can stop at a frequency that is not the best one, where
-the way to the better one is worse. A made-up marker shows it (24
-tetraploids at 100 REF reads and six at 50:50, F prior -0.52 with width
-0.05): started from 0.05 instead of the read share, the fit is 5.6 log units
-better and the six balanced samples are called differently. On four
-benchmark tables (815 markers, nearly all fitted below 0) the fit was
-started again from ten other frequencies. No start beat it by more than 0.4
-log units, and the best starts would have got 3 more genotypes right
-(63,563 against 63,560), so the command does not try other starts.
+| Stray reads drawn from the other samples (cross-contamination and index hopping, Jun et al. 2012) | 3, 10 and 30 stray reads per 1,000 added to diploid and tetraploid tables at 12 and 60 reads | With 3 and with 10 per 1,000, three of four tables scored 0 to 0.35 points below the table without stray reads and one scored 0.8 above, which is the difference between two simulated tables. 30 per 1,000 cost 0.1 to 2.2 points. The learned background rate rose to absorb the stray reads (from 0.002 to 0.003, 0.005 and 0.01). Homozygotes in three real tables had 1.6 to 2.8 such reads per 1,000. |
+| An overdispersion for each sample (van de Geijn et al. 2015, Delomas et al. 2021) | Samples simulated with overdispersion from 18 to 262 (5th to 95th percentile, the spread seen in the diploid panel), called in four classes with the table's value and with each class's own value | Own values gained 0 points in diploids, 0.1 in tetraploids at 12 reads and 0.3 at 60 reads |
+| A flag for an allele the assay does not capture (Cooke et al. 2016) | 50 of 200 tetraploid markers given a null allele at frequency 0.15 | Samples with every copy captured were called as well as at ordinary markers. No existing field marks the null markers. The effective ploidy differed at 2 of 50 at 15 reads and at none at 60, and no sample was an outlier. |
+| A check of each sample's stated ploidy (Delomas et al. 2021) | 20 of 180 samples given a ploidy other than the stated one (3x and 4x among diploids, 2x and 6x among tetraploids). Each sample's reads over 300 markers were scored at each ploidy with the fitted frequencies and bias | The highest-scoring ploidy was the true one for every sample at 15 and at 60 reads. The closest case was hexaploids among tetraploids at 15 reads. |
+| A separate prior for allopolyploid markers | A prior given each marker's true pattern, against the one prior with F | Gained 1.1 points at 12 reads and 0.6 at 40 |
 
 Tried and not adopted:
 
@@ -2657,18 +2607,18 @@ Tried and not adopted:
 - Sample groups instead of neighbors.
 - A term for stray reads from other samples, an overdispersion for each
   sample, and a separate prior for allopolyploid markers. The table above
-  has what each would gain.
+  shows what each would gain.
 
 Known limits:
 
-- F1 families with a strong bias. A marker's bias can fit a second mode, and
-  which marker does depends on the learned overdispersion. On updog's F1
+- F1 families with a strong bias. A marker's bias can fit a second mode,
+  and the learned overdispersion decides which markers do. On updog's F1
   tetraploid table this moved 75 of 15,000 genotypes.
 - A table of only inbred tetraploids still learned a small sd of the
   log-bias in one simulation (0.3, with 6 false heterozygotes in 3,200
   genotypes).
-- The first pass is slow for small tables. Learning took 100 s for 120
-  markers by 60 tetraploids, which are called in about 2 s.
+- Pass 1 is slow for small tables. Learning took 100 s for 120 markers by
+  60 tetraploids, and calling them took about 2 s.
 - Haplotype records with ten or more alleles in a diverse panel take 0.1 to
   2 s each.
 - Not yet run: a vendor MADC with a marker's rows apart (only a shuffled
@@ -2676,23 +2626,31 @@ Known limits:
   allopolyploid data with known genotypes. In blackberry the model's
   evidence separated diploids from tetraploids but not hexaploids from
   octoploids.
-- An allele the assay does not capture is not flagged. A sample that
-  carries one gets a genotype of its captured copies only. A depth-based
-  test would have to beat the spread of depth between samples, which at
-  one marker is 20 to 25% of the mean in the alfalfa and diploid tables
-  after scaling by sample and marker, and 43% in sweetpotato. One null copy
-  of four lowers depth by 25%.
-- A sample's stated ploidy is not checked. On simulated tables the fitted
-  model told the true ploidy of every sample (see the additions tested).
-- The overdispersion and the background rate trade off, and which 150
-  samples are learned from moves the pair along that ridge. On the diploid
-  panel (564 samples) five sets of 150 gave an overdispersion of 45 to 57
-  at a background rate of 0.002, and a sixth gave 89 at 0.001. The two ends
-  call 0.19% of genotypes differently. The set the command now uses is the
-  sixth.
-- Below F = 0 a fit can stop at a frequency that is not the best one,
-  where the way to the better one is worse. A made-up marker shows it; on
-  four benchmark tables it cost nothing (see the code review fixes).
+- The command does not flag an allele that the assay does not capture. A
+  sample that carries one gets a genotype of its captured copies only. A
+  depth-based test would have to beat the spread of depth between samples.
+  At one marker this spread is 20 to 25% of the mean in the alfalfa and
+  diploid tables after scaling by sample and marker, and 43% in
+  sweetpotato. One null copy of four lowers depth by 25%.
+- The command does not check a sample's stated ploidy. On simulated tables
+  the fitted model identified the true ploidy of every sample (see
+  "Additions tested on simulated tables").
+- The overdispersion and the background rate trade off, and the choice of
+  the 150 learning samples moves the pair along that ridge. On the diploid
+  panel (564 samples), five sets of 150 gave an overdispersion of 45 to 57
+  at a background rate of 0.002, and a sixth gave 89 at 0.001. The two
+  extremes call 0.19% of genotypes differently. The command uses the sixth
+  set.
+- Below F = 0 a fit can stop at a frequency that is not the best one, when
+  the fit gets worse on the way to the better frequency. A constructed
+  marker shows this (24 tetraploids at 100 REF reads and six at 50:50, F
+  prior -0.52 with width 0.05). Started from 0.05 instead of the read
+  share, the fit is 5.6 log units better and calls the six balanced samples
+  differently. On four benchmark tables (815 markers, nearly all fitted
+  below 0), we started the fit again from ten other frequencies. No start
+  beat the usual one by more than 0.4 log units, and the best starts would
+  have gotten 3 more genotypes right (63,563 against 63,560), so the
+  command does not try other starts.
 - Not measured: whether the background rate should be lower for a MADC that
   `generate` has denoised.
 
@@ -2791,7 +2749,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 362 unit and end-to-end tests across ten files:
+The suite contains 361 unit and end-to-end tests across ten files:
 
 - `test_madcats.py` (93): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (28), `test_read_continuation.py` (27), and `test_reading_ties.py` (16):
@@ -2801,7 +2759,7 @@ The suite contains 362 unit and end-to-end tests across ten files:
   real `mappy` aligner are skipped when `mappy` is not installed)
 - `test_tiled_markers.py` (6): tiled markers across `generate`, `filter-paralogs`, and `call`
   (1 `mappy` test is skipped when `mappy` is not installed)
-- `test_call.py` (106): the genotype caller `call`: its model against updog's numbers, against
+- `test_call.py` (105): the genotype caller `call`: its model against updog's numbers, against
   listings of every genotype and against stored calls, then the command. The file is skipped
   when numpy is not installed, and so are the eight tests in other files that run `call`
 - `test_example.py` (5): bundled `examples/madcats-demo` project against simulated truth

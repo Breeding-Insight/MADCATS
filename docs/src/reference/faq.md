@@ -22,15 +22,11 @@ the two optional, experimental commands require more. [`filter-paralogs`](../com
 requires `mappy`, installed via `pip install 'madcats[genome]'`, and
 [`call`](../commands/call.md) requires NumPy, installed via `pip install 'madcats[call]'`.
 
-### My vendor MADC has negative read counts
+### My MADC has negative read counts
 
-Some vendor MADCs store counts in a signed 8-bit field. Counts of 128–255 appear as the count minus
-256 (so −128 to −1), and counts of 256 or more wrap silently to small positive numbers. The lettuce
-3K delivery has 90,913 negative cells across 1,108 markers, and its largest count is 127.
-Adding 256 to the negatives recovers the 128–255 band, but nothing tells the wrapped larger counts
-from real small ones. `validate` and `filter-paralogs` warn and record this in their reports
-but use the counts as stored. Regenerate the table from the FASTQs with `madcats generate`, or ask
-the vendor for a corrected file.
+A MADC should not contain negative read counts. `validate` and `filter-paralogs` warn when they
+find one, and they use the counts as stored. If your file has negative counts, ask whoever
+supplied it for a corrected copy, or regenerate the table from the FASTQs with `madcats generate`.
 
 ## Running
 
@@ -61,7 +57,8 @@ also runs in parallel across workers.
 
 Pass `--cache-dir`. MADCATS caches per-sample assignment results and keys them by the
 read-assignment settings, so a change to evidence, denoising or output options regenerates from
-cache in a fraction of the time. A change to the panel, tag length, identity, anchor, primer
+cache in a fraction of the time. Each cache records the SHA-256 of its FASTQ, so MADCATS reuses it
+only for the same file content. A change to the panel, tag length, identity, anchor, primer
 mismatches, gapped alignment, partial-read length or tile families starts new caches.
 
 ## Panels

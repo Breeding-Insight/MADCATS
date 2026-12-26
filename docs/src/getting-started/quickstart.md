@@ -39,9 +39,8 @@ madcats generate \
   --output results/project_MADC.csv
 ```
 
-`generate` can also read the design files directly (`--primers` and `--probe-design` instead of
-`--reference-tags`). The default settings are recommended for standard projects, so you do not need
-to supply extra evidence flags.
+The default settings are recommended for standard projects, so you do not need to supply extra
+evidence flags.
 
 This writes three files:
 

@@ -50,7 +50,7 @@ madcats validate \
 | Section | Contents |
 |---------|----------|
 | `sample_overlap` | Samples in each file and in common |
-| `count_overflow` | For each file, the negative count cells, the markers they fall in, and the minimum and maximum count. Negative counts with a maximum of 127 point to signed 8-bit overflow in a vendor file, and the command prints a warning |
+| `count_overflow` | For each file, the negative count cells, the markers they fall in, and the minimum and maximum count. Negative counts with a maximum of 127 point to signed 8-bit overflow, and the command prints a warning |
 | `allele_rows` | Rows in common, precision, recall, generated-only and expected-only counts, `classification_agreement` on shared rows, category counts, and `by_category` precision/recall |
 | `common_row_count_cells` | Exact-match fraction, mean absolute error, Pearson r, and count totals with their ratio over shared rows × shared samples |
 | `nonzero_union_count_cells` | The same agreement statistics over cells nonzero in either file |

@@ -20,8 +20,11 @@ which assigns fixed allele IDs to support cross-project microhaplotype databases
 genotyping pipelines, the HapApp output can then be converted to a VCF and genotyped with
 [BIGr and updog](https://softwarehub.breedinginsight.org/learn/madc-to-vcf.html).
 
-The same codebase supports DArTag, AgriSeq (Ion Torrent), GT-seq, rhAmpSeq, and Flex-Seq capture
-data using only the Python 3 standard library. Every analysis threshold is exposed as a command-line
+MADCATS works with targeted genotyping data from amplicon and capture panels. At minimum, it requires each marker's target variant and flanking
+sequence, or a pre-built reference-tag CSV. For primer-anchored assays, the panel design defines the fixed window that MADCATS counts. When reads do
+not start at a fixed primer boundary, MADCATS selects one window per marker around the target variant from the reads (madcats window-scan and madcats
+normalize-reads). We have tested it on DArTag, AgriSeq (Ion Torrent), GT-seq, rhAmpSeq, and Flex-Seq capture data (see Validation). The core commands
+use only the Python 3 standard library. Every analysis threshold is exposed as a command-line
 option, and each run writes a QC JSON file recording its parameters and per-sample read accounting.
 
 > **A prior MADC is not required.** Generation uses only the FASTQ files and the assay design,
@@ -147,7 +150,7 @@ BIGr) compared with independent reference genotypes.
 | Flex-Seq capture (cranberry) | 95.13% genotype agreement | published population VCF + 20 trios |
 | rhAmpSeq (8 grape families) | 99.92–99.99% family transmission | Mendelian constraints + same-reads head-to-head |
 
-> Important Note: MADCATS has been tested on several published and unpublished DArTag species panels. For the performance across the other targeted genotyping platforms, additional validation is needed on available data.
+> Important Note: Most of our testing has been on DArTag across several published and unpublished species panels. We tested each of the other platforms on one or two datasets, so check your first results on those platforms against known genotypes or replicates.
 
 See [Validation & Accuracy](https://madcats.readthedocs.io/en/latest/reference/validation.html) for details.
 

@@ -20,4 +20,4 @@ python3 madcats_v013.py generate --fastq-dir examples/madcats-demo/fastq \
 The comparison includes every row, category, sequence, annotation and per-sample count.
 No vendor preamble was requested, so version/provenance differences do not affect the files.
 The example has no tile families; tiled panels need `--tile-groups off` for the old assignment
-behaviour. This is regression coverage of one simulated panel, not validation of every real panel.
+behavior. This is regression coverage of one simulated panel, not validation of every real panel.

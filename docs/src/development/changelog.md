@@ -3,91 +3,107 @@
 Notable changes by version. Measurements behind each change are in the
 [development record](https://github.com/Breeding-Insight/MADCATS/blob/main/docs/DEVELOPMENT.md) on GitHub.
 
+## 0.15.0
+
+- **Adapter rows.** `generate --adapter SEQUENCE` lists the rows that contain the sequence that
+  follows the right primer in the reads, in the QC JSON under `adapter_rows`. These rows come from
+  products shorter than the tag, and some of them end before the target. The option does not change
+  any row or count. See [Adapter Rows](../commands/generate.md#adapter-rows).
+- **Right-primer start in the reference tags.** The reference-tag CSV accepts an optional
+  `RightPrimerStartInTagSequence` column, the 1-based position in `RefSequence` where the right
+  primer begins. `generate --remove-primers on` uses it for that marker and infers nothing, so
+  MADCATS can now trim a panel with several amplicon lengths. The position may lie past the end of
+  the tag. `generate` stops if `RefSequence` does not match `RightPrimerSequence` from that
+  position. MADCATS trims a panel without the column as before. See
+  [Right-Primer Start](../getting-started/input-formats.md#right-primer-start).
+- **`design` reports every marker it cannot build.** `design` used to stop at the first such marker.
+  It now checks all markers, prints the number that failed for each reason, and lists them in
+  `OUTPUT.failed_markers.tsv`. The reason says, for example, that the left primer differs from the
+  probe-design sequence by one base. `design` still writes no table when any marker fails.
+- **Right-primer cuts near the end of a row.** `--remove-primers on` no longer removes a row's own
+  bases in three cases. MADCATS cut a row when its last bases happened to match the start of a
+  primer that begins more than 10 bases past the tag. It accepted a deletion at the end of a row
+  from two matching primer bases, and now requires three. It also accepted a deletion that left the
+  row's last base unread. These cases occur at markers whose right primer starts at or just past
+  the end of the tag. A row that ends in 8 or more primer bases is now cut there even when a few
+  bases at the expected position match the primer by chance. One case is cut less often than
+  before: a row with a deletion longer than `--max-indel-length` keeps its primer bases when it
+  holds fewer than 8 of them. With `RightPrimerStartInTagSequence`, the Alt row of a designed
+  deletion longer than `--max-indel-length` can keep its primer bases. Setting `--max-indel-length`
+  to at least the deletion's length trims more of these rows, but it also changes which reads the
+  gapped alignment assigns.
+- **`--leading-anchor` accepts only a sequence or `auto`.** `generate` and `infer-design` stop when
+  the value is anything else. Before, a value such as `off` or `none` was used as the anchor, no
+  read carried it, and the run assigned no reads.
+- **Mixed-length panels.** `generate` now reads each marker's tag length from the reference-tag
+  CSV, so a panel that mixes lengths (for example 71 bp and 109 bp) runs in one command. MADCATS
+  assigns the reads of each tag length as in a single-length panel, so one run writes the same rows
+  as one run per tag length. The QC JSON reports the marker pairs of different lengths that accepted
+  the same reads. `--tag-length` is optional with `--reference-tags`, and `design` accepts a
+  `TagLength` column in the probe design. A single-length panel is read as before. See
+  [Mixed-Length Panels](../commands/generate.md#mixed-length-panels).
+- **Deprecated `--primers` and `--probe-design` in `generate`.** `generate` still builds the panel
+  from the DArT design files and prints a warning with the `design` command to run instead.
+  MADCATS will remove both options in 0.16, so run `design` once and pass the reference-tag CSV
+  with `--reference-tags`. See [`design`](../commands/design.md).
+- **Caches are matched by FASTQ content.** Each cache now records the SHA-256 of its FASTQ, and
+  `generate` reuses a cache only for a file with the same content. Before, a different FASTQ with
+  the same sample ID, size and modification time was read from the old cache. `generate` does not
+  reuse caches written by 0.14.0, so the first run with this version repeats the read pass.
+- **Partial-read identity.** `generate` now applies `--min-identity` to the bases a partial read
+  covers, for example allowing 16 mismatches in an 80 bp read at the default 80%. Before, the limit
+  was rounded down twice and could be one lower (15 in that example). Tables change only where a
+  partial read has exactly as many mismatches as the new limit allows.
+- **Input checks.** `design` and `generate` now stop when the primer CSV's `VariantRef` and
+  `VariantAlt`, given on the tag's strand, describe a different indel from the probe-design bracket.
+  `generate` stops when `--reference-tags` is given with `--primers` or `--probe-design`, when
+  `--qc-output` names the table or its variants file, including through a hard link, and when two
+  FASTQs share one sample ID.
+- **Sample names and provenance.** `--sample-name-field sample_id` now takes sample names from the
+  `sample_id` column of the target metadata, as any field other than `targetid` does. Before,
+  `sample_id` and `filename` gave the FASTQ stem. `--number-match-ids` now appears in the provenance
+  line (`number_match_ids=on`) and in the QC parameters.
+
 ## 0.14.0
 
-- **New optional, experimental command `filter-paralogs` (`madcats_paralogs.py`).** Filters a MADC
-  table (generated by `generate`, delivered by DArT with or without its starred preamble, or
-  renamed by HapApp) against a reference genome. Places each marker using its Ref tag and optional
-  `CHROM_POS` CloneID coordinate, then aligns every distinct haplotype and labels it `on_target`,
-  `paralog`, or `ambiguous`. By default, `paralog` and `ambiguous` rows are dropped (or flagged in
-  a `GenomeLabel` column with `--paralogs flag` / `--ambiguous flag`), while canonical Ref and Alt
-  rows are always retained. Writes `OUTPUT.genome_labels.csv`, `OUTPUT.genome_markers.csv`, and
-  `OUTPUT.qc.json`. Requires the optional `mappy` aligner (`pip install 'madcats[genome]'`),
-  imported only when running this command so core MADCATS remains dependency-free. On the lettuce
-  3K DArTag vendor MADC, kept/dropped read totals agreed with a bwa-mem prototype on 99.4% of
-  reads. Marked experimental in 0.14.0, so its options, defaults, and outputs may change.
-- **`filter-paralogs --clone-positions ignore`.** Excludes CloneID coordinates from marker
-  placement when aligning a MADC against a reference assembly different from the panel's design
-  assembly.
-- **`generate --remove-primers on` (default `off`).** Strips left and right primer sequences from
-  emitted rows and sums counts across rows within the same allele group that become identical.
-  Right-primer start positions are inferred from the panel's amplicon length and each row's
-  alignment to the Ref tag. Read assignment, counting, denoising, and allele classification still
-  run on the full untrimmed tags, while `ClusterConsensusSequence`, `Variants`, `MarkerType`, and
-  the variants sidecar reflect the trimmed sequences. Adds `primer_removal` summary fields to the
-  QC JSON.
-- **Primer-removal safeguards.** `generate --remove-primers on` never trims off the base used to
-  classify a row's target allele (such rows keep their right primer), while rows with an unread
-  target are trimmed where their primer is detected. If right-primer trimming would collapse rows
-  from different allele groups (Ref/RefMatch, Alt/AltMatch, or Other) into the same sequence,
-  non-canonical colliding rows retain their right primer and remain separate so no reads ever move
-  between target alleles (`rows_right_primer_kept_collision`). `generate` prints how many rows kept
-  their right primer and lists them in the QC JSON under `primer_removal.rows_right_primer_kept`.
-- **Unresolved trailing gaps in `generate`.** When a gapped alignment explains a row with fewer
-  edits than substitutions alone but leaves fewer than 12 bases after its last gap, `generate` no
-  longer guesses at fixed offsets. It reads the row only up to the first position where the gap and
-  substitution readings diverge, classifying targets at or after that position as `Other`. Earlier
-  gaps whose following 12 bases match with at most 2 mismatches remain accepted. `Variants` appends
-  `unresolved=k`, `MarkerType` and the variants sidecar gain `unresolved`, and the QC JSON reports
-  these counts under `unresolved_ends`. Because this rule is active by default, default tables
-  differ slightly from 0.13.0.
-- **Read continuation for unresolved targets.** When sequencing reads extend at least 12 bp beyond
-  the tag length, `generate` pools downstream bases across samples and re-evaluates rows whose
-  target lies in an unresolved end over the extended window, settling them as gapped,
-  substitution-only, or still unresolved. Fixed-length `normalize-reads` inputs are unaffected.
-  Adds `read_continuation` metrics to the QC JSON.
-- **Fewer-gap tie-breaking between Ref and Alt alignments.** When gapped alignments to the Ref and
-  Alt tags have equal edit distances, `generate` now selects the alignment with fewer separate gaps
-  (previously Ref always won ties, misclassifying Alt haplotypes with an indel adjacent to the
-  target SNP as `RefMatch` or `Other`).
-- **Consistent Alt-based `Variants` annotations.** Rows classified from an Alt tag alignment now
-  generate their `Variants` column from that alignment (in Ref tag coordinates) so allele category
-  and variant annotations always show the same target base. Indels immediately following a
-  substituted base (`31:G>A;32:CACG>.`) or starting at base 1 (`1:.>GG`, `1:TT>.`) are now encoded
-  without a preceding anchor base so every row can be reconstructed verbatim from its `Variants`
-  tokens.
-- **Tiled-marker read crediting (`--tile-groups auto|declared|off`, default `auto`).** For markers
-  sharing the same tag window on a single amplicon (shared or nested left primers and Ref tags
-  agreeing outside their variant positions), `generate` now credits matching reads to every tile in
-  the family rather than discarding them as ambiguous ties. `auto` links declared `LocusGroup`
-  members and detects undeclared tiles without ever linking markers declared in different groups.
-  `design` now copies `LocusGroup` from the probe design into the reference-tag CSV. Extra tile
-  credits are reported separately under `tile_extra_credits_*` so `reads_assigned_full_length`
-  continues to count each read once. On the lettuce 3K DArTag panel (376 samples), 13 tiled markers
-  across 6 amplicons now match standalone single-marker counts (recovering 11 markers that
-  previously had zero reads and fixing one pair that previously split counts 12,299 / 80,306).
-- **`generate --leading-anchor-mismatches {0,1}` (default `0`).** Keeps 0.13.0 exact-match
-  behavior by default. Setting `1` allows cutting reads lacking an exact anchor match after their
-  unique one-substitution placement (for anchors at least 12 bp long), tracked as
-  `reads_leading_anchor_mismatch`. `infer-design` continues to require exact anchor matches.
-- **Variable-length barcode support in `--leading-anchor auto`.** Auto-detection and the
-  raw-delivery check now sample up to 24 FASTQ files (up from 8) and extract the longest common
-  suffix across per-file prefixes so variable-length inline barcodes no longer leak barcode bases
-  into the detected anchor. With only one or two FASTQ files, `auto` warns not to reuse the
-  detected prefix across other samples.
-- **Fixed `infer-design --leading-anchor` fuzzy pass.** The fuzzy inference pass now strips the
-  leading anchor from raw reads before scanning, matching the exact pass.
-- **Flexible MADC header detection.** MADC readers now locate header rows where `AlleleID` is not
-  the first column (such as HapApp's fixed-allele-ID output starting with `Code_version`).
-- **Signed 8-bit overflow detection.** `validate` and `filter-paralogs` now warn and record
-  `count_overflow` in their QC reports when an input MADC contains negative read counts. Some vendor
-  MADCs store counts in a signed 8-bit byte, causing counts of 128–255 to appear as `count − 256`
-  and counts of 256 or more to wrap silently. Both commands flag negative counts with a maximum of
-  exactly 127 as this overflow signature (seen in 90,913 cells across 1,108 markers in the lettuce
-  3K vendor MADC) and use counts as stored because wrapped values above 255 cannot be recovered.
-- **Cache format 0.8.0.** Existing per-sample caches rebuild once to store continuation summaries
-  and include tile families and leading-anchor mismatch settings in the cache key.
-- **Streamlined CLI help text** across subcommands.
+- **New optional command `filter-paralogs` (experimental).** It drops or flags MADC rows that a
+  reference genome places at another locus, for panels where co-amplified paralogs inflate
+  heterozygosity. It requires the `mappy` aligner (`pip install 'madcats[genome]'`), and its
+  options and outputs may change. See [`filter-paralogs`](../commands/filter-paralogs.md).
+- **`generate --remove-primers on` (default `off`).** MADCATS writes each row without its primers
+  and sums the counts of rows that become identical. A row keeps its right primer when the cut
+  would remove its target base, leave fewer than 10 bp, or merge it with a row of another allele
+  group, and the QC JSON lists those rows. See
+  [Removing Primers](../commands/generate.md#removing-primers).
+- **Unresolved ends.** When a gapped alignment leaves fewer than 12 bp after its last gap, there
+  are too few trailing bases to distinguish an indel from substitutions. `generate` now marks
+  these rows `unresolved` (`unresolved=k` in `Variants`) and classifies them as `Other` when the
+  target falls in the unresolved region. When reads extend at least 12 bp past the tag, MADCATS
+  uses those downstream bases to resolve the alignment where possible. Default tables differ
+  slightly from 0.13.0. See [Classification](../reference/evidence-model.md#classification).
+- **Ref and Alt alignment ties.** When gapped alignments to the Ref and Alt tags need the same
+  number of edits, `generate` now selects the alignment with fewer gaps, classifying Alt haplotypes
+  with an indel adjacent to the target as `AltMatch`. MADCATS also derives `Variants` from the same
+  alignment used for classification, and it writes an indel at base 1 or directly after a
+  substituted base without an anchor base (`1:.>GG`).
+- **Tiled markers (`--tile-groups auto|declared|off`, default `auto`).** When a read matches
+  multiple tiled markers on the same amplicon, `generate` now credits it to each matching tile
+  instead of dropping it as an ambiguous tie. `--tile-groups off` restores the 0.13.0 read
+  assignment. See [Tiled Markers](../getting-started/input-formats.md#tiled-markers).
+- **Leading anchor.** `--leading-anchor auto` now handles inline barcodes of different lengths.
+  `--leading-anchor-mismatches 1` accepts an anchor with one substitution (the default `0` requires
+  an exact match, as in 0.13.0). `infer-design --leading-anchor` now cuts raw reads in its fuzzy
+  pass as well.
+- **gzip level (`merge-pairs --gzip-level`, `generate --cache-gzip-level`, default 6).**
+  `merge-pairs` now writes its merged FASTQs at gzip level 6 instead of 9, and `generate` does the
+  same for the caches in `--cache-dir`. Both steps run faster, and the files are 4% to 6% larger.
+  The level does not change the merged reads or the MADC, and the two options set it from 1
+  (fastest) to 9 (smallest files).
+- **Other changes.** MADC readers accept a header whose first column is not `AlleleID`, as in
+  HapApp's fixed-allele-ID output. `validate` and `filter-paralogs` warn when a MADC contains
+  negative read counts. The cache format is now 0.8.0, so existing caches rebuild once.
+  `generate` also runs faster: three DArTag cohorts took 41% to 47% less time than with 0.13.0.
+  This release also revises the CLI help text across subcommands.
 
 ## 0.13.0
 

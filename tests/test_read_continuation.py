@@ -266,8 +266,8 @@ class PoolingTests(unittest.TestCase):
                 sample, {(0, LATE): 173}, {}, {}, {}, {},
                 continuations={(0, LATE): kept}, continuation_residuals={(0, LATE): residuals},
             )
-            mp._write_cache(cache, original, dummy.stat())
-            loaded = mp._load_cache(cache, sample, dummy.stat())
+            mp._write_cache(cache, original, mp.file_sha256(dummy))
+            loaded = mp._load_cache(cache, sample, mp.file_sha256(dummy))
             self.assertIsNotNone(loaded)
             self.assertEqual(loaded.continuation_residuals, original.continuation_residuals)
         found, length = mp.pooled_continuations([loaded])

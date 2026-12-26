@@ -2263,21 +2263,29 @@ Design:
   plus the log-priors of F and the bias, which is the same quantity each
   fit maximizes.
 - **Values learned from the table.** Pass 1 keeps the target counts of up
-  to 1,000 markers, which it picks by a hash of the CloneID. From 100 of
-  these markers and up to 150 samples, the command learns the
-  overdispersion, the background rate, the standard deviation of the
-  log-bias across markers, and the typical F with its width. This is
-  empirical Bayes. The command takes the log-bias and F to be normally
-  distributed across markers, which is new in MADCATS. It picks the samples
-  by a hash of their names and works on them in that order, so neither the
-  order of the markers nor the order of the columns changes what it learns.
-  A standard deviation of 0 means that no bias is fitted. A table with
-  fewer than 300 sample-marker observations of two reads or more gets
-  default values (overdispersion 50, background rate 0.002, no bias, F near
-  0) and no neighbors. Observations of one read do not count, because one
-  read says next to nothing about the overdispersion or F. Its chance of
-  showing an allele depends on neither, apart from the allelic bias and,
-  below F = 0, the prior's floor.
+  to 1,000 markers, which it picks by a hash of the CloneID. From these
+  markers and up to 150 samples, the command learns the overdispersion, the
+  background rate, the standard deviation of the log-bias across markers,
+  and the typical F with its width. This is empirical Bayes. The command
+  takes the log-bias and F to be normally distributed across markers, which
+  is new in MADCATS. It learns from every kept marker, so a marker added to
+  the MADC or removed from it changes the markers learned from by one at
+  most. It picks the samples by a hash of their names and works on them in
+  that order, so neither the order of the markers nor the order of the
+  columns changes what it learns. A standard deviation of 0 means that no
+  bias is fitted. A table gets default values (overdispersion 50,
+  background rate 0.002, no bias, F near 0) and no neighbors when it has
+  fewer than 300 sample-marker observations of two reads or more, or when
+  those observations come from fewer than three samples. One sample reaches
+  300 observations at 300 markers. A simulated table of one tetraploid then
+  learned a typical F of -1 and stated 99% certainty for genotypes that
+  were right 85% of the time. The floor counts samples and not how evenly
+  their reads are spread, so a table with one deep sample and two samples
+  read at one marker each still passes it. Observations of one read do not
+  count,
+  because one read says next to nothing about the overdispersion or F. Its
+  chance of showing an allele depends on neither, apart from the allelic
+  bias and, below F = 0, the prior's floor.
 
   The command learns the typical F only from markers where both alleles are
   among the most probable genotypes of samples of ploidy 2 and more with
@@ -2289,22 +2297,28 @@ Design:
   1 - p at F = 1. Judging by the most probable genotypes is a rule of
   thumb, because a marker can hold some evidence of a rare allele that no
   single genotype shows. The markers left out still count for the read
-  model. Of the 100 learning markers, this rule leaves out 16 in the DHE
-  MADC, 14 in alfalfa and 22 in sweetpotato. The typical F needs 300 of
-  these samples at the markers it is learned from. With fewer, it keeps the
-  default (0, width 0.2). The VCF header and the QC JSON say when defaults
-  were used.
+  model. Of the 1,000 learning markers, this rule leaves out 93 in the DHE
+  MADC, 98 in alfalfa and 110 in sweetpotato. The typical F needs 300 such
+  observations, from three samples or more, at the markers it is learned
+  from. With fewer, it keeps the default (0, width 0.2). The VCF header and
+  the QC JSON say when defaults were used.
 - **Neighbors.** In a table with several groups or families, one allele
   frequency per marker fits no sample well. The command ranks each sample's
   nearest neighbors, which are the samples most similar to it across
   markers. Each sample uses 0, 5, 10, 20, 40 or 80 of them, whichever
-  number makes its reads at held-out markers most probable. Borrowing from
+  number makes its reads at held-out markers most probable. The command
+  ranks the neighbors on the first half of the kept markers and judges the
+  numbers on the second half, and then the other way around. Borrowing from
   similar samples is k-nearest-neighbor imputation (Money et al. 2015), and
   choosing the number on held-out markers is cross-validation. Choosing a
   number for each sample is new in MADCATS. To call a marker, the command
   first calls it with the table's frequencies, then sets each sample's
-  frequencies from its neighbors, and fits F again. `--no-neighbors` turns
-  this off.
+  frequencies from its neighbors, and fits F again. The second fit does not
+  use the typical F. The command learns the typical F without neighbors, so
+  it includes the excess of homozygotes that mixing groups causes, and the
+  neighbors already account for that excess. `--no-neighbors` turns
+  neighbors off. Samples then still share the values learned from the table
+  and each marker's allele frequencies.
 - **Effective ploidy.** Two-allele records carry the effective ploidy (EP,
   with quality EPQ). EP is the ploidy, among those that divide the samples'
   ploidy, under which the reads are most probable. The command reports EP
@@ -2315,11 +2329,27 @@ Design:
   MPP, DS and GP assume that the sample is not an outlier, and OP reports
   the outlier probability separately. INFO has NS, NOUT (samples with OP
   above 0.5), AF, PMC and F, plus BIAS, EP and EPQ for two-allele records.
+  Many samples with OP above 0.5 at one record point to a problem with the
+  record, for example alleles that are not read equally or more alleles
+  than the ploidy allows. AF is the frequency fitted in the genotype prior.
+  Below F = 0 the mean share of copies can differ from it. When samples use
+  neighbors, each sample has its own prior frequencies, and AF is the mean
+  expected share of copies over the samples. In a table of mixed ploidy, EP
+  is stated for a sample of the highest ploidy. The header descriptions say
+  what each value is, and this record holds the advice on how to use them.
   The names OP, NOUT, F, EP and EPQ may change.
-- **Filters.** The command writes a genotype as missing when it is below
-  `--min-dp` or `--min-gq`, or above `--max-other-fraction`.
-  `--max-outlier-probability` is off by default. The command keeps the
-  other values of a filtered genotype.
+- **Filters.** By default the command filters no sample with reads.
+  `--min-dp` is 1 and `--min-gq` is 0, so every sample with reads gets its
+  most probable genotype, whatever its probability, and MPP and GQ give
+  that probability. We chose these defaults because, in thinned tables, the
+  mean MPP matched the share of genotypes that agree with the full-depth call down
+  to one read, and because a floor on GQ removed heterozygotes far more often
+  than homozygotes (see "Filter defaults"). The command writes a genotype as
+  missing when it is below `--min-dp` or `--min-gq`, or above
+  `--max-other-fraction` or `--max-outlier-probability`. The last two are off
+  by default. The command keeps the other values of a filtered genotype. GQ
+  assumes that the sample is not an outlier, so a filter on GQ alone can keep
+  probable outliers.
 - **Two passes.** Pass 1 reads the MADC one marker at a time and keeps the
   learning markers. Pass 2 calls batches of markers in worker processes and
   writes each batch before reading the next. Memory does not grow with the
@@ -2382,7 +2412,7 @@ Limits of `--genome-positions`:
 - Record IDs keep the tag position (`CloneID_20`), and the haplotype allele
   table keeps the MADC sequences.
 
-Tests (`tests/test_call.py`, 105 tests):
+Tests (`tests/test_call.py`, 111 tests):
 
 - **Against updog 2.1.7.** updog has the same two-allele read model and two
   of the same priors, so its numbers are an independent check.
@@ -2404,7 +2434,12 @@ Tests (`tests/test_call.py`, 105 tests):
 - **Properties.** No pass of a fit lowers the quantity it maximizes. The
   tests check this on markers of a family and on markers with three
   alleles. The learned values and each sample's neighbors do not depend on
-  the order of the columns. F keeps its default at markers where the
+  the order of the columns. A marker taken out of the list changes the
+  learning sample by that marker. The neighbors are ranked on the first
+  markers of the list, and their numbers are judged on its first and second
+  half. A table of two samples gets the default model
+  however many markers it has. With the default filters every sample with
+  reads gets a genotype. F keeps its default at markers where the
   samples it is learned from show one allele. This holds when another
   sample has a single read of the other allele or is a haploid that carries
   it. One heterozygote, or one homozygote of the other allele, is enough to
@@ -2417,8 +2452,11 @@ Tests (`tests/test_call.py`, 105 tests):
 Results. Unless stated, we measured the figures below with the bias applied
 before the background rate. Calling the benchmark tables with the current
 order moved their mean by 0.01 points (see "Order of the bias and the
-background rate"). Timings are from a machine with 2 processors and vary by
-up to 30% between runs.
+background rate"). Unless stated, we also measured them with a learning
+sample of 100 of the kept markers. Learning from every kept marker changed
+0.46% of the genotypes of the alfalfa MADC and 0.05% of the pecan MADC at
+full depth. Timings are from a machine with 2 processors and vary by up to
+30% between runs.
 
 *updog's simulator* (R 4.3.3, updog 2.1.7, polyRAD 2.0.1). Nine tables of
 100 samples by 150 two-allele markers. Mean % of genotypes correct:
@@ -2448,6 +2486,41 @@ genotypes). GQ does not separate these genotypes. Among genotypes with at
 least 10 reads and GQ of 10 or more, those with OP above 0.5 match 63.6% of
 the time and the rest match 97.6%.
 
+*Filter defaults.* We thinned the pecan MADC (376 diploids) to a mean of
+3.8 reads and the alfalfa MADC (356 tetraploids) to 7.6. The reference was
+the certain genotype of the full-depth call (20 reads or more in pecan and
+40 in alfalfa, MPP of 0.99 or more, OP below 0.1). The table therefore
+shows agreement with the same model at full depth, not accuracy against
+independent genotypes. Share of genotypes that agree with the reference
+and mean MPP, by reads after thinning:
+
+| Reads | Pecan, agree | Pecan, mean MPP | Alfalfa, agree | Alfalfa, mean MPP |
+|---|---:|---:|---:|---:|
+| 1 | 0.848 | 0.863 | 0.705 | 0.700 |
+| 2 | 0.908 | 0.909 | 0.719 | 0.713 |
+| 3 to 4 | 0.950 | 0.951 | 0.739 | 0.734 |
+| 5 to 9 | 0.981 | 0.982 | 0.776 | 0.782 |
+| 10 to 19 | 0.992 | 0.991 | 0.841 | 0.855 |
+| 20 to 49 | 0.972 | 0.993 | 0.873 | 0.915 |
+| 50 or more | 0.922 | 0.998 | 0.840 | 0.960 |
+
+Up to 19 reads the mean MPP is within 1.5 points of the share that agrees.
+The default keeps a genotype at every depth above 0, and users can filter
+as their analysis needs. The rows from 20 reads are under "Known limits".
+
+The pecan MADC holds an F1 family of 188 children with both parents. At
+228 markers the full-depth call gives the parents as homozygous for
+different alleles, so Mendel expects every child to be heterozygous. At
+full depth, 96.85% of the children's certain genotypes at these markers
+are heterozygous, and 15 of the 228 markers carry most of the
+disagreement. In the thinned table, GQ of 10 or more kept 19.6% of the
+children's genotypes at these markers at 1 read, 52.3% at 2 reads, 79.9%
+at 3 to 4 and 95.7% at 5 to 9. At the 1,396 markers where both parents are
+called homozygous for the reference allele, it kept 99.8% or more of the
+children's genotypes at each of these depths. A GQ filter at low depth
+therefore removes expected heterozygotes far more often than expected
+homozygotes.
+
 *Neighbors.* % of genotypes correct:
 
 | Table | Without neighbors | With neighbors |
@@ -2470,6 +2543,47 @@ gain.
 | Alfalfa, 615 tetraploids, 2,838 target records | 139 s (44 s learning, 95 s calling) | 77 MB |
 | Alfalfa five times over, 15,000 markers | | 79 MB |
 | Blackberry, 376 samples by 3,015 markers, called as hexaploids | 345 s | 66 MB |
+
+*Learning time* (4 processes, the read model and the typical F without the
+neighbor search). The command learns from every kept marker. The second
+column is the time from 100 of them:
+
+| MADC | Every kept marker (1,000) | 100 markers |
+|---|---:|---:|
+| Pecan, 376 diploids | 41 s | 5 s |
+| DHE, 564 diploids | 39 s | 4 s |
+| Alfalfa, 356 tetraploids | 58 s | 7 s |
+| Sweetpotato, 80 hexaploids | 98 s | 10 s |
+
+The neighbor search took 3 to 4 s on each table. On pecan and alfalfa, ten
+sets of 100 markers gave an overdispersion of 39 to 153 and 86 to 159.
+
+*Markers removed from the MADC.* We removed one kept marker (two runs), or
+a random 5% of the markers, and learned and called the table again. % of
+genotypes that changed:
+
+| Table | One marker, without neighbors | One marker, with neighbors | 5%, without | 5%, with |
+|---|---:|---:|---:|---:|
+| Pecan, full depth | 0 | 0.0003 to 0.0005 | 0.010 | 0.041 |
+| Alfalfa, full depth | 0 | 0.08 to 0.12 | 0 | 0.35 |
+| Pecan, thinned to 3.8 reads | 0.023 | 0.08 to 0.09 | 0.017 | 0.58 |
+| Alfalfa, thinned to 7.6 reads | 0 | 0.60 to 0.68 | 1.26 | 2.36 |
+
+Without neighbors, a change comes from the learned model, which moved in 5
+of the 12 runs. It moved most in thinned alfalfa after the 5% removal,
+where the overdispersion went from 173 to 208 and the sd of the log-bias
+from 0.6 to 0.5. With neighbors, the rest comes from samples that choose
+another number of neighbors. After one marker was removed, 0 to 1 of the
+376 pecan samples and 20 to 41 of the 356 alfalfa samples did so at full
+depth.
+
+Two other ways to pick the markers were less stable. With 100 learning
+markers taken at every tenth position, one removed marker changed 0.09 to
+0.10% of the pecan genotypes and 0.28 to 0.36% of the alfalfa genotypes
+without neighbors. With every other marker in each half of the neighbor
+search, one removed marker changed the number of neighbors of 126 to 192
+samples, and 0.03 to 0.04% of the pecan genotypes and 0.25 to 0.33% of the
+alfalfa genotypes with neighbors at full depth.
 
 *Genome coordinates on a real MADC.* 564 samples by 380 markers, with
 positions taken from the CloneIDs and made-up strands. All 374 placed
@@ -2577,7 +2691,7 @@ mixed-population tables. Change in % correct:
 | Outlier probability, 0.001 | 0.0001 and 0.01 | 5 and 2 | -0.03 to +0.10 |
 | Limit of the log-bias, 2 | 1.5 and 3 | 2 | -0.01 to 0 |
 | Highest F, 0.98 | 0.95 and 0.995 | 2 | -0.01 to +0.11 |
-| Learning sample, 100 markers by 150 samples | 50 by 75 and 200 by 300 | 2 | -0.18 to 0 |
+| Learning sample, measured at 100 markers by 150 samples | 50 by 75 and 200 by 300 | 2 | -0.18 to 0 |
 
 The other fixed values are grids and tolerances of the searches, not parts
 of the model.
@@ -2641,6 +2755,74 @@ Known limits:
   at a background rate of 0.002, and a sixth gave 89 at 0.001. The two
   extremes call 0.19% of genotypes differently. The command uses the sixth
   set.
+- Stated certainty is too high in small polyploid tables. The command
+  treats a marker's fitted allele frequencies, F and bias as known. On
+  simulated Hardy-Weinberg tables (600 markers, 40 reads, three tables per
+  size), the mean MPP of tetraploids was 4.1 to 6.7 points above the share
+  right with 4 samples, 2.0 to 4.7 with 16 and 1.2 to 1.8 with 64. Diploids
+  were within 0.5 points at every size.
+- Stated certainty is too high at 20 reads or more in the thinned pecan and
+  alfalfa tables (see "Filter defaults"). In alfalfa the share that agrees
+  with the full-depth call was 0.873 against a mean MPP of 0.915 at 20 to 49
+  reads, and 0.840 against 0.960 at 50 or more. The gap is concentrated in a
+  few markers. After thinning, 99.7% of the genotypes with 50 reads or more
+  come from the deepest tenth of the markers in both tables. Among the
+  markers with 20 or more genotypes at 20 reads or more, we picked those
+  where 30% or more of these genotypes disagree with the full-depth call.
+  They are 40 of 587 markers in alfalfa and 3 of 88 in pecan, and they hold
+  32% and 69% of the disagreements. Because we picked them by their
+  disagreement, we repeated the pick on a random half of the samples and
+  scored the other half, for three splits. At 20 reads or more, the picked
+  markers disagreed at 52 to 57% of the other half's genotypes in alfalfa
+  and 43 to 48% in pecan, against 9% and 1% at the other markers. Without
+  the picked markers, the mean MPP was 0.6 to 0.9 points above the share
+  that agrees in alfalfa and 0.3 to 0.6 points in pecan, against 3.5 to 3.7
+  and 2.7 to 2.9 points with them. The picked markers also disagree at lower
+  depth (47% agreement at 5 to 9 reads in alfalfa). At these markers the
+  fitted bias differs between the full-depth and the thinned table, by a
+  median factor of 1.8 in alfalfa and from one limit of the search to the
+  other in pecan, so the two tables give different genotypes. In alfalfa,
+  95% of the genotypes at these markers are heterozygous and the median F is
+  -0.41. The three pecan markers have 55 to 89 allele rows in the MADC,
+  against a median of 7 for the markers outside the deepest tenth. A
+  duplicated locus that the assay reads as one marker would look like this.
+  We have not checked these markers against a genome or tested whether depth
+  changes the fit at them, and we do not know which of the two calls is
+  wrong.
+- The typical F learned from a few samples is too low. Simulated diploids
+  at F = 0 learned -0.22, -0.12 and -0.06 on average from 3, 5 and 8
+  samples (500 markers, two tables per size). These values are close to
+  -1 / (2N - 1), which is -0.20, -0.11 and -0.07 and is the bias expected
+  when the allele frequencies come from the same N samples. Tetraploids
+  learned -0.32, -0.18 and -0.10. The floor of three samples does not
+  remove this bias.
+- With neighbors, a record's F is what the neighbors leave unexplained, and
+  it ends at a limit of its search (-1 or 0.98) more often: at 6.3% of the
+  pecan records and 9.2% of the alfalfa records, against 0.5% and 0.3% in
+  the first call. Genotypes at those records were as accurate as without
+  neighbors. Using the typical F in the second fit removed most of these
+  and changed accuracy by 0.04 points at most. We did not adopt it, because
+  it pulled F toward the excess of homozygotes that the neighbors had
+  already explained (median F of 0.11 against 0.01 in simulated diploid
+  groups with an Fst of 0.4).
+- A sample's number of neighbors is a choice among six values, and two of
+  them often fit a sample almost equally well. A small change of the
+  markers then changes the number for some samples, and with it some
+  genotypes at low depth (see "Markers removed from the MADC").
+- Genotypes at low depth are not independent between samples. At one read,
+  81% of the alfalfa genotypes and 86% of the pecan genotypes in the thinned
+  tables are the most probable genotype under the sample's prior. In the two
+  F1 families, pairs of siblings at 1 or 2 reads both disagreed with the
+  full-depth call 3.2 to 3.5 times as often as independent errors would give
+  in pecan and 1.45 times in alfalfa, with or without neighbors. Neighbors
+  add dependence between similar samples. In a simulated panel of 300 samples
+  in three groups, a replicate at 1 or 2 reads agreed with its 40-read
+  replicate 2.7 to 3.9 points more often with neighbors, and it was right 2.6
+  to 3.9 points more often. Where the 40-read replicate of a tetraploid was
+  wrong, the low-depth replicate had the same wrong genotype in 37 to 40% of
+  cells with neighbors and in 33 to 35% without. A check that needs
+  independent calls, such as replicate concordance or parentage, can use a
+  depth filter or `--no-neighbors`.
 - Below F = 0 a fit can stop at a frequency that is not the best one, when
   the fit gets worse on the way to the better frequency. A constructed
   marker shows this (24 tetraploids at 100 REF reads and six at 50:50, F
@@ -2749,7 +2931,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 361 unit and end-to-end tests across ten files:
+The suite contains 367 unit and end-to-end tests across ten files:
 
 - `test_madcats.py` (93): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (28), `test_read_continuation.py` (27), and `test_reading_ties.py` (16):
@@ -2759,7 +2941,7 @@ The suite contains 361 unit and end-to-end tests across ten files:
   real `mappy` aligner are skipped when `mappy` is not installed)
 - `test_tiled_markers.py` (6): tiled markers across `generate`, `filter-paralogs`, and `call`
   (1 `mappy` test is skipped when `mappy` is not installed)
-- `test_call.py` (105): the genotype caller `call`: its model against updog's numbers, against
+- `test_call.py` (111): the genotype caller `call`: its model against updog's numbers, against
   listings of every genotype and against stored calls, then the command. The file is skipped
   when numpy is not installed, and so are the eight tests in other files that run `call`
 - `test_example.py` (5): bundled `examples/madcats-demo` project against simulated truth

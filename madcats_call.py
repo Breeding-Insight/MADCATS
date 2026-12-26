@@ -59,8 +59,8 @@ per allele.
 Values learned from the table (``learn_table_model``).  The command learns
 the overdispersion, the background rate, the spread of the allelic bias
 over markers and the typical F with its width.  A spread of 0 means the
-table shows no bias.  Each value is the one under which the reads of a
-sample of two-allele markers are most probable, with every marker's
+table shows no bias.  Each value is the one under which the reads of the
+two-allele markers that pass 1 kept are most probable, with every marker's
 genotypes, frequencies, F and bias summed or fitted out.  This is empirical
 Bayes.  F is learned only from markers where both alleles are among the
 most probable genotypes of samples of ploidy 2 and more with two reads or
@@ -87,8 +87,8 @@ most similar to it across markers.
     no part in ranking the neighbors, which is cross-validation.  Choosing
     it for each sample, and not once for the table, is new here.
     Each sample's frequencies are set once, from the first call of the
-    marker, and only F is fitted again.  Recomputing the frequencies on
-    every pass could cycle without settling.
+    marker, and only F is fitted again, without the table's typical F.
+    Recomputing the frequencies on every pass could cycle without settling.
     The table's frequency counts as one more neighbor, which keeps a
     frequency away from 0 when no neighbor carries an allele.  This weight
     is set by hand.  Counting it as 0, 1 or 2 neighbors changed accuracy by
@@ -242,8 +242,11 @@ CONCRETE_BASES = frozenset("ACGT")
 VCF_BASES = frozenset("ACGTN")  # the bases VCF allows in an allele (VCF 4.3, section 1.6.1)
 
 DEFAULT_PLOIDY = 2
-DEFAULT_MIN_DEPTH = 10
-DEFAULT_MIN_GENOTYPE_QUALITY = 10
+# By default no genotype with reads is filtered.  In thinned tables the mean MPP matched the share of genotypes
+# that agree with the full-depth call down to one read, and a floor on GQ removed heterozygotes far more often
+# than homozygotes.
+DEFAULT_MIN_DEPTH = 1
+DEFAULT_MIN_GENOTYPE_QUALITY = 0
 MAX_GENOTYPE_QUALITY = 99
 MAX_PHRED_LIKELIHOOD = 99999
 # A record is listed in the QC report when at least this share of its reads was left out.
@@ -1584,13 +1587,17 @@ def call_marker(depths: Depths, ploidies: Sequence[int], model: TableModel) -> O
 # Values learned from the table
 # ---------------------------------------------------------------------------
 
-MARKERS_SAMPLED = 100
 SAMPLES_SAMPLED = 150
 # A table whose sample holds fewer genotypes (samples with two reads or more at
 # a marker) than this is too small to learn from, and gets the default model.
 # Simulated tables of 300 genotypes and more gave back an overdispersion of 61
 # to 156 for a true 100.  Tables of 32 and 96 gave 10 to 165.
 MIN_GENOTYPES_TO_LEARN = 300
+# The genotypes must also come from at least this many samples.  One sample
+# reaches 300 genotypes at 300 markers.  A simulated table of one tetraploid
+# then learned an overdispersion of 227 to 1,060 for a true 50 and a typical F
+# of -1, and stated 99% certainty for genotypes that were right 85% of the time.
+MIN_SAMPLES_TO_LEARN = 3
 # The default: an overdispersion and a background rate in the middle of what
 # DArTag tables have shown (39 to 101, and 0.0005 to 0.004), no allelic bias,
 # and markers near Hardy-Weinberg proportions.
@@ -1826,36 +1833,46 @@ def informative_samples(depths: Depths, ploidies: Sequence[int], lowest_ploidy: 
     return (np.asarray(ploidies) >= lowest_ploidy) & (np.asarray(depths).sum(axis=1) >= 2)
 
 
-def informative_genotypes(depths_by_marker: Sequence[Depths], ploidies: Sequence[int], lowest_ploidy: int = 1) -> int:
-    """``informative_samples`` summed over markers."""
-    return sum(int(informative_samples(depths, ploidies, lowest_ploidy).sum()) for depths in depths_by_marker)
+def enough_to_learn(depths_by_marker: Sequence[Depths], ploidies: Sequence[int], lowest_ploidy: int = 1) -> bool:
+    """Whether the markers hold enough genotypes, from enough samples, to learn from.
+
+    A genotype is a sample at a marker where it is one of
+    ``informative_samples``.  The markers need ``MIN_GENOTYPES_TO_LEARN`` of
+    them, from ``MIN_SAMPLES_TO_LEARN`` different samples or more.
+    """
+    markers_per_sample = np.zeros(len(ploidies), dtype=int)
+    for depths in depths_by_marker:
+        markers_per_sample += informative_samples(depths, ploidies, lowest_ploidy)
+    return (
+        int(markers_per_sample.sum()) >= MIN_GENOTYPES_TO_LEARN
+        and np.count_nonzero(markers_per_sample) >= MIN_SAMPLES_TO_LEARN
+    )
 
 
 def learning_sample(
     depths_by_marker: Sequence[Depths],
     ploidies: Sequence[int],
     sample_names: Optional[Sequence[str]],
-    markers: int,
     samples: int,
 ) -> Tuple[List[np.ndarray], List[int]]:
     """The table the read model is learned from, and its samples' ploidies.
 
-    The sample holds ``markers`` two-allele markers evenly spaced in the list,
-    and the first ``samples`` samples in ``order_of_names`` (of their positions
-    when no names are given), in that order.  What is learned then does not
-    depend on the order of the table's columns or on the layout of a plate.
+    The sample holds every two-allele marker in the list and the first
+    ``samples`` samples in ``order_of_names`` (of their positions when no names
+    are given), in that order.  What is learned then does not depend on the
+    order of the table's columns or on the layout of a plate.  Taking every
+    marker, and not every n-th, means that a marker added to the list or
+    taken out of it changes the sample by that one marker.
     """
     two_allele = [depths for depths in depths_by_marker if len(depths[0]) == 2]
-    chosen = two_allele[:: max(1, len(two_allele) // markers)][:markers]
     names = sample_names if sample_names is not None else [str(index) for index in range(len(ploidies))]
     kept = order_of_names(names)[:samples]
-    return [np.asarray(depths)[kept] for depths in chosen], [ploidies[index] for index in kept]
+    return [np.asarray(depths)[kept] for depths in two_allele], [ploidies[index] for index in kept]
 
 
 def learn_table_model(
     depths_by_marker: Sequence[Depths],
     ploidies: Sequence[int],
-    markers: int = MARKERS_SAMPLED,
     samples: int = SAMPLES_SAMPLED,
     workers: int = 2,
     report: Optional[Callable[[str], None]] = None,
@@ -1863,12 +1880,12 @@ def learn_table_model(
 ) -> TableModel:
     """Learn the read model, the bias spread and the typical inbreeding from a sample of the table.
 
-    The sample is ``learning_sample``.  A table whose sample holds fewer than
-    ``MIN_GENOTYPES_TO_LEARN`` samples with two reads or more
-    (``informative_genotypes``) gets ``DEFAULT_MODEL`` instead.  The typical F
-    is learned from the markers where both alleles are among the most probable
-    genotypes of samples of ploidy 2 and more with two reads or more
-    (``inbreeding_profile``), and needs as many such samples at those markers.
+    The sample is ``learning_sample``.  A table whose sample does not hold
+    enough genotypes from enough samples (``enough_to_learn``) gets
+    ``DEFAULT_MODEL`` instead.  The typical F is learned from the markers where
+    both alleles are among the most probable genotypes of samples of ploidy 2
+    and more with two reads or more (``inbreeding_profile``), and needs as
+    many such genotypes, from as many samples, at those markers.
     With fewer, the model keeps the default F prior.  It is the same object
     that ``DEFAULT_MODEL`` holds, and ``learn_table`` checks for that object to
     tell whether F was learned.
@@ -1882,10 +1899,10 @@ def learn_table_model(
 
     ``report`` receives one line per read model tried.
     """
-    sample, ploidies = learning_sample(depths_by_marker, ploidies, sample_names, markers, samples)
-    if informative_genotypes(sample, ploidies) < MIN_GENOTYPES_TO_LEARN:
+    sample, ploidies = learning_sample(depths_by_marker, ploidies, sample_names, samples)
+    if not enough_to_learn(sample, ploidies):
         if report:
-            report("too few genotypes to learn from: the default model is used")
+            report("too few genotypes or samples to learn from: the default model is used")
         return DEFAULT_MODEL
     with Pool(workers) as pool:   # one set of worker processes for every read model tried
         tried: Dict[Tuple[float, float], NormalFit] = {}
@@ -1935,7 +1952,7 @@ def learn_table_model(
         model = TableModel(overdispersion, background_rate, log_bias_sd=tried[overdispersion, background_rate].width)
         grid, log_evidences, profiled = profiles_of_markers(inbreeding_profile, sample, ploidies, model, pool)
         profiled_depths = [sample[index] for index in profiled]
-        if informative_genotypes(profiled_depths, ploidies, lowest_ploidy=2) < MIN_GENOTYPES_TO_LEARN:
+        if not enough_to_learn(profiled_depths, ploidies, lowest_ploidy=2):
             if report:
                 report("too few samples of ploidy 2 and more with two reads at markers with both alleles called "
                        "to learn the typical inbreeding: the default is used")
@@ -1952,7 +1969,6 @@ def learn_table_model(
 
 NEIGHBOR_COUNTS = (0, 5, 10, 20, 40, 80)
 MARKERS_FOR_RANKING = 1000
-MARKERS_FOR_CHOOSING = 250
 # A sample's frequencies are kept this far from 0 and 1.
 FREQUENCY_LIMIT = 0.0005
 
@@ -2116,10 +2132,13 @@ def find_neighbors(
 ) -> Neighbors:
     """Find each sample's neighbors, and how many of them it should use.
 
-    A sample of two-allele markers is called without neighbors.  The markers
-    are split in two halves.  Neighbors ranked on one half give a sample's
-    frequencies at the other half, and each sample gets the count under which
-    its reads there are most probable.  Judging on the markers the neighbors
+    The first ``MARKERS_FOR_RANKING`` two-allele markers are called without
+    neighbors.  The markers are split into the first and the second half of
+    the list.  Neighbors ranked on one half give a sample's frequencies at the
+    other half, and each sample gets the count under which its reads there
+    are most probable.  A marker taken out of the list then moves one marker
+    from one half to the other, where taking every other marker for a half
+    would swap every marker after it.  Judging on the markers the neighbors
     were ranked on would make them look better than they are.  A sample for
     which no count beats the table's own frequencies gets no neighbors, and so
     does every sample of a table with fewer than two usable markers.
@@ -2136,7 +2155,7 @@ def find_neighbors(
     order = np.array(order_of_names(names), dtype=int)
     ploidies = [ploidies[index] for index in order]
     two_allele = [np.asarray(depths)[order] for depths in depths_by_marker if len(depths[0]) == 2]
-    sampled = two_allele[:: max(1, len(two_allele) // MARKERS_FOR_RANKING)][:MARKERS_FOR_RANKING]
+    sampled = two_allele[:MARKERS_FOR_RANKING]
     counts = [count for count in NEIGHBOR_COUNTS if count < sample_count]
     with Pool(workers) as pool:
         called = pool.map(functools.partial(expected_shares, ploidies=ploidies, model=model), sampled, chunksize=8)
@@ -2145,11 +2164,11 @@ def find_neighbors(
         nobody = np.array([], dtype=int)
         return Neighbors(nobody, nobody, 0)
 
-    halves = (called[0::2], called[1::2])
-    judged_step = max(1, len(halves[0]) // (MARKERS_FOR_CHOOSING // 2))
+    middle = len(called) // 2
+    halves = (called[:middle], called[middle:])
     ranked_on_half = [rank_neighbors(shares_by_sample(half), counts[-1]) for half in halves]
-    log_likelihoods = count_log_likelihoods(halves[1][::judged_step], ranked_on_half[0], counts, ploidies, model)
-    log_likelihoods += count_log_likelihoods(halves[0][::judged_step], ranked_on_half[1], counts, ploidies, model)
+    log_likelihoods = count_log_likelihoods(halves[1], ranked_on_half[0], counts, ploidies, model)
+    log_likelihoods += count_log_likelihoods(halves[0], ranked_on_half[1], counts, ploidies, model)
     chosen = np.array(counts)[np.argmax(log_likelihoods, axis=1)]
 
     ranked = rank_neighbors(shares_by_sample(called), counts[-1])
@@ -2512,9 +2531,7 @@ def learn_table(
     model = learn_table_model(scan.learning_depths, ploidies, workers=jobs, sample_names=sample_names)
     if model is DEFAULT_MODEL:
         return LearnedTable(model, None)
-    sample, _ = learning_sample(
-        scan.learning_depths, ploidies, sample_names, MARKERS_SAMPLED, SAMPLES_SAMPLED
-    )
+    sample, _ = learning_sample(scan.learning_depths, ploidies, sample_names, SAMPLES_SAMPLED)
     markers_for_model = sum(bool(depths.any()) for depths in sample)
     inbreeding_learned = model.inbreeding_prior is not DEFAULT_MODEL.inbreeding_prior
     neighbors = None
@@ -3002,6 +3019,13 @@ GENOME_COORDINATES_LINE = (
 )
 
 
+NEIGHBOR_F_NOTE = (
+    ". Because samples use neighbors, each record's F is fitted again without the typical F, after the samples' "
+    f"allele frequencies are set from their neighbors. It can end at a limit of its search ({LOWEST_INBREEDING:g} "
+    f"or {HIGHEST_INBREEDING:g})"
+)
+
+
 def model_description(learned: LearnedTable, sample_count: int) -> str:
     """One line for the VCF header and the QC report that says what the genotypes were called with."""
     model = learned.model
@@ -3021,6 +3045,7 @@ def model_description(learned: LearnedTable, sample_count: int) -> str:
         f"log_bias_sd={model.log_bias_sd:g}, typical_F={model.inbreeding_prior.center:g} "
         f"(width {model.inbreeding_prior.width:g}), "
         f"samples_with_neighbors={learned.samples_with_neighbors} of {sample_count}"
+        + (NEIGHBOR_F_NOTE if learned.samples_with_neighbors else "")
     )
 
 
@@ -3047,7 +3072,8 @@ def vcf_header(
         "##madcatsModel=" + model_description(learned, len(sample_names)),
         f"##madcatsFilters=min_dp={options.min_depth}, min_gq={options.min_genotype_quality}, "
         f"max_other_fraction={other_fraction}, max_outlier_probability={outlier_filter}. "
-        "A genotype that fails a filter is written as missing, and its other values are kept",
+        "A genotype that fails a filter is written as missing, and its other values are kept. Every other sample "
+        "with reads has its most probable genotype, whatever its probability",
     ]
     lines += [
         f"##contig=<ID={name}>" if length is None else f"##contig=<ID={name},length={length}>"
@@ -3056,33 +3082,30 @@ def vcf_header(
     if two_allele_records:
         lines.append('##INFO=<ID=TARGET,Number=0,Type=Flag,Description="The variant the marker was designed for">')
     lines += [
-        '##INFO=<ID=NS,Number=1,Type=Integer,Description="Samples with a called genotype">',
-        '##INFO=<ID=NOUT,Number=1,Type=Integer,Description="Samples that are more probably outliers than any '
-        'genotype (OP above 0.5), whether or not their GT is written. Many such samples at one record point to a '
-        'problem with the record, for example alleles that are not read equally or more alleles than the ploidy '
-        'allows">',
-        '##INFO=<ID=AF,Number=A,Type=Float,Description="Fitted frequency of each alternate allele in the genotype '
-        'prior of the table (samples that use neighbors have their own). Below F of 0 the mean share of copies can '
-        'differ from it">',
+        '##INFO=<ID=NS,Number=1,Type=Integer,Description="Number of samples with a called genotype">',
+        '##INFO=<ID=NOUT,Number=1,Type=Integer,Description="Number of samples with OP above 0.5, whether or not '
+        'their GT is written">',
+        '##INFO=<ID=AF,Number=A,Type=Float,Description="Estimated frequency of each alternate allele, from the '
+        'fitted model and not from the genotypes in GT">',
         '##INFO=<ID=PMC,Number=1,Type=Float,Description="Estimated proportion of samples with a wrong genotype: '
         'one minus the mean of MPP over the samples with reads, whether or not the genotype passed the filters">',
-        '##INFO=<ID=F,Number=1,Type=Float,Description="Fitted inbreeding of the record: above 0 an excess of '
-        'homozygotes, below 0 an excess of heterozygotes (-1 is the most even spread of copies the allele '
-        'frequencies allow)">',
+        '##INFO=<ID=F,Number=1,Type=Float,Description="Fitted inbreeding of the record in the genotype prior: '
+        'above 0 an excess of homozygotes, below 0 an excess of heterozygotes">',
     ]
     if two_allele_records:
         lines += [
-            '##INFO=<ID=BIAS,Number=1,Type=Float,Description="Fitted allelic bias of the reference allele, as updog '
-            'reports it: below 1 the reference allele is over-represented among the reads (two-allele records)">',
+            '##INFO=<ID=BIAS,Number=1,Type=Float,Description="Fitted allelic bias, as updog reports it: below 1 the '
+            'reads favor the reference allele and above 1 the alternate allele (two-allele records)">',
             '##INFO=<ID=EP,Number=1,Type=Integer,Description="Effective ploidy: the ploidy, among those that divide '
-            "the samples' own, under which the record's reads are most probable. EP is a flag only, and GT is at the "
-            'sample\'s own ploidy (two-allele records)">',
+            "the samples' own, under which the record's reads are most probable. In a table of mixed ploidy it is "
+            'stated for a sample of the highest ploidy. EP is a flag only, and GT is at the sample\'s own ploidy '
+            '(two-allele records)">',
             '##INFO=<ID=EPQ,Number=1,Type=Integer,Description="Phred-scaled support for EP over the next best '
             'ploidy">',
         ]
     lines += [
         '##FORMAT=<ID=GT,Number=1,Type=String,Description="Most probable genotype. Allele copies are unphased">',
-        '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Reads of each allele">',
+        '##FORMAT=<ID=AD,Number=R,Type=Integer,Description="Reads of each allele, REF first">',
         '##FORMAT=<ID=DP,Number=1,Type=Integer,Description="Reads used for the call (the sum of AD)">',
     ]
     if two_allele_records:
@@ -3098,14 +3121,15 @@ def vcf_header(
         '##FORMAT=<ID=OP,Number=1,Type=Float,Description="Posterior probability that the sample is an outlier at '
         'this record: its reads fit none of the genotypes. GT is still written unless '
         '--max-outlier-probability is set">',
-        '##FORMAT=<ID=DS,Number=A,Type=Float,Description="Posterior mean number of copies of each alternate allele">',
+        '##FORMAT=<ID=DS,Number=A,Type=Float,Description="Posterior mean number of copies of each alternate allele, '
+        'given that the sample is not an outlier">',
     ]
     if two_allele_records:
         lines += [
-            '##FORMAT=<ID=GP,Number=G,Type=Float,Description="Posterior probability of each genotype, given that '
-            'the sample is not an outlier (two-allele records)">',
-            '##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Phred-scaled likelihood of each genotype, before the '
-            'prior (two-allele records)">',
+            '##FORMAT=<ID=GP,Number=G,Type=Float,Description="Posterior probability of each genotype, from no copy '
+            'of the alternate allele to all copies, given that the sample is not an outlier (two-allele records)">',
+            '##FORMAT=<ID=PL,Number=G,Type=Integer,Description="Phred-scaled likelihood of each genotype relative '
+            'to the most likely one, in the order of GP and before the prior (two-allele records)">',
         ]
     columns = ["#CHROM", "POS", "ID", "REF", "ALT", "QUAL", "FILTER", "INFO", "FORMAT"]
     lines.append("\t".join(columns + list(sample_names)))
@@ -3483,18 +3507,27 @@ def add_call_command(subparsers) -> None:
         help=(
             "use the table's allele frequencies for every sample. By default, in a table that mixes families, "
             "groups or a cline, call estimates a sample's allele frequencies from its most similar samples when "
-            "that makes the sample's own reads more probable"
+            "that makes the sample's own reads more probable. With this option, samples still share the values "
+            "learned from the table and each record's allele frequencies"
         ),
     )
 
-    filters = calling.add_argument_group("filters (a genotype that fails one is written as missing)")
+    filters = calling.add_argument_group(
+        "filters (a genotype that fails one is written as missing, and by default no sample with reads fails one)"
+    )
     filters.add_argument(
         "--min-dp", type=nonnegative_int, default=DEFAULT_MIN_DEPTH,
-        help=f"fewest reads a sample needs in a record (default: {DEFAULT_MIN_DEPTH})",
+        help=(
+            "fewest reads a sample needs in a record. At one or two reads, the genotype is mostly the most "
+            f"probable genotype under the sample's prior (default: {DEFAULT_MIN_DEPTH})"
+        ),
     )
     filters.add_argument(
         "--min-gq", type=nonnegative_int, default=DEFAULT_MIN_GENOTYPE_QUALITY,
-        help=f"lowest genotype quality, GQ (default: {DEFAULT_MIN_GENOTYPE_QUALITY})",
+        help=(
+            "lowest genotype quality, GQ. At low depth a GQ filter removes heterozygotes more often than "
+            f"homozygotes (default: {DEFAULT_MIN_GENOTYPE_QUALITY})"
+        ),
     )
     filters.add_argument(
         "--max-other-fraction", type=_fraction, default=None,

@@ -499,6 +499,28 @@ class FirstPassTests(unittest.TestCase):
         table = simulated_two_allele_markers(20, 2, markers=8, samples=12)   # 96 genotypes
         self.assertIs(call.learn_table_model(table, [2] * 12, workers=1), call.DEFAULT_MODEL)
 
+    def test_two_samples_are_too_few_to_learn_from_however_many_markers(self):
+        table = simulated_two_allele_markers(20, 4, markers=200, samples=2)   # 400 genotypes
+        self.assertTrue(all(sum(reads) >= 2 for marker in table for reads in marker))
+        self.assertIs(call.learn_table_model(table, [4] * 2, workers=1), call.DEFAULT_MODEL)
+        three = simulated_two_allele_markers(20, 4, markers=100, samples=3)
+        self.assertTrue(call.enough_to_learn(three, [4] * 3))
+        # The typical F needs its samples above ploidy 1, and here there are two.
+        self.assertFalse(call.enough_to_learn(three, [1, 4, 4], lowest_ploidy=2))
+        self.assertFalse(call.enough_to_learn(three[:99], [4] * 3))   # 297 genotypes
+        # Four samples, but only two have two reads or more at any marker.
+        two_informative = [np.array([[10, 10], [15, 5], [0, 0], [1, 0]])] * 200
+        self.assertFalse(call.enough_to_learn(two_informative, [4] * 4))
+
+    def test_one_marker_less_changes_the_learning_sample_by_that_marker(self):
+        # Taking every n-th marker would replace every marker after the one taken out.
+        table = [np.array(marker) for marker in simulated_two_allele_markers(20, 2, markers=250, samples=4)]
+        whole, _ = call.learning_sample(table, [2] * 4, None, 4)
+        without, _ = call.learning_sample(table[:7] + table[8:], [2] * 4, None, 4)
+        self.assertEqual(len(whole), 250)
+        self.assertEqual([marker.tolist() for marker in without],
+                         [marker.tolist() for index, marker in enumerate(whole) if index != 7])
+
     def test_table_of_inbred_samples_is_learned_without_a_bias(self):
         # No sample is heterozygous, so nothing shows a bias, and the few reads of the other allele
         # that homozygotes show must not be taken for heterozygotes with a strong bias.
@@ -623,6 +645,30 @@ class NeighborTests(unittest.TestCase):
         self.assertEqual(len(call.find_neighbors(few_samples, [4] * 4, self.table, workers=1).owner), 0)
         self.assertEqual(len(call.find_neighbors(self.depths[:1], self.ploidies, self.table, workers=1).owner), 0)
 
+
+    def test_neighbors_are_ranked_on_the_first_markers_of_the_list(self):
+        # Taking every n-th marker would rank on other markers once the list is longer than the number ranked on.
+        with mock.patch.object(call, "MARKERS_FOR_RANKING", 60):
+            found = call.find_neighbors(self.depths, self.ploidies, self.table, workers=1)
+            first = call.find_neighbors(self.depths[:60], self.ploidies, self.table, workers=1)
+        self.assertEqual(found.markers_ranked_on, 60)
+        self.assertEqual(found.owner.tolist(), first.owner.tolist())
+        self.assertEqual(found.neighbor.tolist(), first.neighbor.tolist())
+
+    def test_neighbor_counts_are_judged_on_the_first_and_second_half_of_the_list(self):
+        # Taking every other marker for a half would swap every marker after one that is taken out.
+        judged = []
+        count_log_likelihoods = call.count_log_likelihoods
+
+        def recorded(markers, *arguments):
+            judged.append([marker.depths.tolist() for marker in markers])
+            return count_log_likelihoods(markers, *arguments)
+
+        with mock.patch.object(call, "count_log_likelihoods", side_effect=recorded):
+            call.find_neighbors(self.depths[:21], self.ploidies, self.table, workers=1)
+        order = call.order_of_names([str(sample) for sample in range(60)])
+        given = [marker[order].tolist() for marker in self.depths[:21]]
+        self.assertEqual(judged, [given[10:], given[:10]])
 
     def test_neighbors_do_not_depend_on_the_order_of_the_columns(self):
         names = [f"plant{number:02d}" for number in range(60)]
@@ -810,11 +856,11 @@ class TargetVcfTests(CommandTestCase):
         self.assertEqual([sample["GT"] for sample in record["samples"]], ["./.", "0/1"])
         self.assertEqual(self.qc["vcfs"]["target"]["genotypes_missing_excluded_read_share"], 1)
 
-    def test_low_depth_and_no_reads_are_missing_but_keep_their_counts(self):
+    def test_filtered_low_depth_and_no_reads_are_missing_but_keep_their_counts(self):
         madc = self.write_madc(
             [("M1", "Ref", REF_TAG, [30, 4, 0, 12]), ("M1", "Alt", ALT_TAG, [0, 3, 0, 14])], ["s1", "s2", "s3", "s4"]
         )
-        prefix = self.call_madc(madc)
+        prefix = self.call_madc(madc, "--min-dp", "10")
         (record,) = self.vcf(prefix, "target")[2]
         low_depth, no_reads = record["samples"][1], record["samples"][2]
         self.assertEqual((low_depth["GT"], low_depth["AD"], low_depth["DP"]), ("./.", "4,3", "7"))
@@ -833,16 +879,30 @@ class TargetVcfTests(CommandTestCase):
         (record,) = self.vcf(prefix, "target")[2]
         self.assertEqual(record["samples"][1]["GT"], "0/1")
 
+    def test_defaults_filter_no_sample_with_reads(self):
+        # s2 has one read, so its genotype is far from certain.  s3 has two reads.
+        madc = self.write_madc(
+            [("M1", "Ref", REF_TAG, [30, 1, 1, 0, 12]), ("M1", "Alt", ALT_TAG, [0, 0, 1, 0, 14])],
+            ["s1", "s2", "s3", "s4", "s5"],
+        )
+        prefix = self.call_madc(madc)
+        header, _, (record,) = self.vcf(prefix, "target")
+        self.assertTrue(any(line.startswith("##madcatsFilters=min_dp=1, min_gq=0,") for line in header))
+        self.assertEqual([sample["GT"] == "./." for sample in record["samples"]], [False, False, False, True, False])
+        self.assertLess(int(record["samples"][1]["GQ"]), 10)
+        missing = {key: value for key, value in self.qc["vcfs"]["target"].items() if key.startswith("genotypes_missing_")}
+        self.assertEqual({key for key, value in missing.items() if value}, {"genotypes_missing_no_reads"})
+
     def info_values(self, record):
         return dict(item.split("=") for item in record["INFO"].split(";") if "=" in item)
 
     def test_mpp_is_the_largest_genotype_probability_and_pmc_its_mean_shortfall(self):
-        # s2 and s5 lie between two dosages, s3 has too few reads for a call, s4 has none.
+        # s2 and s5 lie between two dosages, s3 has too few reads for --min-dp 10, s4 has none.
         madc = self.write_madc(
             [("M1", "Ref", REF_TAG, [30, 17, 4, 0, 10, 0]), ("M1", "Alt", ALT_TAG, [0, 3, 3, 0, 2, 26])],
             ["s1", "s2", "s3", "s4", "s5", "s6"],
         )
-        prefix = self.call_madc(madc)
+        prefix = self.call_madc(madc, "--min-dp", "10")
         header, _, (record,) = self.vcf(prefix, "target")
         self.assertTrue(any(line.startswith("##FORMAT=<ID=MPP,Number=1,Type=Float") for line in header))
         self.assertTrue(any(line.startswith("##INFO=<ID=PMC,Number=1,Type=Float") for line in header))
@@ -1809,6 +1869,12 @@ class NeighborCommandTests(CommandTestCase):
         self.assertGreaterEqual(with_neighbors, 55)
         self.assertIn(f"samples_with_neighbors={with_neighbors} of 60", self.model_line(prefix))
         self.assertGreater(self.genotypes_right("neighbors"), self.genotypes_right("table") + 40)   # of 7,200
+
+    def test_header_says_how_f_is_fitted_only_when_samples_use_neighbors(self):
+        for name, expected in (("neighbors", True), ("table", False)):
+            prefix, qc = self.runs[name]
+            self.assertEqual(self.model_line(prefix).endswith(call.NEIGHBOR_F_NOTE), expected, msg=name)
+            self.assertEqual(self.model_line(prefix), "##madcatsModel=" + qc["model"])
 
     def test_no_neighbors_gives_every_sample_the_frequencies_of_the_table(self):
         prefix, qc = self.runs["table"]

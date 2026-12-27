@@ -2209,6 +2209,17 @@ class LearningMarkersTests(CommandTestCase):
         self.call_madc(self.madc, "--learning-markers", "5")
         self.assertEqual(self.qc["learned"]["markers_kept_for_learning"], 5)
         self.assertFalse(self.qc["learned"]["from_this_table"])
+        self.assertEqual(self.qc["learned"]["samples_with_neighbors"], 0)
+        self.assertIn("note: the 5 learning markers hold too few observations to learn the model from", self.stderr)
+        self.assertIn("the MADC has 12 markers. A larger --learning-markers may be enough", self.stderr)
+
+    def test_table_that_is_too_small_itself_gets_no_note_about_learning_markers(self):
+        rows, samples = simulated_madc_rows(
+            simulated_two_allele_markers(60, 2, markers=12, samples=2, seed=21, background_rate=0.003)
+        )
+        self.call_madc(self.write_madc(rows, samples, name="two.csv"))
+        self.assertFalse(self.qc["learned"]["from_this_table"])
+        self.assertNotIn("learning markers hold too few observations", self.stderr)
 
     def test_learning_markers_must_be_a_positive_whole_number(self):
         for value in ("0", "-3", "2.5"):
@@ -2287,6 +2298,31 @@ class SampleSelectionTests(CommandTestCase):
         _, names, (record,) = self.vcf(prefix, "target")
         self.assertEqual(names, ["s2", "s4"])
         self.assertEqual([sample["AD"] for sample in record["samples"]], ["15,16", "7,9"])
+
+    def test_byte_order_mark_is_not_part_of_the_first_name(self):
+        # Excel starts a file saved as "CSV UTF-8" with a byte order mark.
+        madc = self.write_madc(self.SMALL_ROWS, self.SMALL_SAMPLES)
+        listed = self.dir / "listed.txt"
+        listed.write_bytes(b"\xef\xbb\xbfs1\r\ns2\r\n")
+        self.assertEqual(call.read_sample_list(listed), ["s1", "s2"])
+        for option, called in (("--samples", ["s1", "s2"]), ("--exclude-samples", ["s3", "s4"])):
+            prefix = self.call_madc(madc, option, listed)
+            self.assertEqual(self.vcf(prefix, "target")[1], called)
+            self.assertEqual(self.qc["samples"]["sample_list_samples_not_in_madc"], 0)
+            self.assertNotIn("not in the MADC", self.stderr)
+        ploidies = self.dir / "ploidy.csv"
+        ploidies.write_bytes(b"\xef\xbb\xbfs1,4\r\ns2,6\r\n")
+        self.assertEqual(call.read_ploidy_table(ploidies), {"s1": 4, "s2": 6})
+        ploidies.write_bytes(b"\xef\xbb\xbfsample,ploidy\r\ns1,4\r\n")
+        self.assertEqual(call.read_ploidy_table(ploidies), {"s1": 4})
+
+    def test_empty_value_for_an_option_that_names_a_file_is_an_error(self):
+        # An unset shell variable in quotes gives an empty value.  It must not be taken for no option.
+        madc = self.write_madc(self.SMALL_ROWS, self.SMALL_SAMPLES)
+        for option in ("--samples", "--exclude-samples", "--ploidy-file", "--reference-tags", "--genome-positions"):
+            for value in ("", " "):
+                message = self.call_error(madc, option, value)
+                self.assertIn(f"argument {option}: needs the path of a file", message)
 
     def test_listed_samples_not_in_the_madc_are_reported(self):
         madc = self.write_madc(self.SMALL_ROWS, self.SMALL_SAMPLES)

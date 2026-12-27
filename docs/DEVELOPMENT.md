@@ -2454,7 +2454,8 @@ Design:
   fit maximizes.
 - **Values learned from the table.** Pass 1 keeps the target counts of up
   to 1,000 markers (`--learning-markers`), which it picks by a hash of the
-  CloneID. A smaller number keeps the first of those markers. From these
+  CloneID. A smaller number keeps the first of those markers, and when
+  they hold too few observations the command prints a note. From these
   markers and up to 150 samples, the command learns the overdispersion, the
   background rate, the standard deviation of the log-bias across markers,
   and the typical F with its width. This is empirical Bayes. The command
@@ -2496,9 +2497,20 @@ Design:
 
   `--inbreeding` gives the typical F. The command then does not learn it,
   in a table of any size, and uses the default width of 0.2. The option is
-  for tables that cannot show F, such as two inbred lines. The fit with
-  neighbors does not use the typical F, whether the table's or the user's
-  (see "A typical F given by the user").
+  for tables that cannot show F, such as two inbred lines, and for tables
+  of a few samples, where the learned F is too low (see the known limits).
+  The fit with neighbors does not use the typical F, whether the table's or
+  the user's (see "A typical F given by the user"). A value of 1 is
+  accepted, and a record's F still stops at 0.98.
+
+  The F of the model is the departure of the genotype frequencies from
+  Hardy-Weinberg proportions among the samples called. It is not a pedigree
+  inbreeding coefficient, and the two can differ. In a diploid family the
+  expected F is -1 from AA x aa, -1/3 from AA x Aa and 0 from Aa x Aa. One
+  generation of selfing gives a non-inbred diploid a pedigree F of 1/2 and
+  an autotetraploid 1/6, under random chromosome segregation without double
+  reduction. The help and the command page therefore give no value for a
+  mating scheme.
 - **Neighbors.** In a table with several groups or families, one allele
   frequency per marker fits no sample well. The command ranks each sample's
   nearest neighbors, which are the samples most similar to it across
@@ -2604,6 +2616,10 @@ Design:
   and must change something, and the new base of a substitution must be the
   row's base. When the events do not fit, the command treats the cell like
   one that this version cannot read. It leaves the row out and counts it.
+  A byte order mark at the start of a sample list or a ploidy file, which
+  Excel writes in a "CSV UTF-8" file, is skipped. An empty value for an
+  option that names a file is an error, so that an unset shell variable is
+  not taken for no option.
 - **Ambiguity codes.** VCF allows only A, C, G, T and N in an allele. The
   command does not write a haplotype record that has any other ambiguity
   code in an allele, and it counts the record in the QC JSON. VCF has no
@@ -2637,7 +2653,7 @@ Limits of `--genome-positions`:
 - Record IDs keep the tag position (`CloneID_20`), and the haplotype allele
   table keeps the MADC sequences.
 
-Tests (`tests/test_call.py`, 125 tests):
+Tests (`tests/test_call.py`, 128 tests):
 
 - **Against updog 2.1.7.** updog has the same two-allele read model and two
   of the same priors, so its numbers are an independent check.
@@ -2824,21 +2840,29 @@ brackets:
 | 2 tetraploids | 0.5 | 77.2 (0.787) | 80.9 (0.843) | 79.4 (0.859) (0.95) |
 | 2 tetraploids | 0 | 65.5 (0.739) | 65.5 (0.739) | 59.6 (0.733) (0.95) |
 | 8 diploids | 0.95 | 98.6 (0.990) | 98.6 (0.994) | 74.5 (0.923) (0) |
+| 8 diploids | 0 | 95.8 (0.965) | 96.0 (0.968) | 95.1 (0.976) (0.95) |
 | 8 tetraploids | 0.95 | 96.7 (0.962) | 96.7 (0.967) | 91.6 (0.723) (0) |
 | 8 tetraploids | 0 | 65.3 (0.714) | 65.7 (0.718) | 64.0 (0.754) (0.95) |
 | 3 groups of 20 diploids | 0.9 | 99.2 (0.993) | 99.2 (0.993) | 99.2 (0.993) (0) |
+| 3 groups of 20 diploids | 0 | 96.8 (0.972) | 96.8 (0.972) | 96.9 (0.972) (0.9) |
 | 3 groups of 20 tetraploids | 0.9 | 95.6 (0.957) | 95.4 (0.956) | 94.0 (0.921) (0) |
 | 3 groups of 20 tetraploids | 0 | 73.0 (0.732) | 73.0 (0.732) | 73.1 (0.732) (0.9) |
 
 Tables of two samples get the default model, whose typical F is 0. A right
 F then helps, most for inbred tetraploids. Tables of 8 and 60 samples learn
-F, and a right F changes nothing there, while a wrong F costs up to 24
-points in the tables without neighbors. In the tables of three groups
-every sample uses neighbors, and the fit with neighbors does not use the
+F. A right F moved the share of right genotypes by -0.2 to +0.4 points
+there. A wrong F cost 0.7 to 24 points in the tables of 8 samples. In the
+tables of three groups it moved the share by +0.1 to -1.6 points. Every
+sample uses neighbors there, and the fit with neighbors does not use the
 typical F. We also tried the given F as a prior in that fit. With a right
 F the results were the same (95.4% for the tetraploids at F = 0.9), and
 with a wrong F they were worse (92.9% against 94.0%, with a mean MPP of
 0.864), so the fit with neighbors stays without it.
+
+Each row is one simulated table. A sample that is homozygous with
+probability F and otherwise drawn as under random mating is one pattern of
+inbreeding. In a polyploid, identity by descent can also be partial, as
+after selfing, and these tables do not cover that.
 
 *Markers removed from the MADC.* We removed one kept marker (two runs), or
 a random 5% of the markers, and learned and called the table again. % of
@@ -3268,7 +3292,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 481 unit and end-to-end tests across thirteen files:
+The suite contains 484 unit and end-to-end tests across thirteen files:
 
 - `test_madcats.py` (124): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (28), `test_read_continuation.py` (27), and `test_reading_ties.py` (16):
@@ -3283,7 +3307,7 @@ The suite contains 481 unit and end-to-end tests across thirteen files:
   plain computation it stands in for
 - `test_mixed_tag_lengths.py` (29): a mixed-length panel beside one run per tag length, the read-pass
   cases where two lengths meet, and the shared-read pairs, fresh and from cache
-- `test_call.py` (125): the genotype caller `call`: its model against updog's numbers, against
+- `test_call.py` (128): the genotype caller `call`: its model against updog's numbers, against
   listings of every genotype and against stored calls, then the command. The file is skipped
   when numpy is not installed, and so are the eight tests in other files that run `call`
 - `test_example.py` (6): bundled `examples/madcats-demo` project against simulated truth

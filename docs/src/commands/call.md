@@ -64,8 +64,8 @@ Use `--samples` or `--exclude-samples` to call a subset of the samples in the MA
 options cannot be combined. List one sample name per line, as written in the MADC. `call`
 treats the other samples as absent from the table, so they do not contribute to the model
 parameters, allele frequencies, or neighbors. Removing samples from a VCF after calling does
-not have this effect. Samples keep the column order of the MADC. `call` reports listed names
-that are not in the MADC and continues with the rest.
+not have this effect. Samples keep the column order of the MADC. If listed names are not in
+the MADC, `call` prints their number and the first name and continues with the rest.
 
 ## Record Types
 
@@ -136,7 +136,9 @@ frequencies follow Hardy-Weinberg proportions.
 overdispersion, the background rate, variation in allelic bias among markers, and the center
 and standard deviation of `F`. Use `--learning-markers` to change the number of markers.
 Model fitting takes longer with more markers. With fewer markers, it is faster and the
-parameter estimates depend more on the markers selected.
+parameter estimates depend more on the markers selected. Reducing `--learning-markers` can
+leave fewer than 300 qualifying sample-marker observations. In this case, `call` uses the
+default model parameters and skips neighbor selection.
 
 Each sample with at least two reads at a marker contributes one observation toward the
 minimum required for model fitting. For example, three samples with at least two reads each
@@ -151,25 +153,32 @@ The `F` prior can also retain its default when the other parameters are estimate
 
 ### Inbreeding Coefficient
 
-By default, `call` estimates the center of the `F` prior from the table. Use `--inbreeding`
-to set it when the table has too few samples to estimate it and you know the expected
-inbreeding coefficient of the samples (e.g., `0` under random mating, `0.5` after one
-generation of selfing, or `0.95` for inbred lines). `call` still estimates `F` for each
-record, with a prior centered on the value you give and a standard deviation of 0.2.
+By default, `call` estimates the center of the `F` prior from the MADC. Estimation requires
+at least three contributing samples and 300 qualifying observations (see
+[Small Tables](#small-tables)). Otherwise, the prior is centered at 0.
 
-We recommend the default for tables that are large enough to estimate `F`. In simulations,
-the correct value did not improve genotype accuracy in those tables, and an incorrect value
-reduced it. `F` describes genotype frequencies relative to the allele frequencies of the
-table, so it is negative in a biparental family and is not the pedigree inbreeding
-coefficient of the parents. For samples that use [neighbors](#neighbors), `call` refits `F`
-without the prior, so `--inbreeding` affects only the first fit.
+Estimates of `F` can be biased downward in small panels, particularly those with fewer than
+10 samples. If the expected inbreeding coefficient is known, use `--inbreeding` to specify
+the center of the prior. `call` still estimates `F` at each locus, using a prior with a
+standard deviation of 0.2. `--inbreeding` has no minimum sample size. `--inbreeding 1` is
+allowed, although the estimate of `F` at each locus does not exceed 0.98.
+
+`F` describes deviations from Hardy-Weinberg genotype frequencies within the analyzed
+samples. Negative values indicate excess heterozygosity, which can occur in biparental
+families. The appropriate value depends on the population structure and inheritance pattern
+and may differ from pedigree-based expectations.
+
+We recommend retaining the default when sufficient samples are available. Specifying an
+incorrect value can reduce genotype accuracy. For samples that use [neighbors](#neighbors),
+`call` refits `F` without the prior, so `--inbreeding` affects only the first fit.
 
 ### Allelic Bias
 
 By default, `call` estimates how much allelic bias varies among markers. If the table shows
 allelic bias, `call` fits a bias for each biallelic target and all-site record and reports
 it as `BIAS`. With `--bias off`, `call` does not fit an allelic bias and does not report
-`BIAS`. Model fitting is faster without it.
+`BIAS`. Model fitting is faster without it. Haplotype records are called without an allelic
+bias with either setting.
 
 We recommend the default. In simulations without allelic bias, both settings gave the same
 genotypes. In simulations with allelic bias, genotype accuracy was lower with `--bias off`.
@@ -347,7 +356,7 @@ of the corresponding VCF allele.
 |---------|----------|
 | `parameters`, `inputs`, `outputs` | Command options and file paths |
 | `model`, `learned` | Model description, estimated parameters, marker counts, and use of defaults |
-| `samples` | Number of samples called, number in the MADC, counts by ploidy, and listed names not found in the MADC |
+| `samples` | Number of samples called, number in the MADC, counts by ploidy, and the number of listed names not found in the MADC |
 | `markers` | Marker counts and rows that could not be interpreted |
 | `vcfs` | Record and genotype counts by VCF, reasons for missing calls, probable outliers, and read counts used and excluded |
 | `count_overflow` | Negative read counts in the input MADC |

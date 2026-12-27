@@ -342,6 +342,11 @@ def madc_layout(path: Path) -> MadcLayout:
     )
 
 
+# Excel starts a file saved as "CSV UTF-8" with this character.  It is not white space, so it has to be
+# removed by name, or it becomes part of the first sample's name.
+BYTE_ORDER_MARK = "\ufeff"
+
+
 def read_sample_list(path: Path) -> List[str]:
     """Read sample names from a file with one name on each line.
 
@@ -351,7 +356,7 @@ def read_sample_list(path: Path) -> List[str]:
     if not path.is_file():
         raise MadcError(f"Sample list not found: {path}")
     with open_text(path, "rt") as handle:
-        names = [line.strip() for line in handle]
+        names = [line.strip() for line in handle.read().lstrip(BYTE_ORDER_MARK).splitlines()]
     return list(dict.fromkeys(name for name in names if name))
 
 
@@ -429,6 +434,8 @@ def read_ploidy_table(path: Path) -> Dict[str, int]:
     first_line = True
     with open_text(path, "rt") as handle:
         for line_number, line in enumerate(handle, start=1):
+            if line_number == 1:
+                line = line.lstrip(BYTE_ORDER_MARK)
             fields = [field.strip() for field in re.split(r"[\t,]", line.rstrip("\r\n"))]
             if not any(fields):
                 continue
@@ -2598,10 +2605,11 @@ def learn_table(
 
     With ``inbreeding`` (``--inbreeding``), the typical F is that value in
     every table and is not learned.  Its width is the default model's.  A
-    typical F helped only where the table could not show it: in simulated
+    typical F helped most where the table could not show it: in simulated
     tables of two samples a right value raised the share of right genotypes
-    (tetraploid inbred lines: 92 to 97%), and in tables that learn F a right
-    value changed nothing and a wrong one cost up to 24 points.
+    (tetraploid inbred lines: 92 to 97%).  In tables that learn F a right
+    value moved it by 0.4 points at most, and a wrong one cost up to 24
+    points.
 
     Without ``fit_bias`` (``--bias off``), no allelic bias is learned or fitted.
     """
@@ -3295,6 +3303,13 @@ def _fraction(value: str) -> float:
     return parsed
 
 
+def _file_path(value: str) -> str:
+    """An option that names a file.  An empty value, as from an unset shell variable, is not taken for no option."""
+    if not value.strip():
+        raise argparse.ArgumentTypeError("needs the path of a file, and an empty value was given")
+    return value
+
+
 def _inbreeding(value: str) -> float:
     try:
         parsed = float(value)
@@ -3376,6 +3391,12 @@ def run_call(args: argparse.Namespace) -> int:
     set_learned_table(learned)
     learned_after = time.time() - started
     print("Model: " + model_description(learned, len(sample_names)), file=sys.stderr)
+    if not learned.read_model_learned and scan.marker_count > args.learning_markers:
+        print(
+            f"note: the {len(scan.learning_depths):,} learning markers hold too few observations to learn the "
+            f"model from, and the MADC has {scan.marker_count:,} markers. A larger --learning-markers may be enough",
+            file=sys.stderr,
+        )
 
     options = CallOptions(
         vcf_types=vcf_types,
@@ -3621,7 +3642,7 @@ def add_call_command(subparsers) -> None:
     panel = calling.add_argument_group("samples and panel")
     sample_choice = panel.add_mutually_exclusive_group()
     sample_choice.add_argument(
-        "--samples", metavar="FILE",
+        "--samples", type=_file_path, metavar="FILE",
         help=(
             "file with one sample name per line. call uses only these samples, in the column order of the MADC. "
             "The other samples do not contribute to the model, the allele frequencies or the neighbors. Cannot "
@@ -3629,7 +3650,7 @@ def add_call_command(subparsers) -> None:
         ),
     )
     sample_choice.add_argument(
-        "--exclude-samples", metavar="FILE",
+        "--exclude-samples", type=_file_path, metavar="FILE",
         help=(
             "file with one sample name per line. call leaves these samples out, as if their columns were not "
             "in the MADC. Use it for blanks, failed samples or controls. Cannot be combined with --samples"
@@ -3640,38 +3661,40 @@ def add_call_command(subparsers) -> None:
         help=f"ploidy of every sample not listed in --ploidy-file (default: {DEFAULT_PLOIDY})",
     )
     panel.add_argument(
-        "--ploidy-file",
+        "--ploidy-file", type=_file_path,
         help="two-column table of sample name and ploidy, tab- or comma-separated, with or without a header line",
     )
     panel.add_argument(
         "--inbreeding", type=_inbreeding, default=None, metavar="F",
         help=(
-            "typical inbreeding coefficient F of the samples, from -1 to 1: 0 under random mating, 0.5 after one "
-            "generation of selfing, close to 1 for inbred lines. call centers its prior on each record's F on "
-            "this value instead of estimating the typical F. Use it for a table of very few samples, where call "
-            "cannot estimate F. A wrong value lowers genotype accuracy (default: estimated from the table, or 0 "
-            "when the table is too small)"
+            "expected inbreeding coefficient F of the samples, from -1 to 1. F is the departure of the "
+            "genotype frequencies from Hardy-Weinberg proportions among the samples called: 0 for none, above 0 "
+            "for an excess of homozygotes, as in inbred lines, and below 0 for an excess of heterozygotes. call "
+            "centers its prior on each record's F on this value instead of estimating the center, and still "
+            "estimates F for each record. An incorrect value can lower genotype accuracy (default: estimated "
+            "from the table, or 0 when the table has too few samples or observations)"
         ),
     )
     panel.add_argument(
         "--bias", choices=("on", "off"), default="on",
         help=(
-            "fit an allelic bias at records with two alleles. With on, call estimates how much the bias varies "
-            "among markers and fits each marker's bias when the table shows one. With off, call fits no "
-            "allelic bias and learns the model faster. A table too small to learn from is called without a "
-            "bias with either choice (default: on)"
+            "fit an allelic bias at target and all-site records with two alleles. With on, call estimates how "
+            "much the bias varies among markers and fits each marker's bias when the table shows one. With off, "
+            "call fits no allelic bias and learns the model faster. Haplotype records, and a table too small "
+            "to learn from, are called without a bias with either choice (default: on)"
         ),
     )
     panel.add_argument(
         "--learning-markers", type=positive_int, default=DEFAULT_LEARNING_MARKERS, metavar="N",
         help=(
             "largest number of markers that call learns the model and the neighbors from. Learning time and "
-            "memory rise with N. Fewer markers make learning faster and the learned values less stable "
-            f"(default: {DEFAULT_LEARNING_MARKERS:,})"
+            "memory rise with N. Fewer markers make learning faster and the learned values less stable. With "
+            f"fewer than {MIN_GENOTYPES_TO_LEARN} observations of two reads or more at these markers, call uses "
+            f"the default model and no neighbors (default: {DEFAULT_LEARNING_MARKERS:,})"
         ),
     )
     panel.add_argument(
-        "--reference-tags",
+        "--reference-tags", type=_file_path,
         help=(
             "reference-tag CSV of the panel (from design or infer-design). Its tags and "
             "VariantPositionInTagSequence column identify each marker's target. Without it, call uses the MADC's "
@@ -3679,7 +3702,7 @@ def add_call_command(subparsers) -> None:
         ),
     )
     panel.add_argument(
-        "--genome-positions",
+        "--genome-positions", type=_file_path,
         help=(
             "table with the columns CloneID, Chrom, Pos and Strand, tab- or comma-separated. Pos is the 1-based "
             "position of the marker's target on Chrom: the base of a substitution, or the base before an "

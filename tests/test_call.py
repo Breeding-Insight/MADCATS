@@ -1164,6 +1164,36 @@ class AllVcfTests(CommandTestCase):
         # The target record is the same line in both files.
         self.assertEqual(self.vcf(prefix, "target")[2], [target])
 
+    def test_markers_of_two_tag_lengths_are_called_as_in_tables_of_one_length(self):
+        # A mixed-length panel gives one MADC with markers of different tag lengths.
+        short_rows = [
+            ("M2", "Ref", REF_TAG[:24], [25, 11, 0, 18]),
+            ("M2", "Alt", ALT_TAG[:24], [0, 0, 16, 0]),
+            ("M2", "RefMatch", REF_TAG_SITE_20[:24], [0, 12, 0, 0]),
+            ("M2", "AltMatch", ALT_TAG_SITE_20[:24], [0, 0, 13, 0]),
+        ]
+        samples = ["s1", "s2", "s3", "s4"]
+        types = ("target", "all", "haplotype")
+        prefix = self.call_madc(self.write_madc(self.rows() + short_rows, samples), "--vcf", *types)
+        mixed = {vcf_type: self.vcf(prefix, vcf_type) for vcf_type in types}
+        # Each marker's contig has the length of its own Ref tag, and no row is left unread for its length.
+        for header, _, _ in mixed.values():
+            self.assertIn("##contig=<ID=M1,length=30>", header)
+            self.assertIn("##contig=<ID=M2,length=24>", header)
+        self.assertEqual(self.qc["markers"]["rows_with_reads_not_read_for_their_length"], 0)
+        self.assertEqual(
+            [(record["CHROM"], record["POS"]) for record in mixed["all"][2]],
+            [("M1", 12), ("M1", 20), ("M2", 12), ("M2", 20)],
+        )
+        self.assertEqual([len(record["REF"]) for record in mixed["haplotype"][2]], [30, 24])
+        # A marker's records are the same as in a table that holds this marker alone.
+        for marker, rows in (("M1", self.rows()), ("M2", short_rows)):
+            alone = self.call_madc(self.write_madc(rows, samples, name=f"{marker}.csv"), "--vcf", *types)
+            for vcf_type in types:
+                with self.subTest(marker=marker, vcf_type=vcf_type):
+                    of_marker = [record for record in mixed[vcf_type][2] if record["CHROM"] == marker]
+                    self.assertEqual(of_marker, self.vcf(alone, vcf_type)[2])
+
     def test_third_base_at_a_site_gives_a_multiallelic_record(self):
         rows = self.rows() + [("M1", "RefMatch", with_base(REF_TAG, 20, "A"), [0, 0, 0, 22])]
         prefix = self.call_madc(self.write_madc(rows, ["s1", "s2", "s3", "s4"]), "--vcf", "all")

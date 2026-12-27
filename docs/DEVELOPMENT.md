@@ -2618,7 +2618,7 @@ Limits of `--genome-positions`:
 - Record IDs keep the tag position (`CloneID_20`), and the haplotype allele
   table keeps the MADC sequences.
 
-Tests (`tests/test_call.py`, 113 tests):
+Tests (`tests/test_call.py`, 114 tests):
 
 - **Against updog 2.1.7.** updog has the same two-allele read model and two
   of the same priors, so its numbers are an independent check.
@@ -2647,7 +2647,9 @@ Tests (`tests/test_call.py`, 113 tests):
   however many markers it has. With the default filters every sample with
   reads gets a genotype. AF equals the sum of DS divided by the sum of
   ploidies at ploidies 2, 4 and 6 and in a table of mixed ploidy. AC and AN
-  follow the filters, and AF, AD and DP do not. F keeps its default at
+  follow the filters, and AF, AD and DP do not. Markers of two tag lengths
+  in one MADC give the same records as tables of one length. F keeps its
+  default at
   markers where the samples it is learned from show one allele. This holds
   when another sample has a single read of the other allele or is a haploid
   that carries it. One heterozygote, or one homozygote of the other allele,
@@ -3194,7 +3196,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 469 unit and end-to-end tests across thirteen files:
+The suite contains 470 unit and end-to-end tests across thirteen files:
 
 - `test_madcats.py` (124): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (28), `test_read_continuation.py` (27), and `test_reading_ties.py` (16):
@@ -3209,7 +3211,7 @@ The suite contains 469 unit and end-to-end tests across thirteen files:
   plain computation it stands in for
 - `test_mixed_tag_lengths.py` (29): a mixed-length panel beside one run per tag length, the read-pass
   cases where two lengths meet, and the shared-read pairs, fresh and from cache
-- `test_call.py` (113): the genotype caller `call`: its model against updog's numbers, against
+- `test_call.py` (114): the genotype caller `call`: its model against updog's numbers, against
   listings of every genotype and against stored calls, then the command. The file is skipped
   when numpy is not installed, and so are the eight tests in other files that run `call`
 - `test_example.py` (6): bundled `examples/madcats-demo` project against simulated truth

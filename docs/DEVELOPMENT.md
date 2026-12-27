@@ -2556,6 +2556,15 @@ Design:
   by default. The command keeps the other values of a filtered genotype. GQ
   assumes that the sample is not an outlier, so a filter on GQ alone can keep
   probable outliers.
+- **Sample selection** (`--samples`, `--exclude-samples`). Each option takes
+  a file with one sample name per line, and the two cannot be combined. The
+  command reads only the columns of the chosen samples, so the other samples
+  do not contribute to the learned values, the allele frequencies or the
+  neighbors. Removing samples from a VCF after calling does not have this
+  effect. The samples keep the order of the MADC's columns. A listed name
+  that is not in the MADC gives a note and a count in the QC JSON, as a name
+  in `--ploidy-file` does, so one list can serve several tables. The command
+  stops when no sample is left.
 - **Two passes.** Pass 1 reads the MADC one marker at a time and keeps the
   learning markers. Pass 2 calls batches of markers in worker processes and
   writes each batch before reading the next. Memory does not grow with the
@@ -2618,7 +2627,7 @@ Limits of `--genome-positions`:
 - Record IDs keep the tag position (`CloneID_20`), and the haplotype allele
   table keeps the MADC sequences.
 
-Tests (`tests/test_call.py`, 114 tests):
+Tests (`tests/test_call.py`, 119 tests):
 
 - **Against updog 2.1.7.** updog has the same two-allele read model and two
   of the same priors, so its numbers are an independent check.
@@ -2648,7 +2657,9 @@ Tests (`tests/test_call.py`, 114 tests):
   reads gets a genotype. AF equals the sum of DS divided by the sum of
   ploidies at ploidies 2, 4 and 6 and in a table of mixed ploidy. AC and AN
   follow the filters, and AF, AD and DP do not. Markers of two tag lengths
-  in one MADC give the same records as tables of one length. F keeps its
+  in one MADC give the same records as tables of one length. With
+  `--samples` or `--exclude-samples`, the three VCFs equal those of a table
+  that holds only the chosen samples' columns. F keeps its
   default at
   markers where the samples it is learned from show one allele. This holds
   when another sample has a single read of the other allele or is a haploid
@@ -3196,7 +3207,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 470 unit and end-to-end tests across thirteen files:
+The suite contains 475 unit and end-to-end tests across thirteen files:
 
 - `test_madcats.py` (124): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (28), `test_read_continuation.py` (27), and `test_reading_ties.py` (16):
@@ -3211,7 +3222,7 @@ The suite contains 470 unit and end-to-end tests across thirteen files:
   plain computation it stands in for
 - `test_mixed_tag_lengths.py` (29): a mixed-length panel beside one run per tag length, the read-pass
   cases where two lengths meet, and the shared-read pairs, fresh and from cache
-- `test_call.py` (114): the genotype caller `call`: its model against updog's numbers, against
+- `test_call.py` (119): the genotype caller `call`: its model against updog's numbers, against
   listings of every genotype and against stored calls, then the command. The file is skipped
   when numpy is not installed, and so are the eight tests in other files that run `call`
 - `test_example.py` (6): bundled `examples/madcats-demo` project against simulated truth

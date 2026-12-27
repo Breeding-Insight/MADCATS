@@ -37,6 +37,8 @@ DArT (with or without the seven-row preamble), and HapApp (fixed allele IDs).
 | `--vcf {target,all,haplotype}` | `target` | One or more [record types](#record-types), separated by spaces |
 | `--ploidy <INT>` | `2` | Ploidy for all samples unless specified in `--ploidy-file` |
 | `--ploidy-file <FILE>` | none | Tab- or comma-separated file with sample names and ploidy levels |
+| `--samples <FILE>` | none | File with one sample name per line. `call` uses only these samples |
+| `--exclude-samples <FILE>` | none | File with one sample name per line. `call` omits these samples (e.g., blanks or failed samples) |
 | `--reference-tags <FILE>` | none | Panel reference-tag CSV from `design` or `infer-design` |
 | `--genome-positions <FILE>` | none | Chromosome, target position, and strand for each marker (see [Coordinates](#coordinates)) |
 | `--max-indel-length <INT>` | `10` | Maximum insertion or deletion length in bases when comparing a sequence with the Ref tag. Use the same value as in `generate` |
@@ -54,6 +56,13 @@ plant_02	6
 
 With `--ploidy 4 --ploidy-file ploidy.tsv`, `plant_02` is hexaploid and any samples missing
 from the file are tetraploid. If you omit `--ploidy`, unlisted samples default to diploid.
+
+Use `--samples` or `--exclude-samples` to call a subset of the samples in the MADC. The two
+options cannot be combined. List one sample name per line, as written in the MADC. `call`
+treats the other samples as absent from the table, so they do not contribute to the model
+parameters, allele frequencies, or neighbors. Removing samples from a VCF after calling does
+not have this effect. Samples keep the column order of the MADC. `call` reports listed names
+that are not in the MADC and continues with the rest.
 
 ## Record Types
 
@@ -102,6 +111,9 @@ Use `--max-outlier-probability` to filter on `OP` directly.
 ```bash
 # Call target variants in a tetraploid panel
 madcats call --madc MADC.csv --output-prefix calls --ploidy 4
+
+# Call without blanks and failed samples
+madcats call --madc MADC.csv --output-prefix calls --exclude-samples excluded.txt
 
 # Write all three VCFs using sample-specific ploidies and genome coordinates
 madcats call --madc MADC.csv --output-prefix calls --ploidy-file ploidy.tsv \
@@ -305,7 +317,7 @@ of the corresponding VCF allele.
 |---------|----------|
 | `parameters`, `inputs`, `outputs` | Command options and file paths |
 | `model`, `learned` | Model description, estimated parameters, marker counts, and use of defaults |
-| `samples` | Total sample count and counts by ploidy |
+| `samples` | Number of samples called, number in the MADC, counts by ploidy, and listed names not found in the MADC |
 | `markers` | Marker counts and rows that could not be interpreted |
 | `vcfs` | Record and genotype counts by VCF, reasons for missing calls, probable outliers, and read counts used and excluded |
 | `count_overflow` | Negative read counts in the input MADC |

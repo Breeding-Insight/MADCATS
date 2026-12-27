@@ -2091,6 +2091,113 @@ class CommandBehaviorTests(CommandTestCase):
         self.assertEqual([sample["GT"] for sample in record["samples"]], ["0", "1", "0"])
 
 
+class SampleSelectionTests(CommandTestCase):
+    SMALL_ROWS = [("M1", "Ref", REF_TAG, [30, 15, 0, 7]), ("M1", "Alt", ALT_TAG, [0, 16, 28, 9])]
+    SMALL_SAMPLES = ["s1", "s2", "s3", "s4"]
+
+    def sample_list(self, content, name="samples.txt"):
+        path = self.dir / name
+        path.write_text(content)
+        return path
+
+    def test_chosen_samples_are_called_as_in_a_table_with_only_their_columns(self):
+        # 30 diploids at 12 markers are enough to learn the model and the neighbors from.  The full table
+        # also has a blank and two samples whose reads follow no genotype of the others.
+        table = simulated_two_allele_markers(60, 2, markers=12, samples=30, seed=21, background_rate=0.003)
+        rows, samples = simulated_madc_rows(table)
+        kept_madc = self.write_madc(rows, samples, name="kept.csv")
+        extra = {"blank": [0, 0], "control_a": [3, 200], "control_b": [150, 140]}
+        positions = {"blank": 0, "control_a": 11, "control_b": 32}   # the columns the extra samples are put in
+        full_samples = list(samples)
+        full_rows = [(marker, category, tag, list(counts)) for marker, category, tag, counts in rows]
+        for name, position in positions.items():
+            full_samples.insert(position, name)
+            for row in full_rows:
+                row[3].insert(position, extra[name][row[1] == "Alt"])
+        full_madc = self.write_madc(full_rows, full_samples, name="full.csv")
+        vcf_types = ["target", "all", "haplotype"]
+
+        def files(prefix):
+            suffixes = [*call.VCF_FILE_SUFFIX.values(), ".haplotypes.alleles.csv"]
+            return [Path(str(prefix) + suffix).read_text() for suffix in suffixes]
+
+        expected = files(self.call_madc(kept_madc, "--vcf", *vcf_types))
+        expected_learned = self.qc["learned"]
+        self.assertTrue(expected_learned["from_this_table"])
+
+        excluded = self.sample_list("blank\ncontrol_a\ncontrol_b\n", "excluded.txt")
+        prefix = self.call_madc(full_madc, "--vcf", *vcf_types, "--exclude-samples", excluded)
+        self.assertEqual(files(prefix), expected)
+        self.assertEqual(self.qc["learned"], expected_learned)
+        self.assertEqual(self.vcf(prefix, "target")[1], samples)
+        self.assertEqual(self.qc["samples"]["count"], 30)
+        self.assertEqual(self.qc["samples"]["in_madc"], 33)
+        self.assertEqual(self.qc["inputs"]["exclude_samples"], str(excluded.resolve()))
+        self.assertIsNone(self.qc["inputs"]["samples"])
+        self.assertIn("Samples: calling 30 of the 33 in the MADC", self.stderr)
+
+        # The samples keep the order of the MADC's columns, whatever the order of the list.
+        chosen = self.sample_list("\n".join(reversed(samples)) + "\n", "chosen.txt")
+        prefix = self.call_madc(full_madc, "--vcf", *vcf_types, "--samples", chosen)
+        self.assertEqual(files(prefix), expected)
+        self.assertEqual(self.qc["learned"], expected_learned)
+        self.assertEqual(self.qc["inputs"]["samples"], str(chosen.resolve()))
+
+        # Without the options the extra samples take part: they change what the other samples' records say.
+        prefix = self.call_madc(full_madc, "--vcf", "target")
+        self.assertEqual(self.qc["samples"], {**self.qc["samples"], "count": 33, "in_madc": 33})
+        self.assertNotIn("Samples: calling", self.stderr)
+        expected_info = [line.split("\t")[7] for line in expected[0].splitlines() if not line.startswith("#")]
+        self.assertNotEqual([record["INFO"] for record in self.vcf(prefix, "target")[2]], expected_info)
+
+    def test_sample_list_is_read_a_name_a_line(self):
+        madc = self.write_madc(self.SMALL_ROWS, self.SMALL_SAMPLES)
+        # Spaces around a name, empty lines, Windows line ends and a repeated name.
+        chosen = self.sample_list("  s3 \r\n\r\ns1\r\ns3\r\n")
+        self.assertEqual(call.read_sample_list(chosen), ["s3", "s1"])
+        prefix = self.call_madc(madc, "--samples", chosen)
+        _, names, (record,) = self.vcf(prefix, "target")
+        self.assertEqual(names, ["s1", "s3"])
+        self.assertEqual([sample["AD"] for sample in record["samples"]], ["30,0", "0,28"])
+        prefix = self.call_madc(madc, "--exclude-samples", chosen)
+        _, names, (record,) = self.vcf(prefix, "target")
+        self.assertEqual(names, ["s2", "s4"])
+        self.assertEqual([sample["AD"] for sample in record["samples"]], ["15,16", "7,9"])
+
+    def test_listed_samples_not_in_the_madc_are_reported(self):
+        madc = self.write_madc(self.SMALL_ROWS, self.SMALL_SAMPLES)
+        for option, called in (("--samples", ["s2", "s4"]), ("--exclude-samples", ["s1", "s3"])):
+            prefix = self.call_madc(madc, option, self.sample_list("s4\nplate2_s9\ns2\nplate2_s1\n"))
+            self.assertEqual(self.vcf(prefix, "target")[1], called)
+            self.assertIn("note: 2 samples in", self.stderr)
+            self.assertIn("are not in the MADC (first: plate2_s1)", self.stderr)
+            self.assertEqual(self.qc["samples"]["sample_list_samples_not_in_madc"], 2)
+        self.call_madc(madc)
+        self.assertEqual(self.qc["samples"]["sample_list_samples_not_in_madc"], 0)
+
+    def test_ploidy_file_can_name_samples_that_are_left_out(self):
+        madc = self.write_madc(self.SMALL_ROWS, self.SMALL_SAMPLES)
+        ploidies = self.dir / "ploidy.tsv"
+        ploidies.write_text("s1\t4\ns2\t4\ns3\t6\n")
+        prefix = self.call_madc(madc, "--ploidy-file", ploidies, "--exclude-samples", self.sample_list("s1\n"))
+        (record,) = self.vcf(prefix, "target")[2]
+        self.assertEqual([sample["GT"].count("/") + 1 for sample in record["samples"]], [4, 6, 2])
+        self.assertEqual(self.qc["samples"]["by_ploidy"], {"2": 1, "4": 1, "6": 1})
+        self.assertEqual(self.qc["samples"]["ploidy_file_samples_not_in_madc"], 0)
+        self.assertNotIn("not in the MADC", self.stderr)
+
+    def test_sample_selection_errors(self):
+        madc = self.write_madc(self.SMALL_ROWS, self.SMALL_SAMPLES)
+        every_sample = str(self.sample_list("s1\ns2\ns3\ns4\n", "every.txt"))
+        none_of_them = str(self.sample_list("t1\nt2\n", "none.txt"))
+        empty = str(self.sample_list("", "empty.txt"))
+        for options in (("--exclude-samples", every_sample), ("--samples", none_of_them), ("--samples", empty)):
+            self.assertIn("No sample of the MADC is left to call", self.call_error(madc, *options), options)
+        self.assertIn("Sample list not found", self.call_error(madc, "--samples", str(self.dir / "missing.txt")))
+        both = self.call_error(madc, "--samples", every_sample, "--exclude-samples", none_of_them)
+        self.assertIn("not allowed with argument", both)
+
+
 @unittest.skipUnless(EXAMPLE.is_dir(), "example data not present")
 class ExampleProjectCallTests(unittest.TestCase):
     """Genotypes called from the bundled example against its simulated truth."""

@@ -16,6 +16,9 @@ Notable changes by version. Measurements behind each change are in the
   it can differ among samples. `call` estimates the overdispersion, background rate, allelic bias,
   and inbreeding from the MADC, and it can estimate a sample's allele frequencies from its most
   similar samples (`--no-neighbors` turns this off).
+- **Sample selection.** `call --samples` and `--exclude-samples` call a subset of the samples in
+  the MADC. `call` treats the other samples as absent from the table, so they do not contribute to
+  the model parameters, allele frequencies, or neighbors.
 - **VCF fields.** Each sample receives its most probable genotype (`GT`) with `GQ`, `MPP`, the
   posterior mean dosage (`DS`), and an outlier probability (`OP`). INFO reports `AC`, `AN`, `AD`,
   `DP`, a dosage-based `AF`, `PMC`, and `F`, plus `BIAS`, `EP`, and `EPQ` for biallelic target and

@@ -302,13 +302,18 @@ MarkerRows = Tuple[str, List[MadcRow]]
 
 @dataclasses.dataclass
 class MadcLayout:
-    """Where a MADC keeps what ``call`` reads: the sample names and the positions of the columns."""
+    """Where a MADC keeps what ``call`` reads: the sample names and the positions of the columns.
+
+    ``sample_columns`` holds the column of each name in ``sample_names``, and
+    ``column_count`` is the width of the header row.
+    """
 
     sample_names: List[str]
     allele_column: int
     clone_column: int
     sequence_column: int
-    sample_start: int
+    sample_columns: List[int]
+    column_count: int
     variants_column: Optional[int]
 
 
@@ -331,7 +336,39 @@ def madc_layout(path: Path) -> MadcLayout:
     if repeated:
         raise MadcError(f"MADC has repeated sample names ({', '.join(repeated[:5])}): {path}")
     variants_column = header.index(VARIANTS_HEADER) if VARIANTS_HEADER in header[:sample_start] else None
-    return MadcLayout(sample_names, allele_column, clone_column, sequence_column, sample_start, variants_column)
+    sample_columns = list(range(sample_start, len(header)))
+    return MadcLayout(
+        sample_names, allele_column, clone_column, sequence_column, sample_columns, len(header), variants_column
+    )
+
+
+def read_sample_list(path: Path) -> List[str]:
+    """Read sample names from a file with one name on each line.
+
+    Spaces around a name and empty lines are skipped, and a name listed more
+    than once counts once.
+    """
+    if not path.is_file():
+        raise MadcError(f"Sample list not found: {path}")
+    with open_text(path, "rt") as handle:
+        names = [line.strip() for line in handle]
+    return list(dict.fromkeys(name for name in names if name))
+
+
+def layout_of_samples(layout: MadcLayout, names: Iterable[str], keep: bool) -> MadcLayout:
+    """The layout with only the samples in ``names`` (``keep``) or without them.
+
+    The samples stay in the order of the MADC's columns.
+    """
+    names = set(names)
+    chosen = [
+        (name, column)
+        for name, column in zip(layout.sample_names, layout.sample_columns)
+        if (name in names) == keep
+    ]
+    return dataclasses.replace(
+        layout, sample_names=[name for name, _ in chosen], sample_columns=[column for _, column in chosen]
+    )
 
 
 def allele_rows(path: Path, layout: MadcLayout) -> Iterator[Tuple[str, MadcRow]]:
@@ -339,9 +376,9 @@ def allele_rows(path: Path, layout: MadcLayout) -> Iterator[Tuple[str, MadcRow]]
 
     A row's category comes from its AlleleID as ``madcats.allele_type`` reads
     it.  Rows with an empty sequence are kept, so that a marker with only empty
-    rows is still seen.
+    rows is still seen.  A row's counts are those of the layout's samples.
     """
-    column_count = layout.sample_start + len(layout.sample_names)
+    column_count = layout.column_count
     with open_text(path, "rt") as handle:
         table = csv.reader(handle)
         for cells in table:
@@ -355,7 +392,7 @@ def allele_rows(path: Path, layout: MadcLayout) -> Iterator[Tuple[str, MadcRow]]
             variants = None
             if layout.variants_column is not None:
                 variants = cells[layout.variants_column].strip() or None
-            counts = madc_read_counts(cells[layout.sample_start : column_count], path)
+            counts = madc_read_counts([cells[column] for column in layout.sample_columns], path)
             sequence = cells[layout.sequence_column].strip().upper()
             yield cells[layout.clone_column].strip(), MadcRow(
                 allele_id, allele_type(allele_id), sequence, tuple(counts), variants
@@ -3217,10 +3254,29 @@ def run_call(args: argparse.Namespace) -> int:
     started = time.time()
     vcf_types = tuple(vcf_type for vcf_type in VCF_TYPES if vcf_type in args.vcf)
     layout = madc_layout(madc)
+    samples_in_madc = layout.sample_names
+    sample_list = args.samples or args.exclude_samples
+    listed_not_in_madc: List[str] = []
+    if sample_list:
+        listed = read_sample_list(Path(sample_list))
+        listed_not_in_madc = sorted(set(listed) - set(samples_in_madc))
+        if listed_not_in_madc:
+            print(
+                f"note: {len(listed_not_in_madc):,} samples in {sample_list} are not in the MADC "
+                f"(first: {listed_not_in_madc[0]})",
+                file=sys.stderr,
+            )
+        layout = layout_of_samples(layout, listed, keep=bool(args.samples))
+        if not layout.sample_names:
+            raise MadcError(f"No sample of the MADC is left to call with the samples in {sample_list}")
+        print(
+            f"Samples: calling {len(layout.sample_names):,} of the {len(samples_in_madc):,} in the MADC",
+            file=sys.stderr,
+        )
     sample_names = layout.sample_names
     ploidy_by_sample = read_ploidy_table(Path(args.ploidy_file)) if args.ploidy_file else {}
     ploidies = [ploidy_by_sample.get(name, args.ploidy) for name in sample_names]
-    samples_not_in_madc = sorted(set(ploidy_by_sample) - set(sample_names))
+    samples_not_in_madc = sorted(set(ploidy_by_sample) - set(samples_in_madc))
     if samples_not_in_madc:
         print(
             f"note: {len(samples_not_in_madc):,} samples in {args.ploidy_file} are not in the MADC "
@@ -3321,6 +3377,8 @@ def run_call(args: argparse.Namespace) -> int:
             "reference_tags": str(Path(args.reference_tags).resolve()) if args.reference_tags else None,
             "genome_positions": str(Path(args.genome_positions).resolve()) if args.genome_positions else None,
             "ploidy_file": str(Path(args.ploidy_file).resolve()) if args.ploidy_file else None,
+            "samples": str(Path(args.samples).resolve()) if args.samples else None,
+            "exclude_samples": str(Path(args.exclude_samples).resolve()) if args.exclude_samples else None,
         },
         "parameters": {
             "vcf": list(vcf_types),
@@ -3350,8 +3408,10 @@ def run_call(args: argparse.Namespace) -> int:
         "coordinates": "genome" if genome_positions is not None else "marker-local",
         "samples": {
             "count": len(sample_names),
+            "in_madc": len(samples_in_madc),
             "by_ploidy": {str(ploidy): count for ploidy, count in sorted(Counter(ploidies).items())},
             "ploidy_file_samples_not_in_madc": len(samples_not_in_madc),
+            "sample_list_samples_not_in_madc": len(listed_not_in_madc),
         },
         "markers": {
             "in_madc": scan.marker_count,
@@ -3485,6 +3545,22 @@ def add_call_command(subparsers) -> None:
     files.add_argument("--qc-output", help="QC JSON (default: PREFIX.qc.json)")
 
     panel = calling.add_argument_group("samples and panel")
+    sample_choice = panel.add_mutually_exclusive_group()
+    sample_choice.add_argument(
+        "--samples", metavar="FILE",
+        help=(
+            "file with one sample name per line. call uses only these samples, in the column order of the MADC. "
+            "The other samples do not contribute to the model, the allele frequencies or the neighbors. Cannot "
+            "be combined with --exclude-samples (default: every sample)"
+        ),
+    )
+    sample_choice.add_argument(
+        "--exclude-samples", metavar="FILE",
+        help=(
+            "file with one sample name per line. call leaves these samples out, as if their columns were not "
+            "in the MADC. Use it for blanks, failed samples or controls. Cannot be combined with --samples"
+        ),
+    )
     panel.add_argument(
         "--ploidy", type=positive_int, default=DEFAULT_PLOIDY,
         help=f"ploidy of every sample not listed in --ploidy-file (default: {DEFAULT_PLOIDY})",

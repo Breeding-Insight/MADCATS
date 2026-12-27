@@ -2415,7 +2415,10 @@ Design:
   s / (h (1 - s) + s). The command applies the bias after the background
   rate, as updog does (see "Order of the bias and the background rate").
   It tries nine values of the log-bias and then refines around the two
-  best.
+  best. With `--bias off` the command fits no bias. Pass 1 then judges each
+  read model by the markers' evidence at no bias and learns no spread of
+  the bias. On one table this took a tenth of the time (see
+  "`--learning-markers` and `--bias off` on one table").
 - **Genotype prior.** The prior uses the marker's allele frequencies and one
   inbreeding coefficient F. At F = 0 it is Hardy-Weinberg. Above 0 it is the
   Dirichlet-multinomial (Balding and Nichols 1995), which for two alleles is
@@ -2450,7 +2453,8 @@ Design:
   plus the log-priors of F and the bias, which is the same quantity each
   fit maximizes.
 - **Values learned from the table.** Pass 1 keeps the target counts of up
-  to 1,000 markers, which it picks by a hash of the CloneID. From these
+  to 1,000 markers (`--learning-markers`), which it picks by a hash of the
+  CloneID. A smaller number keeps the first of those markers. From these
   markers and up to 150 samples, the command learns the overdispersion, the
   background rate, the standard deviation of the log-bias across markers,
   and the typical F with its width. This is empirical Bayes. The command
@@ -2633,7 +2637,7 @@ Limits of `--genome-positions`:
 - Record IDs keep the tag position (`CloneID_20`), and the haplotype allele
   table keeps the MADC sequences.
 
-Tests (`tests/test_call.py`, 122 tests):
+Tests (`tests/test_call.py`, 125 tests):
 
 - **Against updog 2.1.7.** updog has the same two-allele read model and two
   of the same priors, so its numbers are an independent check.
@@ -2656,9 +2660,11 @@ Tests (`tests/test_call.py`, 122 tests):
   tests check this on markers of a family and on markers with three
   alleles. The learned values and each sample's neighbors do not depend on
   the order of the columns. A marker taken out of the list changes the
-  learning sample by that marker. The neighbors are ranked on the first
-  markers of the list, and their numbers are judged on its first and second
-  half. A table of two samples gets the default model
+  learning sample by that marker. The numbers of neighbors are judged on
+  the first and second half of the list. With fewer learning markers, the
+  command keeps the first of the markers it keeps by default. With
+  `--bias off` the command learns no spread of the bias and writes no BIAS.
+  A table of two samples gets the default model
   however many markers it has. With the default filters every sample with
   reads gets a genotype. AF equals the sum of DS divided by the sum of
   ploidies at ploidies 2, 4 and 6 and in a table of mixed ploidy. AC and AN
@@ -2786,6 +2792,23 @@ column is the time from 100 of them:
 
 The neighbor search took 3 to 4 s on each table. On pecan and alfalfa, ten
 sets of 100 markers gave an overdispersion of 39 to 153 and 86 to 159.
+
+*`--learning-markers` and `--bias off` on one table.* A pecan family of 40
+diploids by 3,100 markers, with 4 processes. The last column counts the
+target genotypes that differ from the default run, of 124,000:
+
+| Run | Reading and learning | Overdispersion | Genotypes that differ |
+|---|---:|---:|---:|
+| Default (1,000 markers, bias on) | 35.5 s | 155 | |
+| `--learning-markers 250` | 12.3 s | 297 | 174 |
+| `--learning-markers 3100` (every marker) | 109.5 s | 149 | 18 |
+| `--bias off` | 3.6 s | 20 | 1,247 |
+
+This table has a learned sd of the log-bias of 0.7. Without the bias, the
+overdispersion takes up the spread of the read shares that the bias
+explained. We have no known genotypes for this table. In the simulated
+tables under "Low depth", calls without a bias were as accurate where the
+reads had no bias and less accurate where they had one.
 
 *A typical F given by the user* (`--inbreeding`). Simulated tables of 400
 markers at 3 to 10 reads, with an overdispersion of 50 and a background
@@ -3245,7 +3268,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 478 unit and end-to-end tests across thirteen files:
+The suite contains 481 unit and end-to-end tests across thirteen files:
 
 - `test_madcats.py` (124): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (28), `test_read_continuation.py` (27), and `test_reading_ties.py` (16):
@@ -3260,7 +3283,7 @@ The suite contains 478 unit and end-to-end tests across thirteen files:
   plain computation it stands in for
 - `test_mixed_tag_lengths.py` (29): a mixed-length panel beside one run per tag length, the read-pass
   cases where two lengths meet, and the shared-read pairs, fresh and from cache
-- `test_call.py` (122): the genotype caller `call`: its model against updog's numbers, against
+- `test_call.py` (125): the genotype caller `call`: its model against updog's numbers, against
   listings of every genotype and against stored calls, then the command. The file is skipped
   when numpy is not installed, and so are the eight tests in other files that run `call`
 - `test_example.py` (6): bundled `examples/madcats-demo` project against simulated truth

@@ -40,6 +40,8 @@ DArT (with or without the seven-row preamble), and HapApp (fixed allele IDs).
 | `--samples <FILE>` | none | File with one sample name per line. `call` uses only these samples |
 | `--exclude-samples <FILE>` | none | File with one sample name per line. `call` omits these samples (e.g., blanks or failed samples) |
 | `--inbreeding <F>` | none | Expected inbreeding coefficient of the samples, from -1 to 1. Sets the center of the `F` prior instead of estimating it (see [Inbreeding Coefficient](#inbreeding-coefficient)) |
+| `--bias {on,off}` | `on` | Fit an allelic bias at biallelic target and all-site records (see [Allelic Bias](#allelic-bias)) |
+| `--learning-markers <INT>` | `1000` | Maximum number of markers used to estimate the model parameters and select neighbors |
 | `--reference-tags <FILE>` | none | Panel reference-tag CSV from `design` or `infer-design` |
 | `--genome-positions <FILE>` | none | Chromosome, target position, and strand for each marker (see [Coordinates](#coordinates)) |
 | `--max-indel-length <INT>` | `10` | Maximum insertion or deletion length in bases when comparing a sequence with the Ref tag. Use the same value as in `generate` |
@@ -132,7 +134,9 @@ frequencies follow Hardy-Weinberg proportions.
 
 `call` uses target read counts from up to 1,000 markers and 150 samples to estimate
 overdispersion, the background rate, variation in allelic bias among markers, and the center
-and standard deviation of `F`.
+and standard deviation of `F`. Use `--learning-markers` to change the number of markers.
+Model fitting takes longer with more markers. With fewer markers, it is faster and the
+parameter estimates depend more on the markers selected.
 
 Each sample with at least two reads at a marker contributes one observation toward the
 minimum required for model fitting. For example, three samples with at least two reads each
@@ -159,6 +163,16 @@ reduced it. `F` describes genotype frequencies relative to the allele frequencie
 table, so it is negative in a biparental family and is not the pedigree inbreeding
 coefficient of the parents. For samples that use [neighbors](#neighbors), `call` refits `F`
 without the prior, so `--inbreeding` affects only the first fit.
+
+### Allelic Bias
+
+By default, `call` estimates how much allelic bias varies among markers. If the table shows
+allelic bias, `call` fits a bias for each biallelic target and all-site record and reports
+it as `BIAS`. With `--bias off`, `call` does not fit an allelic bias and does not report
+`BIAS`. Model fitting is faster without it.
+
+We recommend the default. In simulations without allelic bias, both settings gave the same
+genotypes. In simulations with allelic bias, genotype accuracy was lower with `--bias off`.
 
 ### Neighbors
 

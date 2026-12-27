@@ -21,6 +21,9 @@ Notable changes by version. Measurements behind each change are in the
   the model parameters, allele frequencies, or neighbors.
 - **Inbreeding coefficient.** `call --inbreeding` sets the center of the prior on `F` instead of
   estimating it, for tables with too few samples to estimate `F`.
+- **Model fitting options.** `call --bias off` calls genotypes without an allelic bias, and
+  `call --learning-markers` sets the number of markers used to estimate the model parameters
+  and select neighbors (default 1,000).
 - **VCF fields.** Each sample receives its most probable genotype (`GT`) with `GQ`, `MPP`, the
   posterior mean dosage (`DS`), and an outlier probability (`OP`). INFO reports `AC`, `AN`, `AD`,
   `DP`, a dosage-based `AF`, `PMC`, and `F`, plus `BIAS`, `EP`, and `EPQ` for biallelic target and

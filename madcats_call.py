@@ -115,7 +115,7 @@ The command reads the table twice and never holds all of it, so memory
 depends on the number of samples and not on the number of markers.
 
 Pass 1  reads every marker once and keeps the target read counts of a fixed
-        number of them (``LEARNING_MARKERS``), chosen by a hash of the marker
+        number of them (``--learning-markers``), chosen by a hash of the marker
         ID so that the choice does not depend on the order of the table.  The
         read model and each sample's neighbors are learned from those.
 Pass 2  reads the table again, calls a batch of markers at a time in worker
@@ -1733,6 +1733,12 @@ def bias_spread(grid: Sequence[float], log_evidences: Sequence[Sequence[float]])
     return without_bias
 
 
+def no_bias_profile(depths: Depths, ploidies: Sequence[int], model: TableModel) -> Optional[Profile]:
+    """One marker's log-evidence at no allelic bias, as a profile of that one point.  None without reads."""
+    fit = call_marker_at_bias(depths, ploidies, model)
+    return None if fit is None else ([0.0], [fit.log_evidence])
+
+
 def log_mean(log_values: Sequence[float]) -> float:
     """Logarithm of the mean of values given by their logarithms."""
     largest = max(log_values)
@@ -1916,6 +1922,7 @@ def learn_table_model(
     report: Optional[Callable[[str], None]] = None,
     sample_names: Optional[Sequence[str]] = None,
     learn_inbreeding: bool = True,
+    fit_bias: bool = True,
 ) -> TableModel:
     """Learn the read model, the bias spread and the typical inbreeding from a sample of the table.
 
@@ -1934,7 +1941,9 @@ def learn_table_model(
     ``BACKGROUND_RATES`` for as long as a neighboring rate makes the reads
     more probable, with the overdispersion searched again after each step.
     The bias spread is the one that goes with the best pair.  The typical
-    inbreeding is learned last, at that read model and bias spread.
+    inbreeding is learned last, at that read model and bias spread.  Without
+    ``fit_bias`` the bias spread is 0: every read model is judged by the
+    markers' evidence at no bias, and no marker is called with a bias.
 
     ``report`` receives one line per read model tried.
     """
@@ -1950,8 +1959,12 @@ def learn_table_model(
             key = (round(overdispersion, 6), background_rate)
             if key not in tried:
                 read_model = TableModel(overdispersion, background_rate)
-                grid, log_evidences, _ = profiles_of_markers(bias_profile, sample, ploidies, read_model, pool)
-                tried[key] = bias_spread(grid, log_evidences)
+                profile = bias_profile if fit_bias else no_bias_profile
+                grid, log_evidences, _ = profiles_of_markers(profile, sample, ploidies, read_model, pool)
+                if fit_bias:
+                    tried[key] = bias_spread(grid, log_evidences)
+                else:
+                    tried[key] = most_probable_normal(grid, log_evidences, centers=[0.0], widths=[0.0])
                 if report:
                     report(
                         f"overdispersion {overdispersion:8.1f}  background rate {background_rate:<7}"
@@ -2009,7 +2022,6 @@ def learn_table_model(
 # ---------------------------------------------------------------------------
 
 NEIGHBOR_COUNTS = (0, 5, 10, 20, 40, 80)
-MARKERS_FOR_RANKING = 1000
 # A sample's frequencies are kept this far from 0 and 1.
 FREQUENCY_LIMIT = 0.0005
 
@@ -2173,8 +2185,7 @@ def find_neighbors(
 ) -> Neighbors:
     """Find each sample's neighbors, and how many of them it should use.
 
-    The first ``MARKERS_FOR_RANKING`` two-allele markers are called without
-    neighbors.  The markers are split into the first and the second half of
+    The two-allele markers are called without neighbors.  They are split into the first and the second half of
     the list.  Neighbors ranked on one half give a sample's frequencies at the
     other half, and each sample gets the count under which its reads there
     are most probable.  A marker taken out of the list then moves one marker
@@ -2196,10 +2207,9 @@ def find_neighbors(
     order = np.array(order_of_names(names), dtype=int)
     ploidies = [ploidies[index] for index in order]
     two_allele = [np.asarray(depths)[order] for depths in depths_by_marker if len(depths[0]) == 2]
-    sampled = two_allele[:MARKERS_FOR_RANKING]
     counts = [count for count in NEIGHBOR_COUNTS if count < sample_count]
     with Pool(workers) as pool:
-        called = pool.map(functools.partial(expected_shares, ploidies=ploidies, model=model), sampled, chunksize=8)
+        called = pool.map(functools.partial(expected_shares, ploidies=ploidies, model=model), two_allele, chunksize=8)
     called = [marker for marker in called if marker]
     if len(called) < 2 or len(counts) < 2:  # no markers to rank on and judge by, or nobody to be a neighbor
         nobody = np.array([], dtype=int)
@@ -2428,7 +2438,9 @@ def effective_ploidy(
 # Pass 1: read the table once and learn the values that all markers share
 # ---------------------------------------------------------------------------
 
-LEARNING_MARKERS = MARKERS_FOR_RANKING
+# With 100 markers in place of 1,000, learning took a tenth of the time, and ten sets of 100 markers gave
+# an overdispersion of 39 to 153 on one table and 86 to 159 on another.
+DEFAULT_LEARNING_MARKERS = 1000
 MARKERS_PER_WORKER_IN_A_BATCH = 16
 
 
@@ -2470,10 +2482,15 @@ def design_tags(design: Optional[Locus], rows: Sequence[MadcRow]) -> Tuple[str, 
     return design_as_written(design, rows)
 
 
-def scan_table(markers: Iterable[MarkerRows], sample_count: int, designs: Dict[str, Locus]) -> TableScan:
+def scan_table(
+    markers: Iterable[MarkerRows],
+    sample_count: int,
+    designs: Dict[str, Locus],
+    learning_markers: int = DEFAULT_LEARNING_MARKERS,
+) -> TableScan:
     """Pass 1 over the markers.
 
-    The markers to learn from are the ``LEARNING_MARKERS`` with the lowest
+    The markers to learn from are the ``learning_markers`` with the lowest
     ``name_priority`` among those with an alternate row.  Only their
     counts are held at any time.
     """
@@ -2498,11 +2515,11 @@ def scan_table(markers: Iterable[MarkerRows], sample_count: int, designs: Dict[s
         if ref_tag:
             contigs.append((clone_id, len(ref_tag)))
         priority = name_priority(clone_id)
-        if len(kept) < LEARNING_MARKERS or priority < -kept[0][0]:
+        if len(kept) < learning_markers or priority < -kept[0][0]:
             depths = target_depths(rows, sample_count)
             if depths is not None:
                 heapq.heappush(kept, (-priority, order, depths))
-                if len(kept) > LEARNING_MARKERS:
+                if len(kept) > learning_markers:
                     heapq.heappop(kept)
     lowest_priority_first = sorted(kept, reverse=True)
     return TableScan(
@@ -2512,7 +2529,7 @@ def scan_table(markers: Iterable[MarkerRows], sample_count: int, designs: Dict[s
 
 
 def scan_madc(
-    path: Path, layout: MadcLayout, designs: Dict[str, Locus]
+    path: Path, layout: MadcLayout, designs: Dict[str, Locus], learning_markers: int = DEFAULT_LEARNING_MARKERS
 ) -> Tuple[TableScan, Callable[[], Iterable[MarkerRows]]]:
     """Pass 1 over a MADC.  Also returns the way to read its markers again for pass 2.
 
@@ -2522,7 +2539,7 @@ def scan_madc(
     """
     sample_count = len(layout.sample_names)
     read_again = functools.partial(markers_in_file_order, path, layout)
-    scan = scan_table(read_again(), sample_count, designs)
+    scan = scan_table(read_again(), sample_count, designs, learning_markers)
     if scan.rows_together:
         return scan, read_again
     print(
@@ -2531,7 +2548,7 @@ def scan_madc(
         file=sys.stderr,
     )
     held = markers_held_in_memory(path, layout)
-    return scan_table(held, sample_count, designs), lambda: held
+    return scan_table(held, sample_count, designs, learning_markers), lambda: held
 
 
 @dataclasses.dataclass
@@ -2543,6 +2560,8 @@ class LearnedTable:
     read model).  ``inbreeding_learned`` says whether the typical F was learned
     from the table, and ``inbreeding_given`` whether it is the user's
     (``--inbreeding``).  With neither, it is the default model's.
+    ``fit_bias`` is False when the user turned the allelic bias off
+    (``--bias off``).
     """
 
     model: TableModel
@@ -2550,6 +2569,7 @@ class LearnedTable:
     markers_for_model: int = 0
     inbreeding_learned: bool = False
     inbreeding_given: bool = False
+    fit_bias: bool = True
 
     @property
     def read_model_learned(self) -> bool:
@@ -2567,6 +2587,7 @@ def learn_table(
     use_neighbors: bool,
     sample_names: Sequence[str],
     inbreeding: Optional[float] = None,
+    fit_bias: bool = True,
 ) -> LearnedTable:
     """Learn the read model and, unless switched off, each sample's neighbors from the markers pass 1 kept.
 
@@ -2581,12 +2602,14 @@ def learn_table(
     tables of two samples a right value raised the share of right genotypes
     (tetraploid inbred lines: 92 to 97%), and in tables that learn F a right
     value changed nothing and a wrong one cost up to 24 points.
+
+    Without ``fit_bias`` (``--bias off``), no allelic bias is learned or fitted.
     """
     model = DEFAULT_MODEL
     if scan.learning_depths:
         model = learn_table_model(
             scan.learning_depths, ploidies, workers=jobs, sample_names=sample_names,
-            learn_inbreeding=inbreeding is None,
+            learn_inbreeding=inbreeding is None, fit_bias=fit_bias,
         )
     read_model_learned = model is not DEFAULT_MODEL
     inbreeding_learned = model.inbreeding_prior is not DEFAULT_MODEL.inbreeding_prior
@@ -2595,13 +2618,13 @@ def learn_table(
         given = NormalPrior(inbreeding, DEFAULT_MODEL.inbreeding_prior.width)
         model = dataclasses.replace(model, inbreeding_prior=given)
     if not read_model_learned:
-        return LearnedTable(model, None, inbreeding_given=inbreeding_given)
+        return LearnedTable(model, None, inbreeding_given=inbreeding_given, fit_bias=fit_bias)
     sample, _ = learning_sample(scan.learning_depths, ploidies, sample_names, SAMPLES_SAMPLED)
     markers_for_model = sum(bool(depths.any()) for depths in sample)
     neighbors = None
     if use_neighbors:
         neighbors = find_neighbors(scan.learning_depths, ploidies, model, workers=jobs, sample_names=sample_names)
-    return LearnedTable(model, neighbors, markers_for_model, inbreeding_learned, inbreeding_given)
+    return LearnedTable(model, neighbors, markers_for_model, inbreeding_learned, inbreeding_given, fit_bias)
 
 
 # The learned table of this process.  It is the same for every marker and can be large (each
@@ -3123,7 +3146,8 @@ def model_description(learned: LearnedTable, sample_count: int) -> str:
         "Dirichlet-multinomial reads; genotype prior from each record's allele frequencies and inbreeding F; "
         f"an outlier class; {learned_from}: "
         f"overdispersion={model.overdispersion:.4g}, background_rate={model.background_rate:g}, "
-        f"log_bias_sd={model.log_bias_sd:g}, typical_F={model.inbreeding_prior.center:g} "
+        f"log_bias_sd={model.log_bias_sd:g}{'' if learned.fit_bias else ' (allelic bias turned off with --bias off)'}, "
+        f"typical_F={model.inbreeding_prior.center:g} "
         f"(width {model.inbreeding_prior.width:g}), "
         f"samples_with_neighbors={learned.samples_with_neighbors} of {sample_count}"
         + (NEIGHBOR_F_NOTE if learned.samples_with_neighbors else "")
@@ -3333,7 +3357,7 @@ def run_call(args: argparse.Namespace) -> int:
         designs = {locus.marker: locus for locus in load_reference_tags(Path(args.reference_tags))}
     genome_positions = read_genome_positions(Path(args.genome_positions)) if args.genome_positions else None
 
-    scan, markers = scan_madc(madc, layout, designs)
+    scan, markers = scan_madc(madc, layout, designs, args.learning_markers)
     if not scan.marker_count:
         raise MadcError(f"MADC has no allele rows: {madc}")
     # Without genome positions a marker's CloneID is the CHROM of its records.  It is always their
@@ -3347,7 +3371,7 @@ def run_call(args: argparse.Namespace) -> int:
         print(overflow_warning, file=sys.stderr)
     learned = learn_table(
         scan, ploidies, args.jobs, use_neighbors=not args.no_neighbors, sample_names=sample_names,
-        inbreeding=args.inbreeding,
+        inbreeding=args.inbreeding, fit_bias=args.bias == "on",
     )
     set_learned_table(learned)
     learned_after = time.time() - started
@@ -3430,6 +3454,8 @@ def run_call(args: argparse.Namespace) -> int:
             "vcf": list(vcf_types),
             "ploidy": args.ploidy,
             "inbreeding": args.inbreeding,
+            "bias": args.bias,
+            "learning_markers": args.learning_markers,
             "no_neighbors": args.no_neighbors,
             "min_dp": args.min_dp,
             "min_gq": args.min_gq,
@@ -3625,6 +3651,23 @@ def add_call_command(subparsers) -> None:
             "this value instead of estimating the typical F. Use it for a table of very few samples, where call "
             "cannot estimate F. A wrong value lowers genotype accuracy (default: estimated from the table, or 0 "
             "when the table is too small)"
+        ),
+    )
+    panel.add_argument(
+        "--bias", choices=("on", "off"), default="on",
+        help=(
+            "fit an allelic bias at records with two alleles. With on, call estimates how much the bias varies "
+            "among markers and fits each marker's bias when the table shows one. With off, call fits no "
+            "allelic bias and learns the model faster. A table too small to learn from is called without a "
+            "bias with either choice (default: on)"
+        ),
+    )
+    panel.add_argument(
+        "--learning-markers", type=positive_int, default=DEFAULT_LEARNING_MARKERS, metavar="N",
+        help=(
+            "largest number of markers that call learns the model and the neighbors from. Learning time and "
+            "memory rise with N. Fewer markers make learning faster and the learned values less stable "
+            f"(default: {DEFAULT_LEARNING_MARKERS:,})"
         ),
     )
     panel.add_argument(

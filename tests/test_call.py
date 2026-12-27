@@ -646,15 +646,6 @@ class NeighborTests(unittest.TestCase):
         self.assertEqual(len(call.find_neighbors(self.depths[:1], self.ploidies, self.table, workers=1).owner), 0)
 
 
-    def test_neighbors_are_ranked_on_the_first_markers_of_the_list(self):
-        # Taking every n-th marker would rank on other markers once the list is longer than the number ranked on.
-        with mock.patch.object(call, "MARKERS_FOR_RANKING", 60):
-            found = call.find_neighbors(self.depths, self.ploidies, self.table, workers=1)
-            first = call.find_neighbors(self.depths[:60], self.ploidies, self.table, workers=1)
-        self.assertEqual(found.markers_ranked_on, 60)
-        self.assertEqual(found.owner.tolist(), first.owner.tolist())
-        self.assertEqual(found.neighbor.tolist(), first.neighbor.tolist())
-
     def test_neighbor_counts_are_judged_on_the_first_and_second_half_of_the_list(self):
         # Taking every other marker for a half would swap every marker after one that is taken out.
         judged = []
@@ -1851,11 +1842,15 @@ class LearnedTableTests(CommandTestCase):
         unbiased = simulated_two_allele_markers(60, 4, markers=8, samples=60, seed=9, background_rate=0.005)
         case = cls("write_madc")
         runs = {}
-        for name, reverse, vcf_types in (("listed", False, ["target", "haplotype"]), ("reversed", True, ["target"])):
+        for name, reverse, vcf_types, options in (
+            ("listed", False, ["target", "haplotype"], []),
+            ("reversed", True, ["target"], []),
+            ("no_bias", False, ["target"], ["--bias", "off"]),
+        ):
             madc = case.write_madc(*simulated_madc_rows(biased + unbiased, reverse), name=f"{name}.csv")
             prefix = cls.dir / name
             stderr = run_madcats(["call", "--madc", madc, "--output-prefix", prefix, "--ploidy", "4", "--jobs", "2",
-                                  "--vcf", *vcf_types])
+                                  "--vcf", *vcf_types, *options])
             with open(str(prefix) + ".qc.json") as handle:
                 runs[name] = (prefix, stderr, json.load(handle))
         cls.runs = runs
@@ -1902,6 +1897,25 @@ class LearnedTableTests(CommandTestCase):
         haplotype_header, _, haplotype_records = self.vcf(prefix, "haplotype")
         self.assertFalse(any("ID=BIAS" in line for line in haplotype_header))
         self.assertFalse(any("BIAS=" in record["INFO"] for record in haplotype_records))
+
+    def test_bias_off_fits_no_allelic_bias(self):
+        (prefix, _, qc), (with_bias_prefix, _, with_bias_qc) = self.runs["no_bias"], self.runs["listed"]
+        self.assertEqual((qc["parameters"]["bias"], with_bias_qc["parameters"]["bias"]), ("off", "on"))
+        # The rest of the model is still learned from the table.
+        self.assertTrue(qc["learned"]["from_this_table"])
+        self.assertTrue(qc["learned"]["typical_inbreeding_from_this_table"])
+        self.assertEqual(qc["learned"]["log_bias_sd"], 0)
+        self.assertGreater(with_bias_qc["learned"]["log_bias_sd"], 0.2)
+        self.assertIn("log_bias_sd=0 (allelic bias turned off with --bias off)", self.model_line(prefix))
+        self.assertNotIn("--bias off", self.model_line(with_bias_prefix))
+        records, with_bias = self.vcf(prefix, "target")[2], self.vcf(with_bias_prefix, "target")[2]
+        self.assertFalse(any("BIAS=" in record["INFO"] for record in records))
+
+        # The first eight markers were simulated with a bias, and are called differently without one.
+        def genotypes(some_records):
+            return [sample["GT"] for record in some_records for sample in record["samples"]]
+
+        self.assertNotEqual(genotypes(records[:8]), genotypes(with_bias[:8]))
 
     def test_tetraploid_records_carry_the_flags(self):
         prefix, _, _ = self.runs["listed"]
@@ -2160,6 +2174,45 @@ class GivenInbreedingTests(CommandTestCase):
         for value in ("-1", "0", "1"):
             self.call_madc(madc, "--inbreeding", value)
             self.assertEqual(self.qc["learned"]["typical_inbreeding"], float(value))
+
+
+class LearningMarkersTests(CommandTestCase):
+    def setUp(self):
+        super().setUp()
+        table = simulated_two_allele_markers(60, 2, markers=12, samples=30, seed=21, background_rate=0.003)
+        self.madc = self.write_madc(*simulated_madc_rows(table))
+
+    def test_fewer_learning_markers_are_the_first_of_the_markers_kept_by_default(self):
+        layout = call.madc_layout(self.madc)
+
+        def kept(*arguments):
+            scan = call.scan_table(call.markers_in_file_order(self.madc, layout), 30, {}, *arguments)
+            return [depths.tolist() for depths in scan.learning_depths]
+
+        self.assertEqual(len(kept()), 12)
+        self.assertEqual(kept(5), kept()[:5])
+        self.assertEqual(kept(40), kept())
+
+    def test_learning_markers_option_sets_how_many_markers_the_table_is_learned_from(self):
+        self.call_madc(self.madc)
+        self.assertEqual(self.qc["parameters"]["learning_markers"], call.DEFAULT_LEARNING_MARKERS)
+        self.assertEqual(self.qc["learned"]["markers_kept_for_learning"], 12)
+
+        self.call_madc(self.madc, "--learning-markers", "11")
+        self.assertEqual(self.qc["parameters"]["learning_markers"], 11)
+        self.assertEqual(self.qc["learned"]["markers_kept_for_learning"], 11)
+        self.assertEqual(self.qc["learned"]["markers_the_model_was_learned_from"], 11)
+        self.assertLessEqual(self.qc["learned"]["markers_neighbors_were_found_from"], 11)
+        self.assertTrue(self.qc["learned"]["from_this_table"])
+
+        # 5 markers by 30 samples are 150 observations, below the 300 a table is learned from.
+        self.call_madc(self.madc, "--learning-markers", "5")
+        self.assertEqual(self.qc["learned"]["markers_kept_for_learning"], 5)
+        self.assertFalse(self.qc["learned"]["from_this_table"])
+
+    def test_learning_markers_must_be_a_positive_whole_number(self):
+        for value in ("0", "-3", "2.5"):
+            self.assertIn("--learning-markers", self.call_error(self.madc, "--learning-markers", value))
 
 
 class SampleSelectionTests(CommandTestCase):

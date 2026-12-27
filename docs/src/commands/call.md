@@ -39,6 +39,7 @@ DArT (with or without the seven-row preamble), and HapApp (fixed allele IDs).
 | `--ploidy-file <FILE>` | none | Tab- or comma-separated file with sample names and ploidy levels |
 | `--samples <FILE>` | none | File with one sample name per line. `call` uses only these samples |
 | `--exclude-samples <FILE>` | none | File with one sample name per line. `call` omits these samples (e.g., blanks or failed samples) |
+| `--inbreeding <F>` | none | Expected inbreeding coefficient of the samples, from -1 to 1. Sets the center of the `F` prior instead of estimating it (see [Inbreeding Coefficient](#inbreeding-coefficient)) |
 | `--reference-tags <FILE>` | none | Panel reference-tag CSV from `design` or `infer-design` |
 | `--genome-positions <FILE>` | none | Chromosome, target position, and strand for each marker (see [Coordinates](#coordinates)) |
 | `--max-indel-length <INT>` | `10` | Maximum insertion or deletion length in bases when comparing a sequence with the Ref tag. Use the same value as in `generate` |
@@ -143,6 +144,21 @@ With fewer than 300 qualifying observations or fewer than three contributing sam
 and an `F` prior centered at 0 with a standard deviation of 0.2) and skips neighbor selection.
 The `F` prior can also retain its default when the other parameters are estimated. Check
 `##madcatsModel` or the QC report for the values used.
+
+### Inbreeding Coefficient
+
+By default, `call` estimates the center of the `F` prior from the table. Use `--inbreeding`
+to set it when the table has too few samples to estimate it and you know the expected
+inbreeding coefficient of the samples (e.g., `0` under random mating, `0.5` after one
+generation of selfing, or `0.95` for inbred lines). `call` still estimates `F` for each
+record, with a prior centered on the value you give and a standard deviation of 0.2.
+
+We recommend the default for tables that are large enough to estimate `F`. In simulations,
+the correct value did not improve genotype accuracy in those tables, and an incorrect value
+reduced it. `F` describes genotype frequencies relative to the allele frequencies of the
+table, so it is negative in a biparental family and is not the pedigree inbreeding
+coefficient of the parents. For samples that use [neighbors](#neighbors), `call` refits `F`
+without the prior, so `--inbreeding` affects only the first fit.
 
 ### Neighbors
 

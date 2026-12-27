@@ -1915,6 +1915,7 @@ def learn_table_model(
     workers: int = 2,
     report: Optional[Callable[[str], None]] = None,
     sample_names: Optional[Sequence[str]] = None,
+    learn_inbreeding: bool = True,
 ) -> TableModel:
     """Learn the read model, the bias spread and the typical inbreeding from a sample of the table.
 
@@ -1924,9 +1925,9 @@ def learn_table_model(
     both alleles are among the most probable genotypes of samples of ploidy 2
     and more with two reads or more (``inbreeding_profile``), and needs as
     many such genotypes, from as many samples, at those markers.
-    With fewer, the model keeps the default F prior.  It is the same object
-    that ``DEFAULT_MODEL`` holds, and ``learn_table`` checks for that object to
-    tell whether F was learned.
+    With fewer, or without ``learn_inbreeding``, the model keeps the default F
+    prior.  It is the same object that ``DEFAULT_MODEL`` holds, and
+    ``learn_table`` checks for that object to tell whether F was learned.
 
     The overdispersion is found by a one-dimensional search at a starting
     background rate.  The background rate then steps along
@@ -1988,6 +1989,8 @@ def learn_table_model(
             )
         overdispersion, background_rate = max(tried, key=lambda key: tried[key].log_likelihood)
         model = TableModel(overdispersion, background_rate, log_bias_sd=tried[overdispersion, background_rate].width)
+        if not learn_inbreeding:
+            return dataclasses.replace(model, inbreeding_prior=DEFAULT_MODEL.inbreeding_prior)
         grid, log_evidences, profiled = profiles_of_markers(inbreeding_profile, sample, ploidies, model, pool)
         profiled_depths = [sample[index] for index in profiled]
         if not enough_to_learn(profiled_depths, ploidies, lowest_ploidy=2):
@@ -2286,8 +2289,9 @@ def call_marker_with_neighbors(
     rule under which each sample's number of neighbors was chosen.
 
     With the frequencies held, only the inbreeding F is refitted.  It now
-    measures what the neighbors leave unexplained, so the table's prior on F is
-    not used.  This is an EM for F alone.  Every pass makes the reads more
+    measures what the neighbors leave unexplained, so the prior on F is not
+    used, whether its typical F is the table's or the user's.  This is an EM
+    for F alone.  Every pass makes the reads more
     probable, so the passes cannot cycle.  They stop when F moves by less than
     the tolerance it is fitted to.  The result keeps the allele frequencies
     of the first call, which are the table's.
@@ -2536,14 +2540,20 @@ class LearnedTable:
 
     ``markers_for_model`` counts the markers with reads, among the samples
     learned from, that the read model was learned from (0 for the default
-    model).  ``inbreeding_learned`` says whether the typical F was learned from
-    the table or is the default model's.
+    read model).  ``inbreeding_learned`` says whether the typical F was learned
+    from the table, and ``inbreeding_given`` whether it is the user's
+    (``--inbreeding``).  With neither, it is the default model's.
     """
 
     model: TableModel
     neighbors: Optional[Neighbors]
     markers_for_model: int = 0
     inbreeding_learned: bool = False
+    inbreeding_given: bool = False
+
+    @property
+    def read_model_learned(self) -> bool:
+        return self.markers_for_model > 0
 
     @property
     def samples_with_neighbors(self) -> int:
@@ -2551,7 +2561,12 @@ class LearnedTable:
 
 
 def learn_table(
-    scan: TableScan, ploidies: Sequence[int], jobs: int, use_neighbors: bool, sample_names: Sequence[str]
+    scan: TableScan,
+    ploidies: Sequence[int],
+    jobs: int,
+    use_neighbors: bool,
+    sample_names: Sequence[str],
+    inbreeding: Optional[float] = None,
 ) -> LearnedTable:
     """Learn the read model and, unless switched off, each sample's neighbors from the markers pass 1 kept.
 
@@ -2559,19 +2574,34 @@ def learn_table(
     no neighbors, because a table too small for the read model is also too
     small to choose neighbors by.  Samples are chosen and ties between them
     broken by their names, so the order of the columns does not matter.
+
+    With ``inbreeding`` (``--inbreeding``), the typical F is that value in
+    every table and is not learned.  Its width is the default model's.  A
+    typical F helped only where the table could not show it: in simulated
+    tables of two samples a right value raised the share of right genotypes
+    (tetraploid inbred lines: 92 to 97%), and in tables that learn F a right
+    value changed nothing and a wrong one cost up to 24 points.
     """
-    if not scan.learning_depths:
-        return LearnedTable(DEFAULT_MODEL, None)
-    model = learn_table_model(scan.learning_depths, ploidies, workers=jobs, sample_names=sample_names)
-    if model is DEFAULT_MODEL:
-        return LearnedTable(model, None)
+    model = DEFAULT_MODEL
+    if scan.learning_depths:
+        model = learn_table_model(
+            scan.learning_depths, ploidies, workers=jobs, sample_names=sample_names,
+            learn_inbreeding=inbreeding is None,
+        )
+    read_model_learned = model is not DEFAULT_MODEL
+    inbreeding_learned = model.inbreeding_prior is not DEFAULT_MODEL.inbreeding_prior
+    inbreeding_given = inbreeding is not None
+    if inbreeding_given:
+        given = NormalPrior(inbreeding, DEFAULT_MODEL.inbreeding_prior.width)
+        model = dataclasses.replace(model, inbreeding_prior=given)
+    if not read_model_learned:
+        return LearnedTable(model, None, inbreeding_given=inbreeding_given)
     sample, _ = learning_sample(scan.learning_depths, ploidies, sample_names, SAMPLES_SAMPLED)
     markers_for_model = sum(bool(depths.any()) for depths in sample)
-    inbreeding_learned = model.inbreeding_prior is not DEFAULT_MODEL.inbreeding_prior
     neighbors = None
     if use_neighbors:
         neighbors = find_neighbors(scan.learning_depths, ploidies, model, workers=jobs, sample_names=sample_names)
-    return LearnedTable(model, neighbors, markers_for_model, inbreeding_learned)
+    return LearnedTable(model, neighbors, markers_for_model, inbreeding_learned, inbreeding_given)
 
 
 # The learned table of this process.  It is the same for every marker and can be large (each
@@ -3075,8 +3105,13 @@ NEIGHBOR_F_NOTE = (
 def model_description(learned: LearnedTable, sample_count: int) -> str:
     """One line for the VCF header and the QC report that says what the genotypes were called with."""
     model = learned.model
-    if model is DEFAULT_MODEL:
-        learned_from = "default values, because the table is too small to learn them from"
+    given = ", except the typical F, which was given with --inbreeding"
+    if not learned.read_model_learned:
+        learned_from = "default values, because the table is too small to learn them from" + (
+            given if learned.inbreeding_given else ""
+        )
+    elif learned.inbreeding_given:
+        learned_from = "learned from this table" + given
     elif not learned.inbreeding_learned:
         learned_from = (
             "learned from this table except the typical F, which is the default because too few samples above "
@@ -3236,6 +3271,16 @@ def _fraction(value: str) -> float:
     return parsed
 
 
+def _inbreeding(value: str) -> float:
+    try:
+        parsed = float(value)
+    except ValueError:
+        parsed = math.nan
+    if not LOWEST_INBREEDING <= parsed <= 1:
+        raise argparse.ArgumentTypeError(f"must be between {LOWEST_INBREEDING:g} and 1")
+    return parsed
+
+
 def batches(items: Iterable, size: int) -> Iterator[List]:
     """The items in lists of ``size``.  The last list may be shorter."""
     items = iter(items)
@@ -3301,7 +3346,8 @@ def run_call(args: argparse.Namespace) -> int:
     if overflow_warning:
         print(overflow_warning, file=sys.stderr)
     learned = learn_table(
-        scan, ploidies, args.jobs, use_neighbors=not args.no_neighbors, sample_names=sample_names
+        scan, ploidies, args.jobs, use_neighbors=not args.no_neighbors, sample_names=sample_names,
+        inbreeding=args.inbreeding,
     )
     set_learned_table(learned)
     learned_after = time.time() - started
@@ -3383,6 +3429,7 @@ def run_call(args: argparse.Namespace) -> int:
         "parameters": {
             "vcf": list(vcf_types),
             "ploidy": args.ploidy,
+            "inbreeding": args.inbreeding,
             "no_neighbors": args.no_neighbors,
             "min_dp": args.min_dp,
             "min_gq": args.min_gq,
@@ -3393,7 +3440,7 @@ def run_call(args: argparse.Namespace) -> int:
         },
         "model": model_description(learned, len(sample_names)),
         "learned": {
-            "from_this_table": model is not DEFAULT_MODEL,
+            "from_this_table": learned.read_model_learned,
             "markers_kept_for_learning": len(scan.learning_depths),
             "markers_the_model_was_learned_from": learned.markers_for_model,
             "markers_neighbors_were_found_from": learned.neighbors.markers_ranked_on if learned.neighbors else 0,
@@ -3403,6 +3450,7 @@ def run_call(args: argparse.Namespace) -> int:
             "typical_inbreeding": model.inbreeding_prior.center,
             "inbreeding_width": model.inbreeding_prior.width,
             "typical_inbreeding_from_this_table": learned.inbreeding_learned,
+            "typical_inbreeding_given": learned.inbreeding_given,
             "samples_with_neighbors": learned.samples_with_neighbors,
         },
         "coordinates": "genome" if genome_positions is not None else "marker-local",
@@ -3568,6 +3616,16 @@ def add_call_command(subparsers) -> None:
     panel.add_argument(
         "--ploidy-file",
         help="two-column table of sample name and ploidy, tab- or comma-separated, with or without a header line",
+    )
+    panel.add_argument(
+        "--inbreeding", type=_inbreeding, default=None, metavar="F",
+        help=(
+            "typical inbreeding coefficient F of the samples, from -1 to 1: 0 under random mating, 0.5 after one "
+            "generation of selfing, close to 1 for inbred lines. call centers its prior on each record's F on "
+            "this value instead of estimating the typical F. Use it for a table of very few samples, where call "
+            "cannot estimate F. A wrong value lowers genotype accuracy (default: estimated from the table, or 0 "
+            "when the table is too small)"
+        ),
     )
     panel.add_argument(
         "--reference-tags",

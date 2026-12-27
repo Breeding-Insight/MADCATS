@@ -2091,6 +2091,77 @@ class CommandBehaviorTests(CommandTestCase):
         self.assertEqual([sample["GT"] for sample in record["samples"]], ["0", "1", "0"])
 
 
+class GivenInbreedingTests(CommandTestCase):
+    def info(self, record):
+        return dict(item.split("=") for item in record["INFO"].split(";") if "=" in item)
+
+    def test_given_inbreeding_is_the_typical_f_of_a_table_too_small_to_learn_from(self):
+        rows = [("M1", "Ref", REF_TAG, [9, 0, 5]), ("M1", "Alt", ALT_TAG, [0, 8, 1])]
+        madc = self.write_madc(rows, ["s1", "s2", "s3"])
+        (default,) = self.vcf(self.call_madc(madc, "--ploidy", "4"), "target")[2]
+        self.assertIsNone(self.qc["parameters"]["inbreeding"])
+        self.assertFalse(self.qc["learned"]["typical_inbreeding_given"])
+
+        prefix = self.call_madc(madc, "--ploidy", "4", "--inbreeding", "0.95")
+        (inbred,) = self.vcf(prefix, "target")[2]
+        learned = self.qc["learned"]
+        self.assertEqual((learned["typical_inbreeding"], learned["inbreeding_width"]), (0.95, 0.2))
+        self.assertTrue(learned["typical_inbreeding_given"])
+        self.assertFalse(learned["typical_inbreeding_from_this_table"])
+        self.assertFalse(learned["from_this_table"])
+        self.assertEqual(self.qc["parameters"]["inbreeding"], 0.95)
+        model_line = self.model_line(prefix)
+        self.assertIn(
+            "default values, because the table is too small to learn them from, except the typical F, which was "
+            "given with --inbreeding",
+            model_line,
+        )
+        self.assertIn("typical_F=0.95 (width 0.2)", model_line)
+        # The record's F follows the given value, and the two homozygotes become more probable.
+        self.assertLess(float(self.info(default)["F"]), 0.3)
+        self.assertGreater(float(self.info(inbred)["F"]), 0.7)
+        self.assertEqual([sample["GT"] for sample in inbred["samples"][:2]], ["0/0/0/0", "1/1/1/1"])
+        for before, after in zip(default["samples"][:2], inbred["samples"][:2]):
+            self.assertLess(float(before["MPP"]), 0.9)
+            self.assertGreater(float(after["MPP"]), 0.97)
+
+        # A negative F favors heterozygotes: the sample with only alternate reads is no longer a homozygote.
+        (outbred,) = self.vcf(self.call_madc(madc, "--ploidy", "4", "--inbreeding", "-0.5"), "target")[2]
+        self.assertEqual(default["samples"][1]["GT"], "1/1/1/1")
+        self.assertEqual(outbred["samples"][1]["GT"], "0/1/1/1")
+        self.assertEqual(self.qc["learned"]["typical_inbreeding"], -0.5)
+
+    def test_given_inbreeding_replaces_the_typical_f_a_table_would_learn(self):
+        table = simulated_two_allele_markers(60, 2, markers=12, samples=30, seed=21, background_rate=0.003)
+        madc = self.write_madc(*simulated_madc_rows(table))
+        self.call_madc(madc, "--no-neighbors")
+        learned = self.qc["learned"]
+        self.assertTrue(learned["typical_inbreeding_from_this_table"])
+        self.assertLess(abs(learned["typical_inbreeding"]), 0.3)
+
+        prefix = self.call_madc(madc, "--no-neighbors", "--inbreeding", "0.9")
+        given = self.qc["learned"]
+        self.assertEqual((given["typical_inbreeding"], given["inbreeding_width"]), (0.9, 0.2))
+        self.assertTrue(given["typical_inbreeding_given"])
+        self.assertFalse(given["typical_inbreeding_from_this_table"])
+        # The rest of the model is learned as without the option.
+        self.assertTrue(given["from_this_table"])
+        for name in ("overdispersion", "background_rate", "log_bias_sd", "markers_the_model_was_learned_from"):
+            self.assertEqual(given[name], learned[name], name)
+        self.assertIn(
+            "learned from this table, except the typical F, which was given with --inbreeding",
+            self.model_line(prefix),
+        )
+
+    def test_inbreeding_must_be_between_minus_one_and_one(self):
+        madc = self.write_madc([("M1", "Ref", REF_TAG, [9, 9]), ("M1", "Alt", ALT_TAG, [9, 9])], ["s1", "s2"])
+        for value in ("1.5", "-1.2", "high"):
+            self.assertIn("must be between -1 and 1", self.call_error(madc, "--inbreeding", value))
+        for value in ("-1", "0", "1"):
+            self.call_madc(madc, "--inbreeding", value)
+            self.assertEqual(self.qc["learned"]["typical_inbreeding"], float(value))
+
+
 class SampleSelectionTests(CommandTestCase):
     SMALL_ROWS = [("M1", "Ref", REF_TAG, [30, 15, 0, 7]), ("M1", "Alt", ALT_TAG, [0, 16, 28, 9])]
     SMALL_SAMPLES = ["s1", "s2", "s3", "s4"]

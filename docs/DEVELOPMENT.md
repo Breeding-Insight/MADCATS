@@ -2489,6 +2489,12 @@ Design:
   observations, from three samples or more, at the markers it is learned
   from. With fewer, it keeps the default (0, width 0.2). The VCF header and
   the QC JSON say when defaults were used.
+
+  `--inbreeding` gives the typical F. The command then does not learn it,
+  in a table of any size, and uses the default width of 0.2. The option is
+  for tables that cannot show F, such as two inbred lines. The fit with
+  neighbors does not use the typical F, whether the table's or the user's
+  (see "A typical F given by the user").
 - **Neighbors.** In a table with several groups or families, one allele
   frequency per marker fits no sample well. The command ranks each sample's
   nearest neighbors, which are the samples most similar to it across
@@ -2627,7 +2633,7 @@ Limits of `--genome-positions`:
 - Record IDs keep the tag position (`CloneID_20`), and the haplotype allele
   table keeps the MADC sequences.
 
-Tests (`tests/test_call.py`, 119 tests):
+Tests (`tests/test_call.py`, 122 tests):
 
 - **Against updog 2.1.7.** updog has the same two-allele read model and two
   of the same priors, so its numbers are an independent check.
@@ -2659,7 +2665,9 @@ Tests (`tests/test_call.py`, 119 tests):
   follow the filters, and AF, AD and DP do not. Markers of two tag lengths
   in one MADC give the same records as tables of one length. With
   `--samples` or `--exclude-samples`, the three VCFs equal those of a table
-  that holds only the chosen samples' columns. F keeps its
+  that holds only the chosen samples' columns. A typical F given with
+  `--inbreeding` replaces the learned or default one and leaves the rest of
+  the learned model as it is. F keeps its
   default at
   markers where the samples it is learned from show one allele. This holds
   when another sample has a single read of the other allele or is a haploid
@@ -2778,6 +2786,36 @@ column is the time from 100 of them:
 
 The neighbor search took 3 to 4 s on each table. On pecan and alfalfa, ten
 sets of 100 markers gave an overdispersion of 39 to 153 and 86 to 159.
+
+*A typical F given by the user* (`--inbreeding`). Simulated tables of 400
+markers at 3 to 10 reads, with an overdispersion of 50 and a background
+rate of 0.002. A sample is homozygous with probability F and is otherwise
+drawn as under random mating. % of genotypes correct, with the mean MPP in
+brackets:
+
+| Table | True F | Without the option | Right F given | Wrong F given (the F) |
+|---|---:|---:|---:|---:|
+| 2 diploids | 0.95 | 98.6 (0.966) | 99.5 (0.996) | |
+| 2 diploids | 0 | 95.5 (0.978) | 95.5 (0.978) | 94.5 (0.975) (0.95) |
+| 2 tetraploids | 0.95 | 91.9 (0.844) | 97.4 (0.979) | |
+| 2 tetraploids | 0.5 | 77.2 (0.787) | 80.9 (0.843) | 79.4 (0.859) (0.95) |
+| 2 tetraploids | 0 | 65.5 (0.739) | 65.5 (0.739) | 59.6 (0.733) (0.95) |
+| 8 diploids | 0.95 | 98.6 (0.990) | 98.6 (0.994) | 74.5 (0.923) (0) |
+| 8 tetraploids | 0.95 | 96.7 (0.962) | 96.7 (0.967) | 91.6 (0.723) (0) |
+| 8 tetraploids | 0 | 65.3 (0.714) | 65.7 (0.718) | 64.0 (0.754) (0.95) |
+| 3 groups of 20 diploids | 0.9 | 99.2 (0.993) | 99.2 (0.993) | 99.2 (0.993) (0) |
+| 3 groups of 20 tetraploids | 0.9 | 95.6 (0.957) | 95.4 (0.956) | 94.0 (0.921) (0) |
+| 3 groups of 20 tetraploids | 0 | 73.0 (0.732) | 73.0 (0.732) | 73.1 (0.732) (0.9) |
+
+Tables of two samples get the default model, whose typical F is 0. A right
+F then helps, most for inbred tetraploids. Tables of 8 and 60 samples learn
+F, and a right F changes nothing there, while a wrong F costs up to 24
+points in the tables without neighbors. In the tables of three groups
+every sample uses neighbors, and the fit with neighbors does not use the
+typical F. We also tried the given F as a prior in that fit. With a right
+F the results were the same (95.4% for the tetraploids at F = 0.9), and
+with a wrong F they were worse (92.9% against 94.0%, with a mean MPP of
+0.864), so the fit with neighbors stays without it.
 
 *Markers removed from the MADC.* We removed one kept marker (two runs), or
 a random 5% of the markers, and learned and called the table again. % of
@@ -3207,7 +3245,7 @@ By default sample columns use the unique FASTQ filename stem.
 python3 -m unittest discover -s tests -v
 ```
 
-The suite contains 475 unit and end-to-end tests across thirteen files:
+The suite contains 478 unit and end-to-end tests across thirteen files:
 
 - `test_madcats.py` (124): core `generate` pipeline and intake subcommands
 - `test_unresolved.py` (28), `test_read_continuation.py` (27), and `test_reading_ties.py` (16):
@@ -3222,7 +3260,7 @@ The suite contains 475 unit and end-to-end tests across thirteen files:
   plain computation it stands in for
 - `test_mixed_tag_lengths.py` (29): a mixed-length panel beside one run per tag length, the read-pass
   cases where two lengths meet, and the shared-read pairs, fresh and from cache
-- `test_call.py` (119): the genotype caller `call`: its model against updog's numbers, against
+- `test_call.py` (122): the genotype caller `call`: its model against updog's numbers, against
   listings of every genotype and against stored calls, then the command. The file is skipped
   when numpy is not installed, and so are the eight tests in other files that run `call`
 - `test_example.py` (6): bundled `examples/madcats-demo` project against simulated truth

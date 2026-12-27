@@ -12,13 +12,15 @@ Notable changes by version. Measurements behind each change are in the
   NumPy (`pip install 'madcats[call]'`), imported only when running this command so core MADCATS
   remains dependency-free. Marked experimental in 0.16.0, so its options, defaults, and VCF field
   names may change. See [madcats call](../commands/call.md).
-- **Genotype model.** Ploidy is the only value the user supplies (`--ploidy`, `--ploidy-file`), and
-  it can differ among samples. `call` estimates the overdispersion, background rate, allelic bias,
-  and inbreeding from the MADC, and it can estimate a sample's allele frequencies from its most
-  similar samples (`--no-neighbors` turns this off).
+- **Genotype model.** Ploidy is the only value the user must supply (`--ploidy`, `--ploidy-file`),
+  and it can differ among samples. `call` estimates the overdispersion, background rate, allelic
+  bias, and inbreeding from the MADC, and it can estimate a sample's allele frequencies from its
+  most similar samples (`--no-neighbors` turns this off).
 - **Sample selection.** `call --samples` and `--exclude-samples` call a subset of the samples in
   the MADC. `call` treats the other samples as absent from the table, so they do not contribute to
   the model parameters, allele frequencies, or neighbors.
+- **Inbreeding coefficient.** `call --inbreeding` sets the center of the prior on `F` instead of
+  estimating it, for tables with too few samples to estimate `F`.
 - **VCF fields.** Each sample receives its most probable genotype (`GT`) with `GQ`, `MPP`, the
   posterior mean dosage (`DS`), and an outlier probability (`OP`). INFO reports `AC`, `AN`, `AD`,
   `DP`, a dosage-based `AF`, `PMC`, and `F`, plus `BIAS`, `EP`, and `EPQ` for biallelic target and

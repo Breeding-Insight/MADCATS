@@ -4,7 +4,7 @@
 
 ### Do I need a vendor MADC to run MADCATS?
 
-No. Generation uses only the FASTQs plus the assay design. You can use a vendor MADC afterwards
+No. Generation uses only the FASTQs plus the assay design. You can use a vendor MADC afterward
 with `madcats validate`, or to bootstrap a panel when the design files are private
 (`scripts/madc_to_reference_tags.py`).
 
@@ -18,8 +18,9 @@ See [Validation & Accuracy](validation.md).
 ### What dependencies does it need?
 
 None beyond Python 3.9+, and the standalone binaries require no Python installation at all. Only
-the optional, experimental [`filter-paralogs`](../commands/filter-paralogs.md) command requires
-`mappy`, installed via `pip install 'madcats[genome]'`.
+the two optional, experimental commands require more. [`filter-paralogs`](../commands/filter-paralogs.md)
+requires `mappy`, installed via `pip install 'madcats[genome]'`, and
+[`call`](../commands/call.md) requires NumPy, installed via `pip install 'madcats[call]'`.
 
 ### My MADC has negative read counts
 

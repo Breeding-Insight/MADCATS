@@ -59,6 +59,11 @@ cleans a finished table:
   meant for panels where co-amplified paralogous copies inflate
   heterozygosity when counts are summed per SNP; canonical rows are never
   dropped.
+- ``call`` (in ``madcats_call.py``) estimates each sample's genotype from the
+  read counts of a MADC and writes VCFs of the designed targets, of every
+  base substitution in the tags, or of whole tag sequences as alleles.
+  Ploidy is set per sample; the rest of the model is learned from the
+  table.  It is the one command that needs numpy.
 
 Pipeline stages (the ``generate`` command; see ``run_generate``):
 
@@ -180,7 +185,7 @@ from typing import (
 # ============================================================================
 
 
-__version__ = "0.15.0"
+__version__ = "0.16.0"
 
 # Increment only when the serialized per-sample cache or raw-read processing
 # changes. Output-row filtering does not invalidate reusable FASTQ counts.
@@ -4104,7 +4109,7 @@ def denoise_counts(
         # Scanning a few centroids is cheaper than building 4L neighbors;
         # the lookup pays off once the centroids outnumber the neighbors.
         if max_distance == 1 and len(centroids) > DENOISE_LOOKUP_THRESHOLD * len(sequence):
-            for parent in _substitution_neighbours(sequence):
+            for parent in _substitution_neighbors(sequence):
                 parent_abundance = centroids.get(parent)
                 if parent_abundance is None or parent_abundance < abundance * minimum_skew:
                     continue
@@ -4137,7 +4142,7 @@ def denoise_counts(
     return centroids, mapping
 
 
-def _substitution_neighbours(sequence: str) -> Iterator[str]:
+def _substitution_neighbors(sequence: str) -> Iterator[str]:
     """Every sequence at Hamming distance exactly 1 over A, C, G, T and N."""
     for position, base in enumerate(sequence):
         head, tail = sequence[:position], sequence[position + 1:]
@@ -8348,6 +8353,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  3. count                        generate\n"
             "  4. filter paralogs (optional)   filter-paralogs (experimental, requires mappy)\n"
             "  5. check (optional)             validate\n"
+            "  6. genotype (optional)          call, from the MADC to VCFs (experimental, requires NumPy)\n"
             "\n"
             "Run 'madcats <command> --help' for a command's options.\n"
             "Documentation: https://madcats.readthedocs.io"
@@ -8365,7 +8371,34 @@ def build_parser() -> argparse.ArgumentParser:
     import madcats_paralogs  # here, not at the top: it imports this module
 
     madcats_paralogs.add_filter_paralogs_command(subparsers)
+    try:
+        import madcats_call
+    except ModuleNotFoundError as error:
+        if error.name != "numpy":
+            raise
+        _add_call_command_without_numpy(subparsers)
+    else:
+        madcats_call.add_call_command(subparsers)
     return parser
+
+
+def _add_call_command_without_numpy(subparsers) -> None:
+    """Register a ``call`` command that reports that numpy is missing.
+
+    call is the one command that needs numpy (the ``call`` extra).  Without
+    numpy the other commands still run.
+    """
+
+    def needs_numpy(args: argparse.Namespace) -> int:
+        raise MadcError("call needs numpy, which is not installed: pip install 'madcats[call]' (or pip install numpy)")
+
+    # No character starts an option, so whatever follows "call" is accepted and the message is reached.
+    calling = subparsers.add_parser(
+        "call", help="call genotypes from a MADC (needs numpy, which is not installed)", add_help=False,
+        prefix_chars="\0",
+    )
+    calling.add_argument("arguments", nargs=argparse.REMAINDER)
+    calling.set_defaults(func=needs_numpy)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

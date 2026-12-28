@@ -28,6 +28,7 @@ The name also reflects the tool's origins as a FASTQ-to-MADC workflow, where MAD
 | [`madcats generate`](commands/generate.md) | Generate the MADC count table |
 | [`madcats validate`](commands/validate.md) | Compare a generated MADC against a reference MADC |
 | [`madcats filter-paralogs`](commands/filter-paralogs.md) | Drop or flag MADC rows that a reference genome places at another locus (experimental, requires `mappy`) |
+| [`madcats call`](commands/call.md) | Call genotypes from a MADC and write them as VCFs (experimental, requires NumPy) |
 
 ## Key Features
 
@@ -43,11 +44,15 @@ The name also reflects the tool's origins as a FASTQ-to-MADC workflow, where MAD
   banded gapped alignment that caps substitutions and gap length.
 - **Zero required dependencies.** Core commands use only the Python 3 standard library, with
   parallel sample processing and a reusable per-sample cache. Only the optional genome paralog
-  filter requires `mappy`.
+  filter requires `mappy`, and only the optional genotype caller requires NumPy.
 - **Optional paralog filter (experimental).** For panels where co-amplified paralogs inflate
   heterozygosity, [`filter-paralogs`](commands/filter-paralogs.md) drops or flags haplotypes that
   align better to another locus in a reference genome. Because this command is new and experimental
   in 0.14.0, its options, defaults, and outputs may change in future releases.
+- **Optional genotype caller (experimental).** [`call`](commands/call.md) calls diploid and
+  polyploid genotypes from a MADC and writes target, all-site, and microhaplotype VCFs. Because
+  this command is new and experimental in 0.16.0, its options, defaults, and VCF field names may
+  change in future releases.
 
 ## A prior MADC is not required
 

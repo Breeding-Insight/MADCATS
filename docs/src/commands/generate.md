@@ -10,8 +10,8 @@ madcats generate --fastq-dir <DIR> --reference-tags <FILE> --output <FILE> [OPTI
 
 ## Description
 
-Every MADCATS workflow finishes with `generate`. It runs in seven sequential stages matching the
-option groups below:
+`generate` produces the MADC count table used by downstream filtering, validation, and genotype
+calling commands. It runs in seven sequential stages matching the option groups below:
 
 1. Load the panel definition from a reference-tag CSV and discover one FASTQ file per sample.
 2. Assign each read to its target locus using its left-primer or anchor prefix, extract the

@@ -2,8 +2,9 @@
 
 MADCATS is a pure-Python tool with no required third-party dependencies. You can install it from
 PyPI (recommended), download a standalone binary, or run it directly from a repository clone. Only
-the optional, experimental genome paralog filter (`filter-paralogs`) requires an extra dependency
-([below](#optional-genome-aligner)).
+the two optional, experimental commands require an extra dependency: the genome paralog filter
+(`filter-paralogs`, [below](#optional-genome-aligner)) and the genotype caller (`call`,
+[below](#optional-numpy-for-genotype-calling)).
 
 ## From PyPI (Recommended)
 
@@ -51,6 +52,17 @@ ARCHFLAGS="-arch $(uname -m)" pip install 'madcats[genome]'
 ```
 
 Single-architecture Python distributions, such as conda, do not require this workaround.
+
+### Optional: NumPy for Genotype Calling
+
+[`madcats call`](../commands/call.md) (experimental) requires NumPy for genotype likelihood
+calculations and model fitting. Install the optional dependency with:
+
+```bash
+pip install 'madcats[call]'
+```
+
+NumPy is included in the standalone binaries.
 
 ## Pre-built Binaries
 
@@ -136,7 +148,7 @@ madcats --version
 ```
 
 ```
-madcats 0.15.0
+madcats 0.16.0
 ```
 
 To run the test suite from a source checkout:

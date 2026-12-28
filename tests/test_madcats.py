@@ -2454,7 +2454,7 @@ class ReviewFixTests(unittest.TestCase):
                 mp.resolve_leading_anchor(argparse.Namespace(leading_anchor="auto"), raws[:3] + others, prefixes, "generate")
             self.assertIn("found no constant prefix", str(context.exception))
 
-    def test_denoise_neighbour_lookup_matches_the_scan(self):
+    def test_denoise_neighbor_lookup_matches_the_scan(self):
         # The distance-1 path enumerates neighbors instead of scanning
         # every centroid; it must pick exactly the parents the scan picks.
         def scan(counts, alpha, protected):
@@ -2551,7 +2551,7 @@ class ReviewRoundTwoTests(unittest.TestCase):
         self.assertEqual(counts[(0, concrete)], 35)
         self.assertEqual(qc["reads_n_mapped"], 5)
 
-    def test_gapped_scoring_honours_design_iupac(self):
+    def test_gapped_scoring_honors_design_iupac(self):
         ref = "ACGTTGCAAGCTTGACCGATAGGCTTACGGATCAGTTCGAC"
         design = ref[:25] + "R" + ref[26:]      # ref[25] is 'T' in the concrete read below? make it A/G-compatible
         read = ref[:10] + ref[11:25] + "A" + ref[26:] + "C"  # one deletion at 10, A at the R position
@@ -2681,7 +2681,7 @@ class VariantsTests(unittest.TestCase):
         self.assertEqual(self._cell(locus, both), "10:GCT>G;31:A>T;overhang=2")
         self.assertEqual(mp.marker_type_label(locus, both), "both")
 
-    def test_left_normalisation_inside_repeats(self):
+    def test_left_normalization_inside_repeats(self):
         locus = self._locus()
         ref = locus.ref_tag  # ref[11:13] == "TT"
         one_t_deleted = ref[:12] + ref[13:] + "A"
@@ -2718,12 +2718,12 @@ class VariantsTests(unittest.TestCase):
             self.assertEqual(path_edits, edits)  # same banded edit distance as the rescue decision
             self.assertEqual(ops_subs + ops_gaps, edits)  # unaligned tails are free
             self.assertLessEqual(ops_opens, gap_events + 1)  # never more openings than the unit-cost path (+ a leading gap it does not count)
-            normalised = mp._left_align(ops, read, ref)
-            self.assertEqual(sum(1 for kind, _, _ in normalised if kind != "M"), ops_gaps)
-            self.assertEqual(sum(1 for kind, i, j in normalised if kind == "M" and read[i] != ref[j]), ops_subs)
+            normalized = mp._left_align(ops, read, ref)
+            self.assertEqual(sum(1 for kind, _, _ in normalized if kind != "M"), ops_gaps)
+            self.assertEqual(sum(1 for kind, i, j in normalized if kind == "M" and read[i] != ref[j]), ops_subs)
             # the normalized path still spells the read: every read base appears exactly once
-            self.assertEqual(sorted(i for kind, i, _ in normalised if kind != "D"), list(range(end_read)))
-            self.assertEqual(sorted(j for kind, _, j in normalised if kind != "I"), list(range(end_ref)))
+            self.assertEqual(sorted(i for kind, i, _ in normalized if kind != "D"), list(range(end_read)))
+            self.assertEqual(sorted(j for kind, _, j in normalized if kind != "I"), list(range(end_ref)))
 
     def test_variants_column_and_sidecar(self):
         ref = self.REF
